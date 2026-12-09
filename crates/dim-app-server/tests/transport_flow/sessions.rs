@@ -77,11 +77,15 @@ impl Sessions {
     }
     async fn raw(&self, method: &str, args: Value) -> Value {
         let service = self.service.get().expect("a Session injected sessions");
-        match service.invoke(method, args.into()).unwrap() {
-            rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
+        match service.invoke(method, args.into()) {
+            Ok(rutis_bridge::session::Value::Reference(reply)) if reply.is_future() => {
                 reply.wait_async().await.unwrap().json().unwrap()
             }
-            reply => panic!("sessions replies asynchronously: {:?}", reply.json()),
+            Ok(reply) => panic!("sessions replies asynchronously: {:?}", reply.json()),
+            Err(error) => json!({"ok": false, "error": {
+                "code": error.code().unwrap_or("binding"), "message": error.to_string(),
+                "retryable": false,
+            }}),
         }
     }
     pub(super) async fn ok(&self, method: &str, request: Value) -> Value {
@@ -604,22 +608,19 @@ async fn serve_with(setup: Setup) -> Served {
         None => defaults::install(&mut builder),
         Some(rules) => {
             use dim_agent_capabilities::{
-                host::{EmptyPromptHost, PromptHost},
-                model_provider::ModelProviderPlugin,
-                prompt::InitialPromptConfiguration,
+                host::EmptyPromptHost, model_provider::ModelProviderPlugin, prompt_sources,
             };
-            builder
-                .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
-                .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-                .require_feature(
-                    Feature::new("held-rules").session("held-rules", move |names| {
-                        Ok(Box::new(HeldRulesPart(
-                            rules.clone(),
-                            names.key()?,
-                            Key::of(),
-                        )))
-                    }),
-                );
+            prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
+            builder.require_feature(Feature::new("held-rules").session(
+                "held-rules",
+                move |names| {
+                    Ok(Box::new(HeldRulesPart(
+                        rules.clone(),
+                        names.key()?,
+                        Key::of(),
+                    )))
+                },
+            ));
             defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
         }
     }
@@ -944,11 +945,11 @@ async fn launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defau
             json!({"cwd":cwd,"policy":{"allowedTools":[" "]}}),
             "rejected",
         ),
-        (json!({"cwd":cwd,"source":"dim-scheduler"}), "rejected"),
-        (json!({"cwd":cwd,"origin":"client"}), "rejected"),
-        (json!({"cwd":cwd,"origin":"internal"}), "rejected"),
-        (json!({"cwd":cwd,"origin":"acp"}), "rejected"),
-        (json!({"cwd":cwd,"title":7}), "rejected"),
+        (json!({"cwd":cwd,"source":"dim-scheduler"}), "bad-argument"),
+        (json!({"cwd":cwd,"origin":"client"}), "bad-argument"),
+        (json!({"cwd":cwd,"origin":"internal"}), "bad-argument"),
+        (json!({"cwd":cwd,"origin":"acp"}), "bad-argument"),
+        (json!({"cwd":cwd,"title":7}), "bad-argument"),
         (
             json!({"cwd":cwd,"starter":{"sessionId":"missing","branchId":"main"}}),
             "session_closed",
@@ -975,13 +976,13 @@ async fn launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defau
             .await,
         "session_closed"
     );
-    for (method, args) in [
-        ("launch", json!([])),
-        ("launch", json!([{"cwd":cwd}, {}])),
-        ("close", json!([{}])),
+    for (method, args, code) in [
+        ("launch", json!([]), "bad-argument"),
+        ("launch", json!([{"cwd":cwd}, {}]), "bad-argument"),
+        ("close", json!([{}]), "no-method"),
     ] {
         let reply = sessions.raw(method, args).await;
-        assert_eq!(reply["error"]["code"], "rejected", "{reply}");
+        assert_eq!(reply["error"]["code"], code, "{reply}");
     }
     assert_eq!(agent.sessions().len(), 4, "failed launches create nothing");
     server.shutdown();
@@ -1939,7 +1940,11 @@ async fn a_consumer_deletes_its_launched_session_and_retries_a_failed_delete() {
     ] {
         assert_eq!(
             sessions.error("delete", request.clone()).await,
-            "rejected",
+            if request.get("sessionId").is_some() && request.get("force").is_none() {
+                "rejected"
+            } else {
+                "bad-argument"
+            },
             "{request}"
         );
     }
@@ -3734,12 +3739,18 @@ async fn decide(session: &Session, tool: &str) -> Decision {
         .and_then(|line| line.service::<Permission>())
         .unwrap()
         .decide(
-            &dim_agent_types::ApprovalCallData {
-                name: tool.into(),
-                input: Default::default(),
+            dim_agent_capabilities::permission::DecisionRequest {
+                call: dim_agent_types::ApprovalCallData {
+                    name: tool.into(),
+                    input: Default::default(),
+                },
+                risk: None,
             },
-            None,
-            &CancellationToken::new(),
+            std::sync::Arc::new(|| {
+                Box::pin(async {
+                    std::future::pending::<std::result::Result<(), rutis::Error>>().await
+                })
+            }),
         )
         .await
         .unwrap()

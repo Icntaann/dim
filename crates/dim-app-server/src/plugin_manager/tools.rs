@@ -1,5 +1,4 @@
-use super::{Manager, PluginError};
-use crate::settings::SettingsScope;
+use super::PluginOperations;
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -16,15 +15,15 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct PluginTools {
     tools: Key<ToolRegistry>,
     config: Key<SessionScope>,
-    manager: Manager,
+    operations: PluginOperations,
 }
 
 impl PluginTools {
-    pub fn new(names: &Names<'_>, manager: Manager) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, operations: PluginOperations) -> rutis::Result<Self> {
         Ok(Self {
             tools: names.key()?,
             config: names.key()?,
-            manager,
+            operations,
         })
     }
 }
@@ -222,7 +221,7 @@ struct Input {
 }
 
 struct Plugin {
-    manager: Manager,
+    operations: PluginOperations,
     cwd: String,
 }
 
@@ -231,91 +230,6 @@ impl Plugin {
         let Input { command } = serde_json::from_value(Value::Object(call.input.clone()))
             .map_err(|_| Malformed::Unknown)?;
         Command::parse(&command, &self.cwd)
-    }
-
-    async fn config(
-        &self,
-        name: &str,
-        set: Option<(String, Value)>,
-        cancel: &CancellationToken,
-    ) -> Result<Value, String> {
-        let (settings, sources) = self
-            .manager
-            .sources(name)
-            .map_err(|error: PluginError| error.to_string())?;
-        let Some(settings) = settings.filter(|_| !sources.is_empty()) else {
-            return match set {
-                None => Ok(json!({"name": name, "sources": []})),
-                Some(_) => Err(format!(
-                    "plugin {name:?} has no Settings source now; a plugin registers its sources while it runs"
-                )),
-            };
-        };
-        let Some((key, value)) = set else {
-            let mut shown = Vec::new();
-            for source in &sources {
-                let name = &source.id.source;
-                shown.push(
-                    match settings
-                        .agent_read(
-                            crate::settings::ReadUser {
-                                source: name.clone(),
-                                scope: SettingsScope::User,
-                            },
-                            dim_agent_capabilities::host::cancelled_on(cancel),
-                        )
-                        .await
-                    {
-                        Ok(view) => json!({
-                            "source": name,
-                            "document": view.document,
-                            "writeOnlySet": view.write_only,
-                            "schema": source.schema,
-                            "userOnly": source.user_only,
-                        }),
-                        Err(error) => json!({"source": name, "error": error.to_string()}),
-                    },
-                );
-            }
-            return Ok(json!({"name": name, "sources": shown}));
-        };
-        let (source, member) = match sources.as_slice() {
-            [only] => (only, key.as_str()),
-            _ => key
-                .split_once('.')
-                .and_then(|(source, member)| {
-                    sources
-                        .iter()
-                        .find(|declared| declared.id.source == source)
-                        .map(|declared| (declared, member))
-                })
-                .ok_or_else(|| {
-                    let names: Vec<_> = sources.iter().map(|s| s.id.source.as_str()).collect();
-                    format!(
-                        "plugin {name:?} has several sources ({}); write the key as <source>.<key>",
-                        names.join(", ")
-                    )
-                })?,
-        };
-        let source_name = source.id.source.clone();
-        let pointer = format!("/{}", member.replace('~', "~0").replace('/', "~1"));
-        let view = settings
-            .agent_set(
-                crate::settings::AgentSet {
-                    source: source_name.clone(),
-                    scope: SettingsScope::User,
-                    pointer,
-                    value,
-                },
-                dim_agent_capabilities::host::cancelled_on(cancel),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(json!({
-            "source": source_name,
-            "document": view.document,
-            "writeOnlySet": view.write_only,
-        }))
     }
 }
 
@@ -343,11 +257,11 @@ impl ToolHandler for Plugin {
             };
             let reply = match command {
                 Command::Method(method, params) => self
-                    .manager
-                    .call(method, params, None, &cancel)
+                    .operations
+                    .call(method, params, &cancel)
                     .await
                     .map_err(|error| error.to_string()),
-                Command::Config { name, set } => self.config(&name, set, &cancel).await,
+                Command::Config { name, set } => self.operations.config(&name, set, &cancel).await,
                 Command::Help(None) => return Ok(ToolResult::text(commands())),
                 Command::Help(Some(name)) => {
                     return Ok(match usage(&name) {
@@ -398,7 +312,7 @@ impl DynPlugin for PluginTools {
                 ToolContribution {
                     definition,
                     handler: Arc::new(Plugin {
-                        manager: self.manager.clone(),
+                        operations: self.operations.clone(),
                         cwd: config.cwd.clone(),
                     }),
                 },

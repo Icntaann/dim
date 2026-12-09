@@ -391,6 +391,7 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
             {"name": "session.collaboration.history", "mutating": false},
             {"name": "session.collaboration.pending", "mutating": false},
             {"name": "session.input.pending", "mutating": false},
+            {"name": "session.input.update", "mutating": true},
             {"name": "session.input.withdraw", "mutating": true},
             {"name": "session.language.get", "mutating": false},
             {"name": "session.language.update", "mutating": true},
@@ -489,7 +490,7 @@ async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
             {"name": "session.collaboration.finished", "mutating": false},
             {"name": "session.collaboration.history", "mutating": false},
             {"name": "session.collaboration.pending", "mutating": false},
-            {"name": "session.input.pending", "mutating": false}, {"name": "session.input.withdraw", "mutating": true},
+            {"name": "session.input.pending", "mutating": false}, {"name": "session.input.update", "mutating": true}, {"name": "session.input.withdraw", "mutating": true},
             {"name": "session.language.get", "mutating": false}, {"name": "session.language.update", "mutating": true},
             {"name": "session.tool.get", "mutating": false},
             {"name": "session.tool_mode.get", "mutating": false}, {"name": "session.tool_mode.update", "mutating": true},
@@ -999,6 +1000,197 @@ async fn tool_origin_reads_complete_arguments_at_a_fixed_cut_without_executing_a
     );
     drop(client);
     drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_replaces_queued_message_in_order_and_rejects_races() {
+    let (server, mut requests, release) = session_typescript::start(ServerConfig::default()).await;
+    let mut first = Client::new_version(&server, false, 3).await;
+    let mut second = Client::new_version(&server, false, 3).await;
+    let mut params = create(json!(["native_slow"]));
+    params["permissionPolicy"]["allowedTools"] = json!(["native_slow"]);
+    let created = first.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let driving = first
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": sid, "branchId": "main", "text": "tool:native_slow {}"
+            }),
+        )
+        .await;
+    assert_ok(&driving);
+    let driving_id = driving["result"]["event"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    requests.recv().await.unwrap();
+
+    let mut queued_ids = Vec::new();
+    for text in ["keep first", "edit second", "keep third"] {
+        let reply = first
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": sid, "branchId": "main", "text": text, "mode": "queue"
+                }),
+            )
+            .await;
+        assert_ok(&reply);
+        queued_ids.push(reply["result"]["event"]["id"].as_str().unwrap().to_owned());
+    }
+
+    let update_req = |id: &str, text: &str| {
+        json!({
+            "sessionId": sid,
+            "branchId": "main",
+            "inputId": id,
+            "user": {"content": [{"type": "text", "text": text}]}
+        })
+    };
+
+    for invalid in [
+        json!({"sessionId": sid, "branchId": "main", "inputId": "", "user": {"content": [{"type": "text", "text": "x"}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": queued_ids[1], "user": {"content": []}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": queued_ids[1], "user": {"content": [{"type": "text", "text": ""}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": queued_ids[1], "user": {"content": [{"type": "text", "text": "x"}]}, "extra": 1}),
+    ] {
+        let reply = first.rpc("session.input.update", invalid).await;
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+
+    for id in [driving_id.as_str(), "unknown"] {
+        let reply = first
+            .rpc("session.input.update", update_req(id, "cannot update"))
+            .await;
+        assert_eq!(
+            reply["result"],
+            json!({"status": "notHeld"}),
+            "{id}: {reply}"
+        );
+    }
+
+    let (a, b) = tokio::join!(
+        first.rpc(
+            "session.input.update",
+            update_req(&queued_ids[1], "edited A")
+        ),
+        second.rpc(
+            "session.input.update",
+            update_req(&queued_ids[1], "edited B")
+        ),
+    );
+    assert_ok(&a);
+    assert_ok(&b);
+    let (winner, loser, winner_text) = if a["result"]["status"] == "updated" {
+        (&a, &b, "edited A")
+    } else {
+        (&b, &a, "edited B")
+    };
+    assert_eq!(loser["result"], json!({"status": "notHeld"}));
+    let edited_id = winner["result"]["inputId"].as_str().unwrap().to_owned();
+    assert_ne!(edited_id, queued_ids[1]);
+
+    let second_edit = first
+        .rpc(
+            "session.input.update",
+            update_req(&edited_id, "edited final"),
+        )
+        .await;
+    assert_eq!(second_edit["result"]["status"], "updated", "{second_edit}");
+    let final_edited_id = second_edit["result"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let final_edited_seq = second_edit["result"]["sequence"].as_u64().unwrap();
+    assert_ne!(final_edited_id, edited_id);
+    assert_ne!(winner_text, "edited final");
+
+    let pending = first
+        .rpc(
+            "session.input.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&pending);
+    let held: Vec<_> = pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["applied"] == false)
+        .collect();
+    assert_eq!(held.len(), 3, "{pending}");
+    assert_eq!(
+        held[0]["inputId"], queued_ids[0],
+        "earlier item stays untouched"
+    );
+    assert_eq!(held[0]["user"]["content"][0]["text"], "keep first");
+    assert_eq!(held[1]["inputId"], final_edited_id);
+    assert_eq!(held[1]["sequence"], final_edited_seq);
+    assert_eq!(held[1]["user"]["content"][0]["text"], "edited final");
+    assert_eq!(held[2]["user"]["content"][0]["text"], "keep third");
+
+    let steer_from_batch = first
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "inputId": final_edited_id,
+                "steerSequence": final_edited_seq,
+            }),
+        )
+        .await;
+    assert_eq!(
+        steer_from_batch["result"]["status"], "deleted",
+        "steerSequence must read an updated input inside an atomic update batch: {steer_from_batch}"
+    );
+    let steered_id = steer_from_batch["result"]["steer"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    release.notify_one();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let consumed_texts: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => events.iter().find_map(|candidate| {
+                (candidate.id == data.input_id)
+                    .then(|| match &candidate.kind {
+                        EventKind::InputMessage(msg) => msg.user.as_ref().and_then(|u| {
+                            u.content.first().and_then(|block| match block {
+                                dim_agent_types::ContentBlock::Text { text } => Some(text.clone()),
+                                _ => None,
+                            })
+                        }),
+                        _ => None,
+                    })
+                    .flatten()
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        consumed_texts,
+        vec![
+            "tool:native_slow {}",
+            "edited final",
+            "keep first",
+            "keep third",
+        ]
+    );
+    assert!(events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == steered_id)
+    }));
+    assert!(!events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == queued_ids[1])
+    }));
     server.shutdown();
     server.join().await.unwrap();
 }

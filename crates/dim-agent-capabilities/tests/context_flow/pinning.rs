@@ -107,7 +107,7 @@ fn configured(model: Arc<dyn ModelDriver>, context: Context) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context)))))
@@ -458,13 +458,12 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();

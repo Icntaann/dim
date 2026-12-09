@@ -1,3 +1,4 @@
+mod account;
 mod http;
 mod models;
 pub mod remote_host;
@@ -13,8 +14,8 @@ use dim_agent_runtime::{Names, register_part};
 use dim_app_server::{
     managed_provider::{
         AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
-        ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
-        SubscriptionExpiration, WebSearchHit, WebSearchRequest, WebSearchResponse,
+        ManagedProvider, ManagedProviderRow, ProviderDescriptor, SubscriptionExpiration,
+        WebSearchHit, WebSearchRequest, WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
             ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches,
@@ -46,8 +47,6 @@ use uuid::Uuid;
 
 pub(crate) const PROVIDER_ID: &str = "dimcode-api-oauth";
 const ATTEMPT_MS: u64 = 300_000;
-const LEASE_MS: u64 = 30 * 60_000;
-const MAX_LEASES: usize = 1024;
 const USAGE_DIAGNOSTIC_COOLDOWN: Duration = Duration::from_secs(300);
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 const RENEW_MIN: Duration = Duration::from_secs(1);
@@ -181,10 +180,25 @@ impl Attempt {
     }
 }
 
-struct HeldLease {
+struct StatelessLease;
+impl LeaseOwner for StatelessLease {
+    fn release(&self, _: &str) {}
+}
+
+fn credential_lease(
     grant: Grant,
-    model: ManagedModel,
-    expires_at: u64,
+    protocol: dim_agent_capabilities::host::ModelProtocol,
+) -> CredentialLease {
+    let id = grant.reference().encode();
+    CredentialLease::new(
+        grant.account,
+        protocol,
+        grant.tokens.str("relayBaseUrl").to_owned(),
+        identity_headers(),
+        grant.tokens.str("access").to_owned(),
+        id,
+        Weak::<StatelessLease>::new(),
+    )
 }
 
 struct AccountFlight<T> {
@@ -223,22 +237,16 @@ struct Inner {
     client: Client,
     ids: ClientIds,
     bundled: OnceLock<BundledCatalog>,
-    generation: Uuid,
     closed: Mutex<bool>,
     tasks: TaskTracker,
     attempts: Mutex<HashMap<String, Attempt>>,
-    leases: Mutex<HashMap<String, HeldLease>>,
     catalog_flight: Mutex<Option<Arc<AccountFlight<ManagedCatalog>>>>,
     usage_read: Mutex<Option<UsageRead>>,
     signed_in: tokio::sync::Notify,
     stop: CancellationToken,
 }
-impl LeaseOwner for Inner {
-    fn release(&self, lease_id: &str) {
-        self.leases.lock().unwrap().remove(lease_id);
-    }
-}
 
+#[derive(Clone)]
 pub struct DimOAuth(Arc<Inner>);
 impl DimOAuth {
     fn owned<T, F>(&self, operation: impl FnOnce(Arc<Inner>) -> F) -> ManagedFuture<T>
@@ -259,7 +267,6 @@ impl DimOAuth {
         self.quiesce().await;
         self.0.tasks.close();
         self.0.tasks.wait().await;
-        self.0.leases.lock().unwrap().clear();
         self.0.attempts.lock().unwrap().clear();
         self.0.forget_catalog();
     }
@@ -735,7 +742,6 @@ impl Inner {
         self.cancel_attempts(&ids).await;
         let (account, tokens) = self.store.logout().await?;
         self.forget_catalog();
-        self.leases.lock().unwrap().clear();
         if let Some(tokens) = tokens {
             let revoke = self
                 .client
@@ -800,18 +806,18 @@ impl Inner {
                 return Ok((current, status, body));
             }
             if retried {
-                self.store.finish(&current).await?;
+                self.store.finish(&current.reference()).await?;
                 return Err(ManagedError::RefreshRejected);
             }
             retried = true;
             if !can_send() {
                 return Err(ManagedError::Cancelled);
             }
-            current = self.store.resolve(Some(&current)).await?;
+            current = self.store.resolve(Some(&current.reference())).await?;
         }
     }
 
-    async fn catalog(
+    pub(crate) async fn catalog(
         self: Arc<Self>,
         provider: String,
         cancel: CancellationToken,
@@ -1172,28 +1178,6 @@ impl Inner {
         project_search(&body)
     }
 
-    fn connection(self: &Arc<Self>, lease: HeldLease) -> Result<CredentialLease> {
-        let mut leases = self.leases.lock().unwrap();
-        let time = now();
-        leases.retain(|_, l| l.expires_at > time);
-        if leases.len() >= MAX_LEASES {
-            return Err(ManagedError::LeaseCapacity);
-        }
-        let id = format!("{}:{}", self.generation, Uuid::new_v4());
-        let owner: Weak<dyn LeaseOwner> = Arc::downgrade(self) as Weak<Inner>;
-        let credential = CredentialLease::new(
-            lease.grant.account.clone(),
-            lease.model.protocol,
-            lease.grant.tokens.str("relayBaseUrl").to_owned(),
-            identity_headers(),
-            lease.grant.tokens.str("access").to_owned(),
-            id.clone(),
-            owner,
-        );
-        leases.insert(id, lease);
-        Ok(credential)
-    }
-
     async fn credential(
         self: Arc<Self>,
         provider: String,
@@ -1218,24 +1202,7 @@ impl Inner {
         if !same_account(&catalog.account, &current.account) {
             return Err(ManagedError::AccountChanged);
         }
-        self.connection(HeldLease {
-            grant: current,
-            model,
-            expires_at: now() + LEASE_MS,
-        })
-    }
-
-    fn held(&self, id: &str) -> Result<(Grant, ManagedModel, u64)> {
-        let mut leases = self.leases.lock().unwrap();
-        match leases.get(id) {
-            Some(lease) if lease.expires_at > now() => {
-                Ok((lease.grant.clone(), lease.model.clone(), lease.expires_at))
-            }
-            _ => {
-                leases.remove(id);
-                Err(ManagedError::LeaseNotFound)
-            }
-        }
+        Ok(credential_lease(current, model.protocol))
     }
 }
 
@@ -1399,26 +1366,23 @@ impl ManagedProvider for DimOAuth {
     }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease> {
         let id = lease.id().to_owned();
+        let protocol = lease.protocol;
         self.owned(|inner| async move {
-            let (grant, model, expires_at) = inner.held(&id)?;
-            let current = inner.store.resolve(Some(&grant)).await?;
-            if !same_account(&grant.account, &current.account) {
+            let rejected = store::GrantRef::parse(&id).ok_or(ManagedError::LeaseNotFound)?;
+            let current = inner.store.resolve(Some(&rejected)).await?;
+            if current.account.credential_epoch != rejected.epoch
+                || current.account.generation != rejected.generation
+            {
                 return Err(ManagedError::AccountChanged);
             }
-            inner.connection(HeldLease {
-                grant: current,
-                model,
-                expires_at,
-            })
+            Ok(credential_lease(current, protocol))
         })
     }
     fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()> {
         let id = lease.id().to_owned();
         self.owned(|inner| async move {
-            let (grant, _, _) = inner.held(&id)?;
-            inner.store.finish(&grant).await?;
-            inner.leases.lock().unwrap().remove(&id);
-            Ok(())
+            let rejected = store::GrantRef::parse(&id).ok_or(ManagedError::LeaseNotFound)?;
+            inner.store.finish(&rejected).await
         })
     }
     fn quiesce(&self) -> BoxFuture<'static, ()> {
@@ -1478,11 +1442,9 @@ impl DynPlugin for DimOAuthPlugin {
                 client,
                 ids: self.ids.clone(),
                 bundled: OnceLock::new(),
-                generation: Uuid::new_v4(),
                 closed: Mutex::new(false),
                 tasks: TaskTracker::new(),
                 attempts: Mutex::new(HashMap::new()),
-                leases: Mutex::new(HashMap::new()),
                 catalog_flight: Mutex::new(None),
                 usage_read: Mutex::new(None),
                 signed_in: tokio::sync::Notify::new(),
@@ -1498,10 +1460,7 @@ impl DynPlugin for DimOAuthPlugin {
                 .0
                 .tasks
                 .spawn(service.0.clone().initialize_account());
-            ctx.provide_at(
-                rutis_bridge::session::host_key(dim_session_title::GENERATOR),
-                service.clone() as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            ctx.provide(service.face())?;
             ctx.provide_as::<dyn ManagedProvider>(service)?;
             Ok(Effect::Done)
         })

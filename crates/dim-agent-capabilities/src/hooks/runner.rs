@@ -1,5 +1,5 @@
 use crate::{
-    approval::Approval,
+    approval::{Approval, DecideRequest},
     branch_input::append_own,
     context_block::{element, raw},
     hooks::{
@@ -12,7 +12,7 @@ use crate::{
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
     input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
-    permission::{AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest},
+    permission::{AdviceReply, AdviceRequest, Decision, Permission},
     tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
 };
@@ -736,23 +736,23 @@ fn hook_message(source: &HookSourceId, reason: &str) -> String {
     format!("Hook {}: {}", source, reason.trim())
 }
 
-fn advice_of(run: &HookRun) -> ToolAdviceReply {
+fn advice_of(run: &HookRun) -> AdviceReply {
     let named = |reason: &str| hook_message(&run.source, &capped(reason).unwrap_or_default());
     match &run.result {
-        HookResult::Blocked { reason } => ToolAdviceReply::Deny {
+        HookResult::Blocked { reason } => AdviceReply::Deny {
             reason: named(reason),
         },
-        HookResult::Failed { .. } if run.on_failure == OnFailure::Block => ToolAdviceReply::Deny {
+        HookResult::Failed { .. } if run.on_failure == OnFailure::Block => AdviceReply::Deny {
             reason: format!("Hook {} did not finish", run.source),
         },
-        HookResult::Failed { .. } => ToolAdviceReply::None,
+        HookResult::Failed { .. } => AdviceReply::None,
         HookResult::Success { stdout } => {
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
-                return ToolAdviceReply::None;
+                return AdviceReply::None;
             }
             let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) else {
-                return ToolAdviceReply::None;
+                return AdviceReply::None;
             };
             report_ignored_fields(&object);
             let reason = object
@@ -765,16 +765,16 @@ fn advice_of(run: &HookRun) -> ToolAdviceReply {
                 .and_then(|output| output.get("permissionDecision"))
                 .and_then(Value::as_str);
             match specific {
-                Some("deny") => ToolAdviceReply::Deny {
+                Some("deny") => AdviceReply::Deny {
                     reason: named(reason),
                 },
-                Some("ask") => ToolAdviceReply::Ask {
+                Some("ask") => AdviceReply::Ask {
                     reason: named(reason),
                 },
-                Some("allow") => ToolAdviceReply::Allow,
-                Some("defer") => ToolAdviceReply::None,
+                Some("allow") => AdviceReply::Allow,
+                Some("defer") => AdviceReply::None,
                 _ => match object.get("decision").and_then(Value::as_str) {
-                    Some("block") => ToolAdviceReply::Deny {
+                    Some("block") => AdviceReply::Deny {
                         reason: named(
                             object
                                 .get("reason")
@@ -782,24 +782,11 @@ fn advice_of(run: &HookRun) -> ToolAdviceReply {
                                 .unwrap_or_default(),
                         ),
                     },
-                    Some("approve") => ToolAdviceReply::Allow,
-                    _ => ToolAdviceReply::None,
+                    Some("approve") => AdviceReply::Allow,
+                    _ => AdviceReply::None,
                 },
             }
         }
-    }
-}
-
-struct HookAdvice {
-    branch: Arc<Branch>,
-}
-impl AdviseTool for HookAdvice {
-    fn advise(
-        &self,
-        request: ToolAdviceRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ToolAdviceReply> {
-        Box::pin(async move { self.branch.advise(&request, &cancel).await })
     }
 }
 
@@ -2188,22 +2175,21 @@ impl Branch {
             },
         );
         if let Some(decision) = decision {
-            let _ = self.approval.respond(&data.approval_id, decision).await;
+            let _ = self
+                .approval
+                .decide(DecideRequest::new(data.approval_id.clone(), decision))
+                .await;
         }
         Ok(())
     }
 
-    async fn advise(
-        self: &Arc<Self>,
-        request: &ToolAdviceRequest,
-        cancel: &CancellationToken,
-    ) -> Result<ToolAdviceReply, HostError> {
+    async fn advise(self: &Arc<Self>, request: &AdviceRequest) -> Result<AdviceReply, HostError> {
         let trigger = self.view.lock().unwrap().last;
         let Some(snapshot) = self.runtime.snapshot().await else {
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         };
         if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         }
         let request_id = match &request.source {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
@@ -2224,7 +2210,7 @@ impl Branch {
             &alias,
         );
         if matching.is_empty() {
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         }
         let mut payload = self.runtime.payload(HookEvent::PreToolUse, &self.branch_id);
         payload.insert("tool_name".into(), Value::String(request.call.name.clone()));
@@ -2240,8 +2226,8 @@ impl Branch {
             "permission_decision".into(),
             Value::String(
                 match request.decision {
-                    AdmissionDecision::Allow => "allow",
-                    AdmissionDecision::Ask => "ask",
+                    Decision::Allow => "allow",
+                    _ => "ask",
                 }
                 .into(),
             ),
@@ -2259,13 +2245,14 @@ impl Branch {
                 _ = self.runtime.cancel.cancelled() => {}
             }
         };
-        let token = cancel.child_token();
+        let token = self.cancel.child_token();
+        let _drop = token.clone().drop_guard();
         let mut run =
             Box::pin(
                 self.runtime
                     .run_ordered(&matching, &payload, &token, None, |_, run| {
                         let advice = advice_of(run);
-                        (matches!(advice, ToolAdviceReply::Deny { .. }), advice)
+                        (matches!(advice, AdviceReply::Deny { .. }), advice)
                     }),
             );
         let replies = tokio::select! {
@@ -2276,23 +2263,23 @@ impl Branch {
         let Some(replies) = replies else {
             token.cancel();
             let _ = run.await;
-            return Ok(ToolAdviceReply::None);
+            return Ok(AdviceReply::None);
         };
         let (mut ask, mut allow) = (None, false);
         for reply in replies {
             match reply {
-                ToolAdviceReply::Deny { reason } => return Ok(ToolAdviceReply::Deny { reason }),
-                ToolAdviceReply::Ask { reason } => {
+                AdviceReply::Deny { reason } => return Ok(AdviceReply::Deny { reason }),
+                AdviceReply::Ask { reason } => {
                     ask.get_or_insert(reason);
                 }
-                ToolAdviceReply::Allow => allow = true,
-                ToolAdviceReply::None => {}
+                AdviceReply::Allow => allow = true,
+                AdviceReply::None => {}
             }
         }
         Ok(match ask {
-            Some(reason) => ToolAdviceReply::Ask { reason },
-            None if allow => ToolAdviceReply::Allow,
-            None => ToolAdviceReply::None,
+            Some(reason) => AdviceReply::Ask { reason },
+            None if allow => AdviceReply::Allow,
+            None => AdviceReply::None,
         })
     }
 
@@ -2514,13 +2501,16 @@ impl DynPlugin for HooksBranchPlugin {
                 closing.wait().await;
                 Ok(())
             })?;
-            permission.register_advice(
-                ctx,
-                "hooks",
-                Arc::new(HookAdvice {
-                    branch: branch.clone(),
-                }),
-            )?;
+            let advised = branch.clone();
+            permission.advise(ctx, "hooks".into(), move |request| {
+                let branch = advised.clone();
+                Box::pin(async move {
+                    branch
+                        .advise(&request)
+                        .await
+                        .map_err(|error| rutis::Error::msg(error.to_string()))
+                })
+            })?;
             let owner = branch.clone();
             tracker.spawn(async move {
                 if !lifecycle.activated().await {
@@ -2728,7 +2718,7 @@ mod tests {
                     ),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: not that file".into(),
                 },
             ),
@@ -2740,7 +2730,7 @@ mod tests {
                     ),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Ask {
+                AdviceReply::Ask {
                     reason: "Hook user: check this".into(),
                 },
             ),
@@ -2749,27 +2739,27 @@ mod tests {
                     stdout("{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}"),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Allow,
+                AdviceReply::Allow,
             ),
             (
                 run(
                     stdout("{\"hookSpecificOutput\":{\"permissionDecision\":\"defer\"}}"),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::None,
+                AdviceReply::None,
             ),
             (
                 run(
                     stdout("{\"decision\":\"block\",\"reason\":\"legacy deny\"}"),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: legacy deny".into(),
                 },
             ),
             (
                 run(stdout("{\"decision\":\"approve\"}"), OnFailure::Continue),
-                ToolAdviceReply::Allow,
+                AdviceReply::Allow,
             ),
             (
                 run(
@@ -2778,7 +2768,7 @@ mod tests {
                     },
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: exit two reason".into(),
                 },
             ),
@@ -2790,7 +2780,7 @@ mod tests {
                     },
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::None,
+                AdviceReply::None,
             ),
             (
                 run(
@@ -2800,7 +2790,7 @@ mod tests {
                     },
                     OnFailure::Block,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user did not finish".into(),
                 },
             ),
@@ -2812,7 +2802,7 @@ mod tests {
                     },
                     OnFailure::Block,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user did not finish".into(),
                 },
             ),
@@ -2824,7 +2814,7 @@ mod tests {
                     },
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::None,
+                AdviceReply::None,
             ),
             (
                 run(
@@ -2834,7 +2824,7 @@ mod tests {
                     ),
                     OnFailure::Continue,
                 ),
-                ToolAdviceReply::Deny {
+                AdviceReply::Deny {
                     reason: "Hook user: ".into(),
                 },
             ),

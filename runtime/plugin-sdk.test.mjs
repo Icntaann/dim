@@ -40,6 +40,9 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const eventHubFixture = path.join(directory, 'event-hub-producer.mts');
   writeFileSync(eventHubFixture, readFileSync(path.join(root, 'runtime/fixtures/event-hub-producer.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const dimAccountFixture = path.join(directory, 'dim-account.mts');
+  writeFileSync(dimAccountFixture, readFileSync(path.join(root, 'runtime/fixtures/dim-account.ts'), 'utf8')
+    .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const promptFixtures = ['prompt-consumer', 'prompt-source'].map(name => {
     const file = path.join(directory, `${name}.mts`);
     writeFileSync(file, readFileSync(path.join(root, `runtime/fixtures/${name}.ts`), 'utf8')
@@ -48,20 +51,58 @@ test('packed plugin service types compile the fixtures and enforce the public ca
       .replace("'./part-row.ts'", "'./part-row.mjs'"));
     return file;
   });
+  const waitToolHostFixture = path.join(directory, 'wait-tool-host.mts');
+  writeFileSync(waitToolHostFixture, readFileSync(path.join(root, 'runtime/fixtures/wait-tool-host.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
+  const collaborationDestinationFixture = path.join(directory, 'collaboration-destination.mts');
+  writeFileSync(collaborationDestinationFixture, readFileSync(path.join(root, 'runtime/fixtures/collaboration-destination.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
   const routed = path.join(directory, 'branch-calls.mts');
   writeFileSync(routed, readFileSync(path.join(root, 'runtime/fixtures/branch-calls.ts'), 'utf8')
     .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, AuxiliaryModel, AuxiliaryReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
-import type { ModalityTasks } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
-import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
-import type { ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
-declare const initial: InitialPromptConfiguration;
+import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange } from 'dimcode/plugin';
+import type { AccountErrorThrown, ConfigureUpdate, Prompt, SessionScope } from 'dimcode/branch-services.js';
+declare const sources: PromptSources;
+declare const language: SessionLanguage;
+declare const promptService: Prompt;
+declare const sessionScope: SessionScope;
 declare const entry: PromptEntry;
-const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await initial.get() };
+const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await sources.initial() };
+const languageGet: Promise<SessionLanguageReply> = language.get();
+const languageState: SessionLanguageReply = await languageGet;
+const languageVersion: number | bigint = languageState.version;
+const languageSet: Promise<SessionLanguageChange> = language.set('en');
+const languageChange: SessionLanguageChange = await languageSet;
+const languagePrevVersion: number | bigint = languageChange.version;
+const adoptedLanguageVersion: Promise<number | bigint | null> = promptService.adoptedVersion({ source: 'dim/language', scope: { kind: 'branch', timeline: 'main' } });
+const routedInitial: Promise<ConfigureUpdate | null> = sessionScope.call({ service: 'promptSources', method: 'initial', args: [] });
+const routedCancelled: Promise<boolean> = sessionScope.call({ service: 'promptSources', method: 'cancelled', args: ['prompt-load-1'] });
+const routedLanguage: Promise<SessionLanguageReply> = sessionScope.call({ service: 'sessionLanguage', method: 'get', args: [] });
+const loadCancelled: Promise<boolean> = sources.cancelled('prompt-load-1');
+const regShort: Promise<void> = sources.register('short', async () => null);
+const regWithCancel: Promise<void> = sources.register('with-cancel', async (_target, loadId) => {
+  const stopped: boolean = await sources.cancelled(loadId);
+  return stopped ? null : entry;
+});
+// @ts-expect-error promptSources.load requires a cancellation callback and is not routable.
+void sessionScope.call({ service: 'promptSources', method: 'load', args: [] });
+// @ts-expect-error promptSources.register requires a calling row and is not routable.
+void sessionScope.call({ service: 'promptSources', method: 'register', args: [] });
+// @ts-expect-error promptSources.load requires its cancellation callback.
+void sources.load({ source: 'fixture', scope: { kind: 'branch', timeline: 'main' } });
+declare const loadErr: PromptLoadErrorThrown;
+declare const regErr: PromptRegistrationErrorThrown;
+const loadErrCode: 'unknown' | 'cancelled' | 'closed' | 'failed' = loadErr.code;
+const regErrCode: 'duplicate' | 'closed' | 'fixed' = regErr.code;
+void [languageGet, languageSet, languageVersion, languagePrevVersion, adoptedLanguageVersion, routedInitial, routedCancelled, routedLanguage, loadCancelled, regShort, regWithCancel, loadErrCode, regErrCode];
 const entryReply: MethodReply<PromptEntry> = { kind: 'value', value: entry };
 const bridgeInteger: BridgeJsonValue = { nested: [18446744073709551615n] };
 const configured: ConfigureUpdate = { sources: [], model: { providerId: 'p', modelId: 'm', metadata: { nested: [18446744073709551615n] }, config: { providerOptions: { xai: { reasoningEffort: 'high' } } } } };
@@ -78,7 +119,7 @@ declare const sessions: Sessions;
 declare const permissions: SessionPermissions;
 declare const store: Store;
 declare const managed: ManagedWorktrees;
-declare const auxiliary: AuxiliaryModel;
+declare const provider: ProviderService;
 declare const files: PluginFiles;
 declare const tools: ToolRegistry;
 declare const execute: ToolExecute;
@@ -129,10 +170,16 @@ const at = { sessionId: 'session', branchId: 'main' };
 const permission: PermissionState = await permissions.permission(at);
 const permissionVersion: number | bigint = permission.version;
 const livePolicy: PermissionPolicy = permission.policy;
-const defaults: PermissionPolicy = await permissions.permissionDefaults({});
-const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.preset;
+const defaults = await sessions.permissionDefaults({});
+const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.ok ? defaults.value.preset : 'read-only';
 const allowed: string[] = livePolicy.allowedTools;
-const disallowed: string[] = defaults.disallowedTools;
+const disallowed: string[] = defaults.ok ? defaults.value.disallowedTools : [];
+declare const collaboration: CollaborationSession;
+const descriptions: AgentDescriptionsReply = await collaboration.agentDescriptions();
+const destination: ApprovalDestination | null = await collaboration.approvalDestination({ memberSessionId: 'member' });
+const routedDescriptions = await sessions.call({ sessionId: at.sessionId, service: 'collaborationSession', method: 'agentDescriptions', args: [] });
+const routedDestination = await sessions.call({ sessionId: at.sessionId, service: 'collaborationSession', method: 'approvalDestination', args: [{ memberSessionId: 'member' }] });
+void [descriptions, destination, routedDescriptions, routedDestination];
 declare const permissionError: SessionsErrorThrown;
 const permissionCode: 'rejected' | 'routed' | 'no_session' | 'session_closing' | 'session_reloading' | 'session_unavailable' | 'no_line' | 'no_service' | 'not_data_face' | 'method_not_routable' | 'wrong_scope' | 'agent_unknown' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'future_sequence' | 'ambiguous' | 'publication_unknown' | 'failed' = permissionError.code;
 void permissionVersion; void preset; void allowed; void disallowed; void permissionCode;
@@ -244,10 +291,35 @@ const capabilitySnapshot: Promise<unknown> = modality.capabilities(() => Promise
 void capabilitySnapshot;
 // @ts-expect-error a call that can wait takes the caller's cancellation function.
 void modality.wait({ task_id: 'mt_1' });
-const titleReply: Promise<AuxiliaryReply> = auxiliary.complete({
-  model: { providerId: 'provider', modelId: 'title' },
-  request: { messages: [{ role: 'user', content: 'hello' }], maxOutputTokens: 32 },
-});
+declare const modalityTargets: ModalityTargets;
+void modalityTargets.resolve({ category: 'image', operation: 'understand' }, neverCancel);
+// @ts-expect-error modalityTargets.resolve requires a cancellation callback.
+void modalityTargets.resolve({ category: 'image', operation: 'understand' });
+declare const dimAccount: DimAccount;
+declare const accountError: AccountErrorThrown;
+const accountErrorCode: 'unavailable' | 'search_failed' | 'invalid_request' | 'cancelled' | 'reloading' | 'failed' = accountError.code;
+void [
+  accountErrorCode,
+  dimAccount.availability(),
+  dimAccount.subscribe(neverCancel),
+  dimAccount.catalog(neverCancel),
+  dimAccount.credential({ providerId: 'dimcode-api-oauth', modelId: 'm' }, neverCancel),
+  dimAccount.rejected({ generation: 'epoch:1:1' }, neverCancel),
+  dimAccount.search({ query: 'dim', count: 3 }, neverCancel),
+  dimAccount.title({ providerId: 'dimcode-api-oauth', text: 'hello' }, neverCancel),
+];
+// @ts-expect-error DimAccount.search requires a cancellation callback.
+void dimAccount.search({ query: 'dim', count: 3 });
+// @ts-expect-error DimAccount.credential requires a cancellation callback.
+void dimAccount.credential({ providerId: 'dimcode-api-oauth', modelId: 'm' });
+// @ts-expect-error DimAccount.rejected requires a cancellation callback and takes generation only.
+void dimAccount.rejected({ generation: 'epoch:1:1' });
+// @ts-expect-error DimAccount.rejected no longer carries a ticket field.
+void dimAccount.rejected({ generation: 'epoch:1:1', ticket: 'old' }, neverCancel);
+const titleReply: Promise<ProviderInvokeReply> = provider.invoke({
+  request: { providerId: 'provider', modelId: 'title', messages: [{ role: 'user', content: 'hello' }] },
+  mode: 'once',
+}, () => Promise.resolve());
 void titleReply;
 void titleReply.then(({ usage }) => {
   const extra: [number | undefined, number | undefined, number | undefined, string | undefined] = [
@@ -255,14 +327,23 @@ void titleReply.then(({ usage }) => {
   ];
   void extra;
 });
-void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' },
-  request: { messages: [] } }, () => Promise.resolve());
-// @ts-expect-error cancellation uses a function reference, as C5 does.
-void auxiliary.complete({ model: { providerId: 'provider', modelId: 'title' }, request: { messages: [] } }, new AbortController().signal);
+void provider.invoke({ request: { providerId: 'provider', modelId: 'title', messages: [] }, mode: 'dialogue' }, () => Promise.resolve());
+const adoptedStartup = provider.adoptStartup(
+  { target: { modelId: 'startup' }, cwd: '/workspace' },
+  async () => ({ sessionId: at.sessionId }),
+);
+void adoptedStartup;
+void provider.retainStartup({ sessionId: at.sessionId, model: { providerId: 'p', modelId: 'm' } });
+// @ts-expect-error prepareStartup was replaced by adoptStartup.
+void provider.prepareStartup({ target: {}, cwd: '/workspace' });
+// @ts-expect-error releaseStartup was removed with admissionId.
+void provider.releaseStartup({ admissionId: 'a' });
+// @ts-expect-error the mode is once or dialogue.
+void provider.invoke({ request: { providerId: 'provider', modelId: 'title', messages: [] }, mode: 'retry' }, neverCancel);
 // @ts-expect-error the caller selects the model explicitly.
-void auxiliary.complete({ request: { messages: [] } });
+void provider.invoke({ request: { messages: [] }, mode: 'once' }, neverCancel);
 // @ts-expect-error the binding accepts one call object, not positional arguments.
-void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages: [] });
+void provider.invoke({ providerId: 'provider', modelId: 'title' }, { });
 // @ts-expect-error a title's source is auto or manual.
 void store.setTitle(at.sessionId, 1, { text: 'x', source: 'user' });
 const page: { data?: string | null; size: number | bigint; eof: boolean } =
@@ -417,6 +498,64 @@ void lineTitle;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
 const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
+const waited = await branch.wait.wait({ timeoutMs: 1000 });
+const waitReason: 'notification' | 'user_steer' | 'already_notified' | 'timeout' | 'interrupted' = waited.reason;
+const routedWait = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'wait', method: 'wait', args: [{ taskId: 'task-1', timeoutMs: 1000 }],
+});
+const hostDecls = await branch.toolHost.declarations();
+const hostOrder: 'concurrent' | 'exclusive' = await branch.toolHost.ordering({ id: 'c1', name: 'read', input: {} });
+const resolvedWrite = await branch.toolHost.resolveWrite({ id: 'c1', name: 'write', input: {} }, cancelled);
+const routedHostDecls = await branch.sessionScope.call({ service: 'toolHost', method: 'declarations', args: [] });
+const routedHostOrder: 'concurrent' | 'exclusive' = await branch.sessionScope.call({
+  service: 'toolHost', method: 'ordering', args: [{ id: 'c1', name: 'read', input: {} }],
+});
+void [waitReason, routedWait, hostDecls, hostOrder, resolvedWrite, routedHostDecls, routedHostOrder];
+// @ts-expect-error wait.waitFor was retired in favor of wait.wait({ taskId?, timeoutMs }).
+void branch.wait.waitFor({ timeoutMs: 1000 });
+// @ts-expect-error wait.wait takes a single request object, not positional arguments with a cancellation callback.
+void branch.wait.wait(null, 1000, cancelled);
+// @ts-expect-error toolHost.resolveWrite carries a cancellation callback and is not routable.
+void branch.sessionScope.call({ service: 'toolHost', method: 'resolveWrite', args: [{ id: 'c1', name: 'write', input: {} }] });
+// @ts-expect-error toolHost.execute carries a cancellation callback and is not routable.
+void branch.sessionScope.call({ service: 'toolHost', method: 'execute', args: [{ id: 'c1', name: 'read', input: {} }, { turnId: 't', requestId: 'r', branchId: 'main' }] });
+const loopState: import('dimcode/plugin').LoopSnapshot = await branch.agentLoop.state();
+const loopPhase: 'idle' | 'running' | 'stopping' = loopState.phase;
+const compactSeq: number | bigint = await branch.agentLoop.compact();
+const stoppedSeq: number | bigint | null = await branch.agentLoop.stopTurn('turn-1', 'stop');
+const loopObserved: Promise<void> = branch.agentLoop.observe(snapshot => { void snapshot.turnId; }, cancelled);
+const routedLoopState: import('dimcode/plugin').LoopSnapshot = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'agentLoop', method: 'state', args: [],
+});
+const routedCompact: number | bigint = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'agentLoop', method: 'compact', args: [],
+});
+const routedStopTurn: number | bigint | null = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'agentLoop', method: 'stopTurn', args: ['turn-1', 'stop'],
+});
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'agentLoop', method: 'stopTurn', args: ['turn-1', 'stop'] });
+declare const loopErr: import('dimcode/plugin').LoopOperationErrorThrown;
+const loopErrCode: 'closed' | 'reloading' | 'commit' = loopErr.code;
+const modelProgress: import('dimcode/plugin').ModelProgress = await branch.modelProvider.progress();
+const progressObserved: Promise<void> = branch.modelProvider.observe(progress => { void progress.textOffset; }, cancelled);
+const routedProgress: import('dimcode/plugin').ModelProgress = await branch.sessionScope.lineCall({
+  lineId: 'main', service: 'modelProvider', method: 'progress', args: [],
+});
+void [loopPhase, compactSeq, stoppedSeq, loopObserved, routedLoopState, routedCompact, routedStopTurn, loopErrCode, modelProgress, progressObserved, routedProgress];
+// @ts-expect-error compactCommand was renamed to compact.
+void branch.agentLoop.compactCommand();
+// @ts-expect-error agentLoop.observe requires a cancellation callback.
+void branch.agentLoop.observe(() => {});
+// @ts-expect-error modelProvider.observe requires a cancellation callback.
+void branch.modelProvider.observe(() => {});
+// @ts-expect-error agentLoop.observe carries callbacks and is not routable.
+void branch.sessionScope.lineCall({ lineId: 'main', service: 'agentLoop', method: 'observe', args: [() => {}, cancelled] });
+// @ts-expect-error modelProvider.observe carries callbacks and is not routable.
+void branch.sessionScope.lineCall({ lineId: 'main', service: 'modelProvider', method: 'observe', args: [() => {}, cancelled] });
+// @ts-expect-error agentLoop.observe is not routable through sessions.call.
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'agentLoop', method: 'observe', args: [() => {}, cancelled] });
+// @ts-expect-error modelProvider.observe is not routable through sessions.call.
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'modelProvider', method: 'observe', args: [() => {}, cancelled] });
 declare const failed: AgentErrorThrown;
 const code: string = failed.code;
 void own; void parentCut; void active; void closing; void identity; void code;
@@ -463,7 +602,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

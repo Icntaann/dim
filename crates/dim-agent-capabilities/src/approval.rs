@@ -1,7 +1,7 @@
 use crate::{
-    host::HostError,
+    host::{CancelledFn, call_until_cancelled},
     mcp_names::LegacyAlias,
-    permission::{Decision, Permission, PermissionState},
+    permission::{AdmitDecisionRequest, Decision, DecisionError, Permission, PermissionState},
     session_broadcast::AttentionSource,
     tool_registry::McpBindingOwner,
 };
@@ -29,11 +29,12 @@ const CANCELLED: &str = "Tool execution cancelled";
 
 const SETTLED_TOOL_META: usize = 64;
 
-pub struct AdmitCall {
-    pub source: BranchSource,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdmitRequest {
     pub call: ApprovalCallData,
-    pub mcp_origin: Option<McpToolOrigin>,
-    pub mcp_owner: Option<McpBindingOwner>,
+    pub source: BranchSource,
+    pub risk: Option<String>,
 }
 
 #[derive(Clone)]
@@ -74,14 +75,61 @@ impl ApprovalToolMetas {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ApprovalRespondError {
+impl AdmitRequest {
+    pub fn new(call: ApprovalCallData, source: BranchSource, risk: Option<&str>) -> Self {
+        Self {
+            call,
+            source,
+            risk: risk.map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AdmitError {
+    #[error("{reason}")]
+    Denied { reason: String },
+    #[error("{reason}")]
+    Cancelled { reason: String },
+    #[error("branch is closed")]
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecideRequest {
+    pub approval_id: String,
+    pub decision: ApprovalDecision,
+}
+
+impl DecideRequest {
+    pub fn new(approval_id: impl Into<String>, decision: ApprovalDecision) -> Self {
+        Self {
+            approval_id: approval_id.into(),
+            decision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DecideError {
     #[error("Approval is absent or already resolved")]
     Unknown,
     #[error("Approval was cancelled")]
     Cancelled,
     #[error("branch is closed")]
     Closed,
+}
+
+impl From<crate::permission::DecisionError> for AdmitError {
+    fn from(error: crate::permission::DecisionError) -> Self {
+        match error {
+            crate::permission::DecisionError::Cancelled { reason } => Self::Cancelled { reason },
+            crate::permission::DecisionError::Closed => Self::Closed,
+        }
+    }
 }
 
 struct Pending {
@@ -96,7 +144,7 @@ struct Pending {
 struct Inner {
     closed: bool,
     pending: Vec<Pending>,
-    responses: HashMap<String, oneshot::Sender<Result<(), ApprovalRespondError>>>,
+    responses: HashMap<String, oneshot::Sender<Result<(), DecideError>>>,
     settled: VecDeque<String>,
 }
 
@@ -131,76 +179,122 @@ impl Approval {
                 .map(|request| request.started_at),
         )
     }
-    pub async fn decide(
-        &self,
-        request_id: String,
-        decision: ApprovalDecision,
-    ) -> std::result::Result<(), ApprovalRespondError> {
-        self.respond(&request_id, decision).await
-    }
-    #[service(skip)]
-    pub fn replay(
-        &self,
-        mut notify: impl FnMut(&ApprovalRequestData, Option<&ApprovalToolIdentity>),
-    ) {
-        let inner = self.inner.lock().unwrap();
-        let metas = self.metas.get();
-        for item in &inner.pending {
-            notify(&item.request, metas.get(&item.request.approval_id));
+    pub async fn decide(&self, request: DecideRequest) -> std::result::Result<(), DecideError> {
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(DecideError::Closed);
+            }
+            if !inner
+                .pending
+                .iter()
+                .any(|item| item.request.approval_id == request.approval_id)
+            {
+                return Err(DecideError::Unknown);
+            }
         }
+        let (waiter, result) = oneshot::channel();
+        let mut registered_id = None;
+        let committed = self.timeline.append_registered(
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: request.approval_id,
+                decision: request.decision,
+            })
+            .into(),
+            |event| {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.closed {
+                    return Err(AgentError::Closed("Approval".into()));
+                }
+                inner.responses.insert(event.id.clone(), waiter);
+                registered_id = Some(event.id.clone());
+                Ok(())
+            },
+        );
+        if committed.is_err() {
+            if let Some(id) = registered_id {
+                self.inner.lock().unwrap().responses.remove(&id);
+            }
+            return Err(DecideError::Closed);
+        }
+        result.await.unwrap_or(Err(DecideError::Closed))
     }
-    #[service(skip)]
     pub async fn admit(
         &self,
-        call: AdmitCall,
-        risk: Option<&str>,
-        cancel: CancellationToken,
-    ) -> Result<(), HostError> {
-        self.admit_inner(call, risk, cancel, None).await
+        request: AdmitRequest,
+        cancelled: CancelledFn,
+    ) -> Result<(), AdmitError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.admit_inner(request, None, None, None, &cancel),
+        )
+        .await
     }
 
     pub(crate) async fn admit_pinned(
         &self,
-        call: AdmitCall,
-        risk: Option<&str>,
-        cancel: CancellationToken,
+        request: AdmitRequest,
+        mcp_origin: Option<McpToolOrigin>,
+        mcp_owner: Option<McpBindingOwner>,
         pinned_legacy: LegacyAlias,
-    ) -> Result<(), HostError> {
-        self.admit_inner(call, risk, cancel, Some(pinned_legacy))
+        cancel: &CancellationToken,
+    ) -> Result<(), AdmitError> {
+        self.admit_inner(request, mcp_origin, mcp_owner, Some(pinned_legacy), cancel)
             .await
     }
 
     async fn admit_inner(
         &self,
-        call: AdmitCall,
-        risk: Option<&str>,
-        cancel: CancellationToken,
+        request: AdmitRequest,
+        mcp_origin: Option<McpToolOrigin>,
+        mcp_owner: Option<McpBindingOwner>,
         pinned: Option<LegacyAlias>,
-    ) -> Result<(), HostError> {
+        cancel: &CancellationToken,
+    ) -> Result<(), AdmitError> {
+        if self.inner.lock().unwrap().closed {
+            return Err(AdmitError::Closed);
+        }
+        let AdmitRequest { call, source, risk } = request;
+        let risk = risk.as_deref();
         let mut policies = self.policy.subscribe();
         let admission = self
             .permission
-            .admit_decision_pinned(&call.call, &call.source, risk, &cancel, &pinned)
+            .judge_admission(
+                &AdmitDecisionRequest {
+                    call: call.clone(),
+                    risk: risk.map(str::to_owned),
+                    source: source.clone(),
+                },
+                cancel,
+                pinned.as_ref(),
+            )
             .await?;
         let reason = match admission.decision {
             Decision::Allow if cancel.is_cancelled() => {
-                return Err(HostError::Cancelled(CANCELLED.into()));
+                return Err(AdmitError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
             }
             Decision::Allow => return Ok(()),
-            Decision::Deny { reason } => return Err(HostError::failed(reason)),
+            Decision::Deny { reason } => return Err(AdmitError::Denied { reason }),
             Decision::Ask { reason } => reason,
         };
         if cancel.is_cancelled() {
-            return Err(HostError::Cancelled(CANCELLED.into()));
+            return Err(AdmitError::Cancelled {
+                reason: CANCELLED.into(),
+            });
         }
-        let checked = call.call.clone();
+        let checked = call.clone();
         let tool = ApprovalToolIdentity {
             meta: ApprovalToolMeta {
-                name: call.call.name.clone(),
+                name: call.name.clone(),
                 risk: Some(PermissionRisk::of(risk)),
-                mcp: call.mcp_origin,
+                mcp: mcp_origin,
             },
-            owner: call.mcp_owner,
+            owner: mcp_owner,
         };
         let (response, mut received) = oneshot::channel();
         let registered = cancel.clone();
@@ -208,8 +302,8 @@ impl Approval {
         let committed = self.timeline.append_registered(
             EventKind::ApprovalRequest(ApprovalRequestData {
                 approval_id: uuid::Uuid::new_v4().to_string(),
-                source: call.source,
-                call: call.call,
+                source,
+                call,
                 reason,
             })
             .into(),
@@ -247,10 +341,13 @@ impl Approval {
                     self.metas.set(metas);
                 }
                 return Err(match error {
-                    AgentError::Closed(_) | AgentError::Cancelled(_) => {
-                        HostError::Cancelled(error.to_string())
-                    }
-                    error => HostError::failed(error.to_string()),
+                    AgentError::Closed(_) => AdmitError::Closed,
+                    AgentError::Cancelled(_) => AdmitError::Cancelled {
+                        reason: error.to_string(),
+                    },
+                    error => AdmitError::Denied {
+                        reason: error.to_string(),
+                    },
                 });
             }
         };
@@ -282,31 +379,34 @@ impl Approval {
                 decision = &mut response => break decision,
                 _ = cancel.cancelled() => {
                     self.cancel_pending(approval_id);
-                    return Err(HostError::Cancelled(CANCELLED.into()));
+                    return Err(AdmitError::Cancelled { reason: CANCELLED.into() });
                 }
                 decision = async {
                     if !recheck {
-                        policies.changed().await.map_err(|_| {
-                            HostError::Cancelled(CAPABILITY_RELOADING.into())
-                        })?;
+                        policies.changed().await.map_err(|_| AdmitError::Closed)?;
                     }
                     let through = self.timeline.committed();
                     self.dispatcher
                         .reached(through)
                         .await
-                        .map_err(|fault| HostError::failed(AgentError::from(fault).to_string()))?;
+                        .map_err(|fault| AdmitError::Denied {
+                            reason: AgentError::from(fault).to_string(),
+                        })?;
                     self.permission
-                        .decide_pinned(&checked, risk, &cancel, &pinned)
+                        .judge_call(&checked, risk, cancel, pinned.as_ref())
                         .await
                         .map(|decision| (through, decision))
+                        .map_err(AdmitError::from)
                 } => {
                     recheck = false;
                     let (through, decision) = decision?;
                     let result = match decision {
-                        _ if cancel.is_cancelled() => Err(HostError::Cancelled(CANCELLED.into())),
+                        _ if cancel.is_cancelled() => Err(AdmitError::Cancelled {
+                            reason: CANCELLED.into(),
+                        }),
                         Decision::Allow if !admission.advisor_approval => Ok(()),
                         Decision::Allow | Decision::Ask { .. } => continue,
-                        Decision::Deny { reason } => Err(HostError::failed(reason)),
+                        Decision::Deny { reason } => Err(AdmitError::Denied { reason }),
                     };
                     let reason = match &result {
                         Ok(()) => "Approval no longer required by the permission policy".into(),
@@ -341,11 +441,12 @@ impl Approval {
                         continue;
                     }
                     self.attention.changed();
-                    let terminal = committed.map_err(|error| HostError::failed(error.to_string()))?;
+                    let terminal = committed
+                        .map_err(|error| AdmitError::Denied { reason: error.to_string() })?;
                     pending.disarm();
                     tokio::select! {
                         _ = cancel.cancelled() =>
-                            return Err(HostError::Cancelled(CANCELLED.into())),
+                            return Err(AdmitError::Cancelled { reason: CANCELLED.into() }),
                         settled = self.timeline.published(terminal.sequence) => {
                             if let Err(fault) = settled {
                                 let error = self
@@ -356,20 +457,22 @@ impl Approval {
                                         self.dispatcher.dispatch().failure.map(AgentError::from)
                                     })
                                     .unwrap_or_else(|| AgentError::from(fault));
-                                return Err(HostError::failed(error.to_string()));
+                                return Err(AdmitError::Denied {
+                                    reason: error.to_string(),
+                                });
                             }
                         }
                     }
                     if result.is_ok()
                         && let Decision::Deny { reason } | Decision::Ask { reason } =
                             self.permission
-                                .decide_pinned(&checked, risk, &cancel, &pinned)
+                                .judge_call(&checked, risk, cancel, pinned.as_ref())
                                 .await?
                     {
-                        return Err(HostError::failed(reason));
+                        return Err(AdmitError::Denied { reason });
                     }
                     if cancel.is_cancelled() {
-                        return Err(HostError::Cancelled(CANCELLED.into()));
+                        return Err(AdmitError::Cancelled { reason: CANCELLED.into() });
                     }
                     return result;
                 }
@@ -377,78 +480,41 @@ impl Approval {
         };
         pending.disarm();
         match decision {
-            Err(_) => Err(HostError::Cancelled(CAPABILITY_RELOADING.into())),
-            Ok(None) => Err(HostError::Cancelled(CANCELLED.into())),
-            Ok(Some(ApprovalDecision::Deny)) => {
-                Err(HostError::failed("Tool execution denied by user"))
-            }
+            Err(_) => Err(AdmitError::Closed),
+            Ok(None) => Err(AdmitError::Cancelled {
+                reason: CANCELLED.into(),
+            }),
+            Ok(Some(ApprovalDecision::Deny)) => Err(AdmitError::Denied {
+                reason: "Tool execution denied by user".into(),
+            }),
             Ok(Some(ApprovalDecision::Allow)) => {
                 match self
                     .permission
-                    .decide_pinned(&checked, risk, &cancel, &pinned)
+                    .judge_call(&checked, risk, cancel, pinned.as_ref())
                     .await
                 {
                     Ok(Decision::Deny { reason }) => {
                         self.cancelled(approval_id, &reason);
-                        Err(HostError::failed(reason))
+                        Err(AdmitError::Denied { reason })
                     }
                     Ok(_) if cancel.is_cancelled() => {
                         self.cancelled(approval_id, CANCELLED);
-                        Err(HostError::Cancelled(CANCELLED.into()))
+                        Err(AdmitError::Cancelled {
+                            reason: CANCELLED.into(),
+                        })
                     }
                     Ok(_) => Ok(()),
+                    Err(DecisionError::Closed) => {
+                        self.cancelled(approval_id, CAPABILITY_RELOADING);
+                        Err(AdmitError::Closed)
+                    }
                     Err(error) => {
                         self.cancelled(approval_id, CANCELLED);
-                        Err(error)
+                        Err(error.into())
                     }
                 }
             }
         }
-    }
-    #[service(skip)]
-    pub async fn respond(
-        &self,
-        approval_id: &str,
-        decision: ApprovalDecision,
-    ) -> Result<(), ApprovalRespondError> {
-        {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(ApprovalRespondError::Closed);
-            }
-            if !inner
-                .pending
-                .iter()
-                .any(|item| item.request.approval_id == approval_id)
-            {
-                return Err(ApprovalRespondError::Unknown);
-            }
-        }
-        let (waiter, result) = oneshot::channel();
-        let mut registered_id = None;
-        let committed = self.timeline.append_registered(
-            EventKind::ApprovalRespond(ApprovalRespondData {
-                approval_id: approval_id.to_owned(),
-                decision,
-            })
-            .into(),
-            |event| {
-                let mut inner = self.inner.lock().unwrap();
-                if inner.closed {
-                    return Err(AgentError::Closed("Approval".into()));
-                }
-                inner.responses.insert(event.id.clone(), waiter);
-                registered_id = Some(event.id.clone());
-                Ok(())
-            },
-        );
-        if committed.is_err() {
-            if let Some(id) = registered_id {
-                self.inner.lock().unwrap().responses.remove(&id);
-            }
-            return Err(ApprovalRespondError::Closed);
-        }
-        result.await.unwrap_or(Err(ApprovalRespondError::Closed))
     }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
         let through = self.timeline.committed();
@@ -553,15 +619,15 @@ impl Approval {
             Some(item) if item.cancel.is_cancelled() => {
                 let _ = item.response.send(None);
                 cancelled = true;
-                Err(ApprovalRespondError::Cancelled)
+                Err(DecideError::Cancelled)
             }
             Some(item) => {
                 let _ = item.response.send(Some(data.decision));
                 Ok(())
             }
-            None => Err(ApprovalRespondError::Unknown),
+            None => Err(DecideError::Unknown),
         };
-        let changed = result != Err(ApprovalRespondError::Unknown);
+        let changed = result != Err(DecideError::Unknown);
         if let Some(waiter) = inner.responses.remove(&event.id) {
             let _ = waiter.send(result);
         }

@@ -5,7 +5,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     file_access::WorktreeDirectory,
     model_provider::ModelProviderPlugin,
-    permission::{Decision, Permission},
+    permission::{Decision, DecisionError, DecisionRequest, Permission},
     shell_session::ShellSessionPlugin,
     workspace_tools::WorkspaceToolsConfig,
 };
@@ -13,6 +13,36 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{ApprovalCallData, InputMode, PermissionPolicy, PermissionPreset};
+use tokio_util::sync::CancellationToken;
+
+async fn judge(
+    permission: &Permission,
+    call: &ApprovalCallData,
+    risk: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Decision, DecisionError> {
+    permission
+        .decide(
+            DecisionRequest {
+                call: call.clone(),
+                risk: risk.map(str::to_owned),
+            },
+            cancelled_fn(cancel),
+        )
+        .await
+}
+
+fn cancelled_fn(token: &CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    let token = token.clone();
+    std::sync::Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
+
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::SessionStore;
 use rutis_bridge::session::Value as BridgeValue;
@@ -246,24 +276,24 @@ async fn run(session: &Session, name: &str, input: Value) -> ToolResult {
         .unwrap()
 }
 async fn verdict(session: &Session, path: &Path, write: bool) -> Decision {
-    session
-        .line("main")
-        .and_then(|owner| owner.service::<Permission>())
-        .unwrap()
-        .decide(
-            &ApprovalCallData {
-                name: if write { "write" } else { "read" }.into(),
-                input: json!({"path":path}).as_object().unwrap().clone(),
-            },
-            Some(if write {
-                "write_filesystem"
-            } else {
-                "read_filesystem"
-            }),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap()
+    judge(
+        &session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap(),
+        &ApprovalCallData {
+            name: if write { "write" } else { "read" }.into(),
+            input: json!({"path":path}).as_object().unwrap().clone(),
+        },
+        Some(if write {
+            "write_filesystem"
+        } else {
+            "read_filesystem"
+        }),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap()
 }
 fn succeeded(result: ToolResult) {
     assert_ne!(result.is_error, Some(true), "{result:?}");
@@ -356,20 +386,20 @@ async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
         .and_then(|owner| owner.service::<Permission>())
         .unwrap();
     assert_eq!(
-        child
-            .decide(
-                &ApprovalCallData {
-                    name: "write".into(),
-                    input: json!({"path":tree.join("child.txt")})
-                        .as_object()
-                        .unwrap()
-                        .clone()
-                },
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &child,
+            &ApprovalCallData {
+                name: "write".into(),
+                input: json!({"path":tree.join("child.txt")})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            },
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Allow
     );
     let policy = PermissionPolicy {
@@ -378,20 +408,20 @@ async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
     };
     child.update(0, policy.clone()).await.unwrap();
     assert!(matches!(
-        child
-            .decide(
-                &ApprovalCallData {
-                    name: "write".into(),
-                    input: json!({"path":tree.join("child.txt")})
-                        .as_object()
-                        .unwrap()
-                        .clone()
-                },
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &child,
+            &ApprovalCallData {
+                name: "write".into(),
+                input: json!({"path":tree.join("child.txt")})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            },
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Deny { .. }
     ));
     assert_eq!(

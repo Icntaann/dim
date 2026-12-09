@@ -1,6 +1,6 @@
-mod auxiliary;
 pub mod config;
 mod driver;
+mod face;
 mod identity;
 mod models;
 mod plugin;
@@ -17,7 +17,7 @@ pub use identity::ENVIRONMENT_VARIABLE;
 
 pub use driver::MediaTransport;
 
-use aimux_core::AiMuxError;
+use aimux_provider::AiMuxError;
 use dim_agent_capabilities::host::HostError;
 use tokio_util::sync::CancellationToken;
 

@@ -4,13 +4,13 @@ mod record;
 mod tools;
 
 use crate::hooks_settings::HooksService;
-use crate::mcp::{McpError, McpServiceBinding};
+use crate::mcp::McpService;
 use crate::methods::ManagementMethods;
-use crate::settings::{Settings, SettingsError};
+use crate::settings::{Settings, SettingsScope};
 use crate::ui_extensions::UiExtensions;
 use acquire::PluginsDir;
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, Progress, RpcError};
-use dim_agent_capabilities::skills::{SkillIssue, SkillsCatalogBinding};
+use dim_agent_capabilities::skills::{PluginRoot, SkillIssue, SkillRoot, SkillsCatalog};
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
 pub use record::Defaults;
 use record::{Choice, Installed, Kind, Manifest, Record, Source};
@@ -577,10 +577,129 @@ pub(crate) struct Manager {
 }
 
 #[derive(Clone)]
+pub(crate) struct PluginOperations {
+    manager: Arc<Mutex<Option<Manager>>>,
+}
+
+impl PluginOperations {
+    fn new(manager: Manager) -> Self {
+        Self {
+            manager: Arc::new(Mutex::new(Some(manager))),
+        }
+    }
+
+    fn withdraw(&self) {
+        *self.manager.lock().unwrap() = None;
+    }
+
+    fn manager(&self) -> Result<Manager, PluginError> {
+        self.manager
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PluginError::new("plugin_unavailable", "PluginManager is reloading"))
+    }
+
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Value, PluginError> {
+        self.manager()?.call(method, params, None, cancel).await
+    }
+
+    pub async fn config(
+        &self,
+        name: &str,
+        set: Option<(String, Value)>,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        let manager = self.manager().map_err(|error| error.to_string())?;
+        let (settings, sources) = manager
+            .sources(name)
+            .map_err(|error: PluginError| error.to_string())?;
+        let Some(settings) = settings.filter(|_| !sources.is_empty()) else {
+            return match set {
+                None => Ok(json!({"name": name, "sources": []})),
+                Some(_) => Err(format!(
+                    "plugin {name:?} has no Settings source now; a plugin registers its sources while it runs"
+                )),
+            };
+        };
+        let Some((key, value)) = set else {
+            let mut shown = Vec::new();
+            for source in &sources {
+                let name = &source.id.source;
+                shown.push(
+                    match settings
+                        .agent_read(
+                            crate::settings::ReadUser {
+                                source: name.clone(),
+                                scope: SettingsScope::User,
+                            },
+                            dim_agent_capabilities::host::cancelled_on(cancel),
+                        )
+                        .await
+                    {
+                        Ok(view) => json!({
+                            "source": name,
+                            "document": view.document,
+                            "writeOnlySet": view.write_only,
+                            "schema": source.schema,
+                            "userOnly": source.user_only,
+                        }),
+                        Err(error) => json!({"source": name, "error": error.to_string()}),
+                    },
+                );
+            }
+            return Ok(json!({"name": name, "sources": shown}));
+        };
+        let (source, member) = match sources.as_slice() {
+            [only] => (only, key.as_str()),
+            _ => key
+                .split_once('.')
+                .and_then(|(source, member)| {
+                    sources
+                        .iter()
+                        .find(|declared| declared.id.source == source)
+                        .map(|declared| (declared, member))
+                })
+                .ok_or_else(|| {
+                    let names: Vec<_> = sources.iter().map(|s| s.id.source.as_str()).collect();
+                    format!(
+                        "plugin {name:?} has several sources ({}); write the key as <source>.<key>",
+                        names.join(", ")
+                    )
+                })?,
+        };
+        let source_name = source.id.source.clone();
+        let pointer = format!("/{}", member.replace('~', "~0").replace('/', "~1"));
+        let view = settings
+            .agent_set(
+                crate::settings::AgentSet {
+                    source: source_name.clone(),
+                    scope: SettingsScope::User,
+                    pointer,
+                    value,
+                },
+                dim_agent_capabilities::host::cancelled_on(cancel),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(json!({
+            "source": source_name,
+            "document": view.document,
+            "writeOnlySet": view.write_only,
+        }))
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Owners {
     ctx: Ctx,
-    skills: Key<SkillsCatalogBinding>,
-    mcp: Key<McpServiceBinding>,
+    skills: Key<SkillsCatalog>,
+    mcp: Key<McpService>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
     refusals: Arc<Mutex<BTreeMap<(String, Kind), OwnRefusal>>>,
@@ -616,12 +735,17 @@ fn refused(kind: Kind, error: impl std::fmt::Display) -> Refusal {
     (kind, error.to_string(), None)
 }
 
-fn refused_settings(kind: Kind, error: &SettingsError) -> Refusal {
-    (kind, error.to_string(), error.reason())
-}
-
 fn refused_content(kind: Kind, error: &ContentError) -> Refusal {
     (kind, error.detail.clone(), Some(error.reason))
+}
+
+fn utf8_path(path: &Path) -> Result<String, ContentError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ContentError {
+            detail: format!("{}: path is not valid UTF-8", path.display()),
+            reason: "the path is not valid UTF-8",
+        })
 }
 
 fn read_content(path: &Path) -> Result<Value, ContentError> {
@@ -681,7 +805,7 @@ impl Owners {
         if kinds.contains(&Kind::Mcp)
             && let Some(mcp) = self.ctx.get_at(&self.mcp)
         {
-            match mcp.plugins(&self.ctx.cancellation_token()).await {
+            match mcp.plugins().await {
                 Ok(plugins) => held.extend(plugins),
                 Err(error) => tracing::warn!(%error, "MCP plugin documents unreadable"),
             }
@@ -689,7 +813,7 @@ impl Owners {
         if kinds.contains(&Kind::Hooks)
             && let Some(hooks) = self.ctx.get_at(&self.hooks)
         {
-            match hooks.plugins(&self.ctx.cancellation_token()).await {
+            match hooks.plugins().await {
                 Ok(plugins) => held.extend(plugins),
                 Err(error) => tracing::warn!(%error, "Hooks plugin documents unreadable"),
             }
@@ -710,7 +834,6 @@ impl Owners {
         kinds: &[Kind],
         outcome: &mut Outcome,
     ) {
-        let cancel = self.ctx.cancellation_token();
         if kinds.contains(&Kind::Ui) {
             match self.ctx.get_at(&self.ui) {
                 Some(ui) => {
@@ -726,21 +849,40 @@ impl Owners {
             }
         }
         if kinds.contains(&Kind::Skills) {
+            self.clear_refusal(plugin, Kind::Skills);
             match (self.ctx.get_at(&self.skills), &manifest.skills) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Skills),
                 (None, None) => {}
-                (Some(catalog), Some(root)) => {
-                    match catalog.register_plugin(plugin, root.clone()).await {
-                        Ok(issues) => {
-                            if let Some(error) = skill_issues(issues) {
-                                outcome.refused.push(refused(Kind::Skills, error));
+                (Some(catalog), Some(root)) => match utf8_path(root) {
+                    Ok(root) => {
+                        let request = SkillRoot {
+                            plugin: plugin.into(),
+                            root,
+                        };
+                        match catalog.register(request).await {
+                            Ok(issues) => {
+                                if let Some(error) = skill_issues(issues) {
+                                    outcome.refused.push(refused(Kind::Skills, error));
+                                }
                             }
+                            Err(error) => outcome.refused.push(refused(Kind::Skills, error)),
                         }
-                        Err(error) => outcome.refused.push(refused(Kind::Skills, error)),
                     }
-                }
+                    Err(error) => {
+                        let _ = catalog
+                            .withdraw(PluginRoot {
+                                plugin: plugin.into(),
+                            })
+                            .await;
+                        self.keep_refusal(plugin, Kind::Skills, &error);
+                        outcome.refused.push(refused_content(Kind::Skills, &error));
+                    }
+                },
                 (Some(catalog), None) => {
-                    if let Err(error) = catalog.withdraw_plugin(plugin).await {
+                    let request = PluginRoot {
+                        plugin: plugin.into(),
+                    };
+                    if let Err(error) = catalog.withdraw(request).await {
                         tracing::warn!(%plugin, %error, "Skills withdrawal refused");
                     }
                 }
@@ -751,26 +893,42 @@ impl Owners {
             match (self.ctx.get_at(&self.mcp), &manifest.mcp) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Mcp),
                 (None, None) => {}
-                (Some(mcp), Some(path)) => match read_content(path) {
-                    Ok(document) => {
-                        if let Err(error) = mcp
-                            .register_plugin(plugin.into(), dir.into(), document, &cancel)
-                            .await
-                        {
-                            outcome.refused.push(match &error {
-                                McpError::Settings(error) => refused_settings(Kind::Mcp, error),
-                                _ => refused(Kind::Mcp, &error),
-                            });
+                (Some(mcp), Some(path)) => {
+                    match utf8_path(dir).and_then(|dir| Ok((dir, read_content(path)?))) {
+                        Ok((dir, document)) => {
+                            if let Err(error) = mcp
+                                .register(crate::mcp::RegisterMcpPlugin {
+                                    plugin: plugin.into(),
+                                    dir,
+                                    document,
+                                })
+                                .await
+                            {
+                                outcome.refused.push((
+                                    Kind::Mcp,
+                                    error.to_string(),
+                                    error.reason(),
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = mcp
+                                .withdraw(crate::mcp::McpPluginRequest {
+                                    plugin: plugin.into(),
+                                })
+                                .await;
+                            self.keep_refusal(plugin, Kind::Mcp, &error);
+                            outcome.refused.push(refused_content(Kind::Mcp, &error));
                         }
                     }
-                    Err(error) => {
-                        let _ = mcp.withdraw_plugin(plugin.into(), &cancel).await;
-                        self.keep_refusal(plugin, Kind::Mcp, &error);
-                        outcome.refused.push(refused_content(Kind::Mcp, &error));
-                    }
-                },
+                }
                 (Some(mcp), None) => {
-                    if let Err(error) = mcp.withdraw_plugin(plugin.into(), &cancel).await {
+                    if let Err(error) = mcp
+                        .withdraw(crate::mcp::McpPluginRequest {
+                            plugin: plugin.into(),
+                        })
+                        .await
+                    {
                         tracing::warn!(%plugin, %error, "MCP withdrawal refused");
                     }
                 }
@@ -781,23 +939,42 @@ impl Owners {
             match (self.ctx.get_at(&self.hooks), &manifest.hooks) {
                 (None, Some(_)) => outcome.skipped.push(Kind::Hooks),
                 (None, None) => {}
-                (Some(hooks), Some(path)) => match read_content(path) {
-                    Ok(document) => {
-                        if let Err(error) = hooks
-                            .register_plugin(plugin.into(), dir.into(), document, &cancel)
-                            .await
-                        {
-                            outcome.refused.push(refused_settings(Kind::Hooks, &error));
+                (Some(hooks), Some(path)) => {
+                    match utf8_path(dir).and_then(|dir| Ok((dir, read_content(path)?))) {
+                        Ok((dir, document)) => {
+                            if let Err(error) = hooks
+                                .register(crate::hooks_settings::RegisterHooksPlugin {
+                                    plugin: plugin.into(),
+                                    dir,
+                                    document,
+                                })
+                                .await
+                            {
+                                outcome.refused.push((
+                                    Kind::Hooks,
+                                    error.to_string(),
+                                    error.reason(),
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            let _ = hooks
+                                .withdraw(crate::hooks_settings::HooksPluginRequest {
+                                    plugin: plugin.into(),
+                                })
+                                .await;
+                            self.keep_refusal(plugin, Kind::Hooks, &error);
+                            outcome.refused.push(refused_content(Kind::Hooks, &error));
                         }
                     }
-                    Err(error) => {
-                        let _ = hooks.withdraw_plugin(plugin.into(), &cancel).await;
-                        self.keep_refusal(plugin, Kind::Hooks, &error);
-                        outcome.refused.push(refused_content(Kind::Hooks, &error));
-                    }
-                },
+                }
                 (Some(hooks), None) => {
-                    if let Err(error) = hooks.withdraw_plugin(plugin.into(), &cancel).await {
+                    if let Err(error) = hooks
+                        .withdraw(crate::hooks_settings::HooksPluginRequest {
+                            plugin: plugin.into(),
+                        })
+                        .await
+                    {
                         tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
                     }
                 }
@@ -814,22 +991,33 @@ impl Owners {
         for kind in kinds {
             self.clear_refusal(plugin, *kind);
         }
-        let cancel = self.ctx.cancellation_token();
         if kinds.contains(&Kind::Skills)
             && let Some(catalog) = self.ctx.get_at(&self.skills)
-            && let Err(error) = catalog.withdraw_plugin(plugin).await
+            && let Err(error) = catalog
+                .withdraw(PluginRoot {
+                    plugin: plugin.into(),
+                })
+                .await
         {
             tracing::warn!(%plugin, %error, "Skills withdrawal refused");
         }
         if kinds.contains(&Kind::Mcp)
             && let Some(mcp) = self.ctx.get_at(&self.mcp)
-            && let Err(error) = mcp.withdraw_plugin(plugin.into(), &cancel).await
+            && let Err(error) = mcp
+                .withdraw(crate::mcp::McpPluginRequest {
+                    plugin: plugin.into(),
+                })
+                .await
         {
             tracing::warn!(%plugin, %error, "MCP withdrawal refused");
         }
         if kinds.contains(&Kind::Hooks)
             && let Some(hooks) = self.ctx.get_at(&self.hooks)
-            && let Err(error) = hooks.withdraw_plugin(plugin.into(), &cancel).await
+            && let Err(error) = hooks
+                .withdraw(crate::hooks_settings::HooksPluginRequest {
+                    plugin: plugin.into(),
+                })
+                .await
         {
             tracing::warn!(%plugin, %error, "Hooks withdrawal refused");
         }
@@ -859,9 +1047,25 @@ impl Owners {
         if manifest.skills.is_some()
             && let Some(catalog) = self.ctx.get_at(&self.skills)
         {
-            match catalog.plugin_issues(plugin).await {
-                Ok(issues) => found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e))),
-                Err(error) => found.push(refused(Kind::Skills, error)),
+            let own = self
+                .refusals
+                .lock()
+                .unwrap()
+                .get(&(plugin.to_owned(), Kind::Skills))
+                .cloned();
+            match own {
+                Some((detail, reason)) => found.push((Kind::Skills, detail, Some(reason))),
+                None => match catalog
+                    .issues(PluginRoot {
+                        plugin: plugin.into(),
+                    })
+                    .await
+                {
+                    Ok(issues) => {
+                        found.extend(skill_issues(issues).map(|e| refused(Kind::Skills, e)))
+                    }
+                    Err(error) => found.push(refused(Kind::Skills, error)),
+                },
             }
         }
         if manifest.mcp.is_some()
@@ -876,7 +1080,9 @@ impl Owners {
             match own {
                 Some((detail, reason)) => found.push((Kind::Mcp, detail, Some(reason))),
                 None => {
-                    if let Some((error, reason)) = mcp.plugin_refusal(plugin) {
+                    if let Some((error, reason)) = mcp.refusal(crate::mcp::McpPluginRequest {
+                        plugin: plugin.into(),
+                    }) {
                         found.push((Kind::Mcp, error, reason));
                     }
                 }
@@ -894,8 +1100,12 @@ impl Owners {
             match own {
                 Some((detail, reason)) => found.push((Kind::Hooks, detail, Some(reason))),
                 None => {
-                    if let Some((error, reason)) = hooks.plugin_refusal(plugin) {
-                        found.push((Kind::Hooks, error, reason));
+                    if let Some(refusal) =
+                        hooks.refusal(crate::hooks_settings::HooksPluginRequest {
+                            plugin: plugin.into(),
+                        })
+                    {
+                        found.push((Kind::Hooks, refusal.detail, refusal.reason));
                     }
                 }
             }
@@ -2063,8 +2273,8 @@ pub(crate) struct PluginManagerPlugin {
     loader: Key<Loader>,
     methods: Key<ManagementMethods>,
     parts: Key<PartRegistry>,
-    skills: Key<SkillsCatalogBinding>,
-    mcp: Key<McpServiceBinding>,
+    skills: Key<SkillsCatalog>,
+    mcp: Key<McpService>,
     hooks: Key<HooksService>,
     ui: Key<UiExtensions>,
     runtimes: Key<crate::runtime_manager::RuntimeService>,
@@ -2144,10 +2354,16 @@ impl DynPlugin for PluginManagerPlugin {
             let background = manager.clone();
             if self.plugin_tools {
                 let parts = ctx.require_at(&self.parts)?;
+                let operations = PluginOperations::new(manager.clone());
+                let withdrawn = operations.clone();
+                ctx.effect(move || async move {
+                    withdrawn.withdraw();
+                    Ok(())
+                })?;
                 parts.register(ctx, PartScope::Session, "PluginTools", move |mount| {
                     Ok(Some(Box::new(tools::PluginTools::new(
                         mount.names,
-                        manager.clone(),
+                        operations.clone(),
                     )?)))
                 })?;
             }
@@ -2159,5 +2375,185 @@ impl DynPlugin for PluginManagerPlugin {
             }
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+    use dim_agent_capabilities::host::CredentialVariablesHost;
+    use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus};
+    use dim_agent_runtime::{Modules, wait_active};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_utf8_plugin_paths_are_refused_without_registering_mangled_roots() {
+        let home = std::env::temp_dir().join(format!("plugin-non-utf8-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        let valid_dir = home.join("valid-kit");
+        let valid_skills = valid_dir.join("skills");
+        std::fs::create_dir_all(valid_skills.join("review")).unwrap();
+        std::fs::write(
+            valid_skills.join("review/SKILL.md"),
+            "---\nname: review\ndescription: Review\n---\nReview.",
+        )
+        .unwrap();
+        let mcp_file = valid_dir.join("mcp.json");
+        std::fs::write(
+            &mcp_file,
+            json!({"mcpServers": {"docs": {"command": "echo"}}}).to_string(),
+        )
+        .unwrap();
+        let hooks_file = valid_dir.join("hooks.json");
+        std::fs::write(
+            &hooks_file,
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let root = Ctx::root().unwrap();
+        let catalog = crate::catalog();
+        let names = Names::check(&catalog, &[], None);
+        root.provide_as::<dim_agent_runtime::PartRegistry>(Arc::new(
+            dim_agent_runtime::PartRegistry::default(),
+        ))
+        .unwrap();
+        root.provide(CredentialVariablesHost::new(Arc::new(
+            BTreeSet::<String>::new,
+        )))
+        .unwrap();
+        let platform = HostPlatform::from_facts(
+            HostFacts::from_process(ShellStatus::Unavailable {
+                code: "test",
+                reason: "test".into(),
+            })
+            .unwrap()
+            .with_home(home.clone()),
+        )
+        .unwrap();
+        root.provide_as::<HostPlatform>(Arc::new(platform)).unwrap();
+        let mut builtins = Modules::new();
+        let publication_name =
+            crate::mcp::McpPublication::register(&mut builtins, &catalog).unwrap();
+        let loader_plugin = rutis_loader::LoaderPlugin::new(builtins, Default::default());
+        let loader = loader_plugin.handle();
+        let loader_view = root.plugin(loader_plugin);
+        let stop = CancellationToken::new();
+        wait_active(&root, &[loader_view], Duration::from_secs(5), &stop)
+            .await
+            .unwrap();
+        loader
+            .reconcile(
+                vec![rutis_loader::Layer::new(
+                    "assembly",
+                    vec![rutis_loader::Patch {
+                        insert: Some(vec![json!({
+                            "id": publication_name,
+                            "name": publication_name
+                        })]),
+                        ..Default::default()
+                    }],
+                )],
+                None,
+            )
+            .await
+            .unwrap();
+        let views = [
+            root.plugin(FileStoragePlugin::new(vec![home.clone()])),
+            root.plugin(crate::settings::SettingsPlugin::new(&names, 0, vec![0]).unwrap()),
+            root.plugin(crate::methods::ManagementMethodsPlugin::typed(&catalog).unwrap()),
+            root.plugin(crate::skills_management::SkillsCatalogPlugin::new(&names).unwrap()),
+            root.plugin(crate::mcp::McpPlugin::new(&names, 0).unwrap()),
+            root.plugin(
+                crate::hooks_settings::HooksSettingsPlugin::new(&names, Some(home.clone()))
+                    .unwrap(),
+            ),
+        ];
+        wait_active(&root, &views, Duration::from_secs(5), &stop)
+            .await
+            .unwrap();
+
+        let owners = Owners::new(root.clone(), &names, Arc::default()).unwrap();
+        let skills = root.get::<SkillsCatalog>().unwrap();
+        let mcp = root.get::<McpService>().unwrap();
+        let hooks = root.get::<HooksService>().unwrap();
+        let all = [Kind::Skills, Kind::Mcp, Kind::Hooks];
+
+        let valid_manifest = Manifest {
+            name: "kit".into(),
+            version: None,
+            dependencies: None,
+            code: None,
+            skills: Some(valid_skills.clone()),
+            mcp: Some(mcp_file.clone()),
+            hooks: Some(hooks_file.clone()),
+            ui: None,
+        };
+        let mut outcome = Outcome::default();
+        owners
+            .register("kit", &valid_dir, &valid_manifest, &all, &mut outcome)
+            .await;
+        assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+        assert_eq!(skills.plugins().await.unwrap(), ["kit"]);
+        assert_eq!(mcp.plugins().await.unwrap(), ["kit"]);
+        assert_eq!(hooks.plugins().await.unwrap(), ["kit"]);
+
+        let non_utf8_dir = home.join(OsString::from_vec(b"plugin-\xff".to_vec()));
+        let non_utf8_skills = home.join(OsString::from_vec(b"skills-\xff".to_vec()));
+        let invalid_manifest = Manifest {
+            name: "kit".into(),
+            version: None,
+            dependencies: None,
+            code: None,
+            skills: Some(non_utf8_skills),
+            mcp: Some(mcp_file),
+            hooks: Some(hooks_file),
+            ui: None,
+        };
+        let mut rejected = Outcome::default();
+        owners
+            .register("kit", &non_utf8_dir, &invalid_manifest, &all, &mut rejected)
+            .await;
+        let refused_kinds: Vec<(Kind, Option<&'static str>)> = rejected
+            .refused
+            .iter()
+            .map(|(kind, _, reason)| (*kind, *reason))
+            .collect();
+        assert_eq!(
+            refused_kinds,
+            vec![
+                (Kind::Skills, Some("the path is not valid UTF-8")),
+                (Kind::Mcp, Some("the path is not valid UTF-8")),
+                (Kind::Hooks, Some("the path is not valid UTF-8")),
+            ]
+        );
+        assert!(
+            skills.plugins().await.unwrap().is_empty(),
+            "non-UTF-8 skills root must withdraw prior registration instead of registering a mangled path"
+        );
+        assert!(
+            mcp.plugins().await.unwrap().is_empty(),
+            "non-UTF-8 MCP dir must withdraw prior registration instead of registering a mangled path"
+        );
+        assert!(
+            hooks.plugins().await.unwrap().is_empty(),
+            "non-UTF-8 hooks dir must withdraw prior registration instead of registering a mangled path"
+        );
+        let reported: Vec<(Kind, Option<&'static str>)> = owners
+            .refused("kit", &invalid_manifest)
+            .await
+            .into_iter()
+            .map(|(kind, _, reason)| (kind, reason))
+            .collect();
+        assert_eq!(reported, refused_kinds);
+
+        stop.cancel();
+        root.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

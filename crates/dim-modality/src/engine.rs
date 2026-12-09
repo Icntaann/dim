@@ -13,13 +13,13 @@ use base64::read::DecoderReader;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::file_storage::EntryKind;
 use dim_agent_capabilities::host::{
-    CancelledFn, ModalityConnection, ModalityConnectionHost, ModalityTarget, ModelSelectionHost,
-    SelectableModelsHost, call_until_cancelled,
+    CancelledFn, ModalityConnection, ModalityConnectionHost, ModalityTarget, call_until_cancelled,
 };
 use dim_agent_capabilities::host_platform::{
     ConfinedReply, ConfinedRequest, HostPlatform, HostPlatformError, OutputLimits, SystemServices,
 };
 use dim_agent_capabilities::methods::{Progress, RpcError};
+use dim_agent_capabilities::provider_service::ProviderService;
 use dim_agent_types::ModelId;
 use dim_app_server::plugin_files::{NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead};
 use dim_app_server::settings::Settings;
@@ -432,8 +432,7 @@ async fn import_input(
 pub(crate) struct Shared {
     pub(crate) files: Arc<PluginFiles>,
     pub(crate) settings: Arc<Settings>,
-    pub(crate) selection: Arc<ModelSelectionHost>,
-    pub(crate) selectable: Arc<SelectableModelsHost>,
+    pub(crate) model: Arc<ProviderService>,
     pub(crate) ctx: Ctx,
     pub(crate) stop: CancellationToken,
     pub(crate) clock: Arc<dyn Clock>,
@@ -488,15 +487,10 @@ impl Read for PagedReader {
 }
 
 impl Shared {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per host handle the modality part is assembled from"
-    )]
     pub(crate) fn new(
         files: Arc<PluginFiles>,
         settings: Arc<Settings>,
-        selection: Arc<ModelSelectionHost>,
-        selectable: Arc<SelectableModelsHost>,
+        model: Arc<ProviderService>,
         ctx: Ctx,
         clock: Arc<dyn Clock>,
         ocr_helper: Option<PathBuf>,
@@ -505,8 +499,7 @@ impl Shared {
         Self {
             files,
             settings,
-            selection,
-            selectable,
+            model,
             ctx,
             stop: CancellationToken::new(),
             clock,
@@ -968,8 +961,7 @@ impl ModalityTasks {
         }
         let (_, evaluation) = crate::evaluate(
             &shared.settings,
-            &shared.selectable,
-            &shared.selection,
+            &shared.model,
             &shared.ctx,
             shared.ocr_helper.as_deref(),
             cancel,
@@ -1544,8 +1536,7 @@ impl ModalityTasks {
         let evaluation = tokio::select! {
             evaluation = evaluate(
                 &shared.settings,
-                &shared.selectable,
-                &shared.selection,
+                &shared.model,
                 &shared.ctx,
                 shared.ocr_helper.as_deref(),
                 cancel,

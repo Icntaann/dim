@@ -12,14 +12,15 @@ use crate::{
     steer::{REPLACED_BY_STEER, SteerMark},
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names,
-    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
@@ -72,7 +73,41 @@ struct Terminal<'a> {
     shown_thinking_part_id: Option<String>,
 }
 
-struct ModelProvider {
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProgress {
+    pub turn_id: Option<String>,
+    pub request_id: Option<String>,
+    pub text_part_id: Option<String>,
+    pub thinking_part_id: Option<String>,
+    pub thinking_started_at: Option<u64>,
+    pub text: String,
+    pub text_offset: u64,
+    pub thinking: String,
+    pub thinking_offset: u64,
+    pub tools: Vec<ToolProgress>,
+    pub retry: Option<RetryProgress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetryProgress {
+    pub attempt: u8,
+    pub max_attempts: u8,
+    pub retry_at_ms: u64,
+    pub kind: ModelFailureKind,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolProgress {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+pub struct ModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
@@ -83,6 +118,7 @@ struct ModelProvider {
     files: Option<Arc<SessionFiles>>,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
+    unloading: CancellationToken,
     progress: Arc<StateCell<ModelProgress>>,
 }
 impl ModelProvider {
@@ -596,8 +632,36 @@ impl ModelProvider {
     }
 }
 
+#[rutis::service]
+impl ModelProvider {
+    pub fn progress(&self) -> ModelProgress {
+        self.progress.get()
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe(
+        &self,
+        listener: Arc<
+            dyn Fn(ModelProgress) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: CancelledFn,
+    ) {
+        observe_cell(&self.progress, &self.unloading, listener, cancelled).await;
+    }
+}
+
+#[cfg(feature = "testing")]
+pub fn set_progress_for_test(provider: &ModelProvider, progress: ModelProgress) {
+    provider.progress.set(progress);
+}
+
 pub struct ModelProviderPlugin {
-    progress: Key<StateCell<ModelProgress>>,
+    service: Key<ModelProvider>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     binding: Key<crate::tool_binding::ToolBinding>,
@@ -616,7 +680,7 @@ impl ModelProviderPlugin {
     }
     fn with(names: &Names<'_>, resolves: bool) -> rutis::Result<Self> {
         Ok(Self {
-            progress: names.state_cell()?,
+            service: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             binding: names.key()?,
@@ -672,6 +736,7 @@ impl DynPlugin for ModelProviderPlugin {
                 files,
                 timeline,
                 lifecycle,
+                unloading: CancellationToken::new(),
                 progress: Arc::new(StateCell::new(ModelProgress::default())),
             });
             let owner = service.clone();
@@ -685,6 +750,7 @@ impl DynPlugin for ModelProviderPlugin {
                 }
                 owner.tasks.close();
                 owner.tasks.wait().await;
+                owner.unloading.cancel();
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
             let owner = service.clone();
@@ -809,7 +875,7 @@ impl DynPlugin for ModelProviderPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.progress.clone(), service.progress.clone())?;
+            ctx.provide_at(self.service.clone(), service)?;
             Ok(Effect::Done)
         })
     }

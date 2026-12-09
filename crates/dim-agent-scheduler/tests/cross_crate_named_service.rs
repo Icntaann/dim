@@ -26,15 +26,19 @@ impl DynPlugin for Probe {
                 for _ in 0..200 {
                     match rutis_bridge::session::call_service::<Value>(
                         &ctx,
-                        "sessionPermissions",
+                        "sessions",
                         "permissionDefaults",
                         (json!({}),),
                     )
                     .await
                     {
-                        Ok(value) => {
+                        Ok(value) if value.get("ok") == Some(&Value::Bool(true)) => {
                             let _ = observed.set(value);
                             return;
+                        }
+                        Ok(value) => {
+                            last = value.to_string();
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         Err(error) => {
                             last = error.to_string();
@@ -50,7 +54,7 @@ impl DynPlugin for Probe {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_native_process_plugin_reads_session_permissions_by_name() {
+async fn a_native_process_plugin_reads_permission_defaults_by_name() {
     let home = tempfile::tempdir().unwrap();
     std::fs::set_permissions(
         home.path(),
@@ -88,7 +92,7 @@ async fn a_native_process_plugin_reads_session_permissions_by_name() {
     assert!(value.get("error").is_none(), "{value}");
     assert_eq!(
         value,
-        json!({"preset":"read-only","allowedTools":[],"disallowedTools":[]}),
+        json!({"ok":true,"value":{"preset":"read-only","allowedTools":[],"disallowedTools":[]}}),
         "the reply is the host's default policy"
     );
     server.shutdown();

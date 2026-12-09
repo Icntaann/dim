@@ -15,7 +15,7 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readTool } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readSummaries, readTool } = await import("./read.ts")
 const { readBranchEntry } = await import("./read.ts")
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
@@ -415,4 +415,37 @@ test("structured MCP identity is read strictly from v3 projections", () => {
     call: { turn_id: "t", request_id: "r", call: { id: "c", name: "mcp_x", input: {}, mcp } },
   })
   assert.deepEqual(read.mcp, mcp)
+})
+
+test("session summaries preserve optional branch presence and reject malformed shapes", () => {
+  const base = {
+    sessionId: "s1",
+    cwd: "/work",
+    model: { providerId: "p", modelId: "m" },
+    createdAt: 1,
+    updatedAt: 2,
+    running: false,
+    sequence: 3,
+    title: null,
+    titleSource: null,
+    titleRevision: 0,
+  }
+  const [withBranches, withoutBranches] = readSummaries([
+    {
+      ...base,
+      branches: { defaultBranchId: "b1", branchCount: 3, openBranchCount: 2, hasBranches: true },
+    },
+    { ...base, sessionId: "s2" },
+  ])
+  assert.deepEqual(withBranches.branches, {
+    defaultBranchId: "b1",
+    branchCount: 3,
+    openBranchCount: 2,
+    hasBranches: true,
+  })
+  assert.equal(withoutBranches.branches, undefined)
+  assert.throws(
+    () => readSummaries([{ ...base, branches: { defaultBranchId: "main", branchCount: "1", openBranchCount: 1, hasBranches: false } }]),
+    ProtocolError,
+  )
 })

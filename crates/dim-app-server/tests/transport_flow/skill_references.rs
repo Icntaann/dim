@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::{HostFuture, ModelConnection, ModelDriver, ModelStream},
     skill_settings::{SkillSettings, SkillSettingsHost},
-    skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogBinding},
+    skills::{self, MemorySkillSettings, SkillsCatalog, SkillsManagement},
 };
 use dim_agent_runtime::PartRegistry;
 use dim_agent_runtime::SessionLines;
@@ -20,7 +20,7 @@ struct CatalogHost {
     platform: Arc<dim_agent_capabilities::host_platform::HostPlatform>,
     settings: Arc<dyn SkillSettings>,
     parts: Key<PartRegistry>,
-    catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>>,
+    catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>>,
 }
 impl DynPlugin for CatalogHost {
     fn name(&self) -> &str {
@@ -37,21 +37,19 @@ impl DynPlugin for CatalogHost {
             )?;
             let catalog = skills::SkillsCatalogPlugin::mount(
                 ctx,
-                (
-                    self.platform.clone(),
-                    Arc::new(SkillSettingsHost(self.settings.clone())),
-                ),
+                self.platform.clone(),
+                Arc::new(SkillSettingsHost(self.settings.clone())),
+                None,
             )
             .await?;
-            ctx.provide_at(dim_agent_capabilities::skills::owner_key(), catalog.clone())?;
-            let binding = Arc::new(SkillsCatalogBinding::new(catalog.clone()));
-            ctx.provide_as::<SkillsCatalogBinding>(binding.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("skillsCatalog"),
-                binding,
+            let management = Arc::new(SkillsManagement::new(catalog.clone()));
+            ctx.provide_at(
+                dim_agent_capabilities::skills::management_key(),
+                management.clone(),
             )?;
+            ctx.provide_as::<SkillsCatalog>(catalog)?;
             skills::register_parts(ctx, &parts)?;
-            *self.catalog.lock().unwrap() = Some(catalog);
+            *self.catalog.lock().unwrap() = Some(management);
             Ok(Effect::Done)
         })
     }
@@ -134,7 +132,7 @@ fn project_skill(
 fn build(
     home: &std::path::Path,
     model: Arc<Recording>,
-    catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>>,
+    catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>>,
 ) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
@@ -198,8 +196,8 @@ async fn serve_with(builder: AgentBuilder, database: Option<std::path::PathBuf>)
 async fn launch(
     home: &std::path::Path,
     model: Arc<Recording>,
-) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsCatalog>>>>) {
-    let catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>> = Default::default();
+) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsManagement>>>>) {
+    let catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>> = Default::default();
     let server = serve_with(build(home, model, catalog.clone()), None).await;
     (server, catalog)
 }
@@ -208,8 +206,8 @@ async fn launch_in_database(
     home: &std::path::Path,
     model: Arc<Recording>,
     database: &std::path::Path,
-) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsCatalog>>>>) {
-    let catalog: Arc<Mutex<Option<Arc<SkillsCatalog>>>> = Default::default();
+) -> (RunningServer, Arc<Mutex<Option<Arc<SkillsManagement>>>>) {
+    let catalog: Arc<Mutex<Option<Arc<SkillsManagement>>>> = Default::default();
     let server = serve_with(
         build(home, model, catalog.clone()),
         Some(database.to_owned()),

@@ -242,8 +242,496 @@ async fn catalog_is_not_advertised_without_native_storage() {
             .contains(&json!("session.catalog.sessionIds")),
         "a daemon without a store advertises no id filter either"
     );
-    assert_ok(&client.rpc("session.summaries", json!({})).await);
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.summaries.branches")),
+        "a storeless daemon still reports branch summaries for loaded Sessions"
+    );
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let listed = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&listed);
+    let row = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sessionId"] == id)
+        .expect("storeless summary row");
+    assert_eq!(
+        row["branches"],
+        json!({
+            "defaultBranchId": "main",
+            "branchCount": 1,
+            "openBranchCount": 1,
+            "hasBranches": false
+        }),
+        "{listed}"
+    );
     drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct NoopBranchPlugin;
+
+impl rutis::host::DynPlugin for NoopBranchPlugin {
+    fn name(&self) -> &str {
+        "test.branch-presence-gate"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![]
+    }
+    fn apply<'a>(
+        &'a self,
+        _ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async { Ok(rutis::host::Effect::Done) })
+    }
+}
+
+struct BranchPresenceFixture {
+    multi: String,
+    b1_id: String,
+    ended_only: String,
+    forked_id: String,
+    forked_only_failed: String,
+    childless: String,
+    corrupt_default: String,
+}
+
+impl BranchPresenceFixture {
+    fn all_ids(&self) -> Vec<&str> {
+        vec![
+            self.multi.as_str(),
+            self.ended_only.as_str(),
+            self.forked_id.as_str(),
+            self.forked_only_failed.as_str(),
+            self.childless.as_str(),
+            self.corrupt_default.as_str(),
+        ]
+    }
+}
+
+async fn seed_branch_presence_fixture(
+    client: &mut Client,
+    fail_branch: &std::sync::atomic::AtomicBool,
+) -> BranchPresenceFixture {
+    use std::sync::atomic::Ordering;
+
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.summaries.branches"))
+    );
+
+    async fn create_session(client: &mut Client) -> String {
+        let reply = client
+            .rpc("session.create", create(json!(["branch"])))
+            .await;
+        assert_ok(&reply);
+        reply["result"]["sessionId"].as_str().unwrap().to_owned()
+    }
+
+    async fn head_main(client: &mut Client, session: &str) -> u64 {
+        let page = client
+            .rpc(
+                "session.history",
+                json!({"sessionId": session, "branchId": "main", "after": 0, "limit": 256}),
+            )
+            .await;
+        assert_ok(&page);
+        page["result"]["through"].as_u64().unwrap()
+    }
+
+    async fn run_turn(client: &mut Client, session: &str, text: &str) {
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId": session, "text": text}),
+                )
+                .await,
+        );
+        assert_ok(
+            &client
+                .rpc("session.idle", json!({"sessionId": session}))
+                .await,
+        );
+    }
+
+    async fn trigger_failed_branch(
+        client: &mut Client,
+        fail_branch: &std::sync::atomic::AtomicBool,
+        session: &str,
+        at: u64,
+    ) {
+        fail_branch.store(true, Ordering::SeqCst);
+        let reply = client
+            .rpc(
+                "session.branch_create",
+                json!({
+                    "sessionId": session,
+                    "parentBranchId": "main",
+                    "at": at,
+                    "prompt": "failed child"
+                }),
+            )
+            .await;
+        fail_branch.store(false, Ordering::SeqCst);
+        assert_eq!(
+            reply["error"]["data"]["appError"], "session_build_failed",
+            "{reply}"
+        );
+        assert_ok(
+            &client
+                .rpc("session.idle", json!({"sessionId": session}))
+                .await,
+        );
+    }
+
+    let multi = create_session(client).await;
+    run_turn(client, &multi, "hello root").await;
+    let head_multi = head_main(client, &multi).await;
+    let b1 = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": multi,
+                "parentBranchId": "main",
+                "at": head_multi,
+                "prompt": "inspect bug",
+                "title": "Inspect bug"
+            }),
+        )
+        .await;
+    assert_ok(&b1);
+    let b1_id = b1["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b2 = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": multi,
+                "parentBranchId": "main",
+                "at": head_multi,
+                "prompt": "old spike",
+                "title": "Old spike"
+            }),
+        )
+        .await;
+    assert_ok(&b2);
+    let b2_id = b2["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": multi, "branchId": b2_id}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId": multi, "branchId": b1_id}),
+            )
+            .await,
+    );
+
+    let directory = client
+        .rpc("session.branches", json!({"sessionId": multi}))
+        .await;
+    assert_ok(&directory);
+    let dir_rows = directory["result"]["branches"].as_array().unwrap();
+    let title_of = |branch_id: &str| {
+        dir_rows
+            .iter()
+            .find(|row| row["branchId"] == branch_id)
+            .and_then(|row| row.get("title"))
+            .and_then(Value::as_str)
+    };
+    assert_eq!(title_of(&b1_id), Some("Inspect bug"), "{directory}");
+    assert_eq!(title_of(&b2_id), Some("Old spike"), "{directory}");
+
+    let ended_only = create_session(client).await;
+    run_turn(client, &ended_only, "ended branch check").await;
+    let head_ended = head_main(client, &ended_only).await;
+    let e1 = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": ended_only,
+                "parentBranchId": "main",
+                "at": head_ended,
+                "prompt": "short branch"
+            }),
+        )
+        .await;
+    assert_ok(&e1);
+    let e1_id = e1["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": ended_only, "branchId": e1_id}),
+            )
+            .await,
+    );
+    trigger_failed_branch(client, fail_branch, &ended_only, head_ended).await;
+    let fork_cut = head_main(client, &ended_only).await;
+    let forked = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId": ended_only, "at": fork_cut}),
+        )
+        .await;
+    assert_ok(&forked);
+    let forked_id = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let failed_only_source = create_session(client).await;
+    run_turn(client, &failed_only_source, "failed branch fork check").await;
+    let head_failed = head_main(client, &failed_only_source).await;
+    trigger_failed_branch(client, fail_branch, &failed_only_source, head_failed).await;
+    let failed_cut = head_main(client, &failed_only_source).await;
+    let forked_failed = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId": failed_only_source, "at": failed_cut}),
+        )
+        .await;
+    assert_ok(&forked_failed);
+    let forked_only_failed = forked_failed["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let childless = create_session(client).await;
+
+    let corrupt_default = create_session(client).await;
+    run_turn(client, &corrupt_default, "move default then corrupt").await;
+    let head_corrupt = head_main(client, &corrupt_default).await;
+    let c1 = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": corrupt_default,
+                "parentBranchId": "main",
+                "at": head_corrupt,
+                "prompt": "branch with corrupt default"
+            }),
+        )
+        .await;
+    assert_ok(&c1);
+    let c1_id = c1["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId": corrupt_default, "branchId": c1_id}),
+            )
+            .await,
+    );
+
+    let fixture = BranchPresenceFixture {
+        multi,
+        b1_id,
+        ended_only,
+        forked_id,
+        forked_only_failed,
+        childless,
+        corrupt_default,
+    };
+
+    let live_catalog = client
+        .rpc(
+            "session.catalog",
+            json!({"sessionIds": fixture.all_ids(), "limit": 50}),
+        )
+        .await;
+    assert_ok(&live_catalog);
+    let live_multi = live_catalog["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sessionId"] == fixture.multi)
+        .expect("live multi row");
+    assert_eq!(
+        live_multi["branches"],
+        json!({
+            "defaultBranchId": fixture.b1_id,
+            "branchCount": 3,
+            "openBranchCount": 2,
+            "hasBranches": true
+        }),
+        "{live_catalog}"
+    );
+
+    fixture
+}
+
+async fn assert_cold_branch_presence(
+    client: &mut Client,
+    agent: &dim_agent_runtime::Agent,
+    fixture: &BranchPresenceFixture,
+) {
+    assert!(agent.sessions().is_empty());
+
+    let cold_catalog = client
+        .rpc(
+            "session.catalog",
+            json!({"sessionIds": fixture.all_ids(), "limit": 50}),
+        )
+        .await;
+    assert_ok(&cold_catalog);
+    let cold_summaries = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&cold_summaries);
+    assert!(
+        agent.sessions().is_empty(),
+        "reading branch summaries must not load unopened Sessions"
+    );
+
+    for rows in [
+        cold_catalog["result"]["sessions"].as_array().unwrap(),
+        cold_summaries["result"].as_array().unwrap(),
+    ] {
+        let find = |id: &str| {
+            rows.iter()
+                .find(|row| row["sessionId"] == id)
+                .unwrap_or_else(|| panic!("missing session {id} in {rows:?}"))
+        };
+        assert_eq!(
+            find(&fixture.multi)["branches"],
+            json!({
+                "defaultBranchId": fixture.b1_id,
+                "branchCount": 3,
+                "openBranchCount": 2,
+                "hasBranches": true
+            })
+        );
+        assert_eq!(
+            find(&fixture.ended_only)["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 2,
+                "openBranchCount": 1,
+                "hasBranches": true
+            })
+        );
+        assert_eq!(
+            find(&fixture.forked_id)["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 2,
+                "openBranchCount": 1,
+                "hasBranches": true
+            }),
+            "copied failed child must be excluded while copied real child remains ended"
+        );
+        assert_eq!(
+            find(&fixture.forked_only_failed)["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            }),
+            "fork with only a copied failed child must exclude it from branchCount"
+        );
+        assert_eq!(
+            find(&fixture.childless)["branches"],
+            json!({
+                "defaultBranchId": "main",
+                "branchCount": 1,
+                "openBranchCount": 1,
+                "hasBranches": false
+            })
+        );
+        assert!(
+            find(&fixture.corrupt_default).get("branches").is_none(),
+            "corrupt branch/default must omit branches rather than fail or lie"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_and_summaries_report_branch_presence_without_loading_sessions_or_reading_history()
+{
+    let store = Store::new();
+    let fail_branch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = fail_branch.clone();
+    let (server, agent) = launch_with(Arc::new(MockTools), store.config(), move |builder| {
+        builder.require_feature(Feature::new("test.branch-presence-gate").branch(
+            "test.branch-presence-gate",
+            move |_names| {
+                if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(rutis::host::ErrorKind::PluginFailed(
+                        "forced branch build failure".into(),
+                    )
+                    .into());
+                }
+                Ok(Box::new(NoopBranchPlugin))
+            },
+        ));
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let fixture = seed_branch_presence_fixture(&mut client, &fail_branch).await;
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    {
+        let connection = store.connection();
+        let copied_rows: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM timeline_branches WHERE session_id=?1",
+                [&fixture.forked_only_failed],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            copied_rows, 2,
+            "fork must store the copied failed branch row so failed-child filtering is exercised"
+        );
+        connection
+            .execute(
+                "UPDATE timeline_events SET body='{}' WHERE session_id=?1 AND kind='input/message'",
+                [&fixture.multi],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE timeline_events SET body='not json' WHERE session_id=?1 AND kind='branch/default'",
+                [&fixture.corrupt_default],
+            )
+            .unwrap();
+    }
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_cold_branch_presence(&mut client, &agent, &fixture).await;
+
+    drop(client);
+    drop(agent);
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1974,6 +2462,85 @@ async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
             .unwrap()
             .is_empty()
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_catalog_branch_presence_matches_sqlite_across_restart() {
+    let url_file = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap();
+    let url = std::fs::read_to_string(&url_file).unwrap();
+    let store = Store::new();
+    let config = || ServerConfig {
+        session_postgres_url_file: Some(url_file.clone().into()),
+        ..store.config()
+    };
+    let fail_branch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed = fail_branch.clone();
+    let (server, agent) = launch_with(Arc::new(MockTools), config(), move |builder| {
+        builder.require_feature(Feature::new("test.branch-presence-gate").branch(
+            "test.branch-presence-gate",
+            move |_names| {
+                if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(rutis::host::ErrorKind::PluginFailed(
+                        "forced branch build failure".into(),
+                    )
+                    .into());
+                }
+                Ok(Box::new(NoopBranchPlugin))
+            },
+        ));
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let fixture = seed_branch_presence_fixture(&mut client, &fail_branch).await;
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (pg, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let copied_rows: i64 = pg
+        .query_one(
+            "SELECT count(*) FROM timeline_branches WHERE session_id = $1",
+            &[&fixture.forked_only_failed],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        copied_rows, 2,
+        "fork must store the copied failed branch row so failed-child filtering is exercised"
+    );
+    pg.execute(
+        "UPDATE timeline_payloads p SET body = '{}'::bytea \
+         FROM timeline_events e \
+         WHERE p.session_id = e.session_id AND p.branch_id = e.branch_id \
+           AND p.sequence = e.sequence AND e.session_id = $1 AND e.kind = 'input/message'",
+        &[&fixture.multi],
+    )
+    .await
+    .unwrap();
+    pg.execute(
+        "UPDATE timeline_events SET default_branch = NULL \
+         WHERE session_id = $1 AND branch_id = 'main' AND kind = 'branch/default'",
+        &[&fixture.corrupt_default],
+    )
+    .await
+    .unwrap();
+    drop(pg);
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_cold_branch_presence(&mut client, &agent, &fixture).await;
+
+    drop(client);
+    drop(agent);
     server.shutdown();
     server.join().await.unwrap();
 }

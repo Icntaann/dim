@@ -1,8 +1,10 @@
+use crate::support;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::AgentLoop,
     defaults,
     host::*,
+    model_provider::{ModelProgress, ToolProgress},
     tool_registry::definition,
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -31,7 +33,7 @@ fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuil
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(ToolHost::new(tools)))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -584,7 +586,7 @@ async fn run_announcing_failure(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -781,7 +783,7 @@ async fn a_continuation_spends_the_rest_of_the_failed_request_chain() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -846,7 +848,7 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
     let release = Arc::new(Notify::new());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -877,13 +879,12 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command = dim_agent_capabilities::agent_loop::compact(
-        &session
-            .line("main")
-            .and_then(|owner| owner.service::<AgentLoop>())
-            .unwrap(),
-    )
-    .unwrap();
+    let command = session
+        .line("main")
+        .and_then(|owner| owner.service::<AgentLoop>())
+        .unwrap()
+        .compact()
+        .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1904,7 +1905,7 @@ async fn recovery_agent_with(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -2170,7 +2171,7 @@ async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2270,7 +2271,7 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2393,7 +2394,7 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
             };
             let mut builder = AgentBuilder::new(AgentConfig::default());
             builder
-                .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+                .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
                 .session_value(Arc::new(
                     dim_agent_capabilities::history::HistoryRenderer::default(),
                 ))
@@ -2763,20 +2764,12 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("retry progress".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session
-        .line("main")
-        .map(|owner| owner.on::<ModelProgress>())
-        .unwrap()
-        .unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
         .unwrap();
-    let retry = session
-        .line("main")
-        .map(|owner| owner.get::<ModelProgress>())
-        .unwrap()
-        .unwrap()
+    let retry = support::model_progress(&session, "main")
         .retry
         .expect("a retry while sleeping");
     assert_eq!((retry.attempt, retry.max_attempts), (2, 8));
@@ -2796,15 +2789,7 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
     resume.notify_one();
     session.stop("main", "done".into()).await.unwrap();
     session.idle("main").await.unwrap();
-    assert!(
-        session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap()
-            .retry
-            .is_none()
-    );
+    assert!(support::model_progress(&session, "main").retry.is_none());
     agent.close().await.unwrap();
 
     let (agent, session, _) = recovery_agent(25, None).await;
@@ -2812,26 +2797,14 @@ async fn a_running_retry_is_progress_and_clears_when_the_attempt_starts() {
         .submit("cancelled retry".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut progress = session
-        .line("main")
-        .map(|owner| owner.on::<ModelProgress>())
-        .unwrap()
-        .unwrap();
+    let mut progress = support::observe_progress(&session, "main").await;
     progress
         .wait_for(|progress| progress.retry.is_some())
         .await
         .unwrap();
     session.stop("main", "user stopped".into()).await.unwrap();
     session.idle("main").await.unwrap();
-    assert!(
-        session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap()
-            .retry
-            .is_none()
-    );
+    assert!(support::model_progress(&session, "main").retry.is_none());
     agent.close().await.unwrap();
 }
 
@@ -3042,11 +3015,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session
-            .line("main")
-            .map(|owner| owner.on::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let outputs = |events: &[Arc<AgentEvent>]| -> Vec<String> {
             events
                 .iter()
@@ -3075,11 +3044,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.thinking == "deep thought")
             .await
             .unwrap();
-        let open = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let open = support::model_progress(&session, "main");
         let thinking_part = open
             .thinking_part_id
             .clone()
@@ -3097,11 +3062,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             .wait_for(|progress| progress.text == "Hello" && progress.thinking.is_empty())
             .await
             .unwrap();
-        let shown = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let shown = support::model_progress(&session, "main");
         assert_eq!((shown.text_offset, shown.thinking_offset), (0, 12));
         let first_text_part = shown.text_part_id.clone().expect("first text part id");
         for id in [&thinking_part, &first_text_part] {
@@ -3152,11 +3113,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
                 "start:call"
             ]
         );
-        let shown = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let shown = support::model_progress(&session, "main");
         assert_eq!((shown.text_offset, shown.thinking_offset), (9005, 12));
         assert!(shown.thinking_started_at.is_none());
         send(vec![
@@ -3210,11 +3167,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
             "only the first event carries the block id"
         );
         assert_eq!(
-            session
-                .line("main")
-                .map(|owner| owner.get::<ModelProgress>())
-                .unwrap()
-                .unwrap(),
+            support::model_progress(&session, "main"),
             ModelProgress::default()
         );
         agent.close().await.unwrap();
@@ -3241,11 +3194,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session
-            .line("main")
-            .map(|owner| owner.on::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3261,11 +3210,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first")
             .await
             .unwrap();
-        let open = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let open = support::model_progress(&session, "main");
         let part_id = open
             .thinking_part_id
             .clone()
@@ -3278,11 +3223,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "first second")
             .await
             .unwrap();
-        let open = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let open = support::model_progress(&session, "main");
         assert_eq!(open.thinking_part_id.as_deref(), Some(part_id.as_str()));
         assert_eq!(open.thinking_started_at, Some(started_at));
 
@@ -3294,11 +3235,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking_offset == 12 && progress.thinking.is_empty())
             .await
             .unwrap();
-        let open = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let open = support::model_progress(&session, "main");
         assert_eq!(
             open.thinking_part_id.as_deref(),
             Some(part_id.as_str()),
@@ -3311,11 +3248,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.text == "answer")
             .await
             .unwrap();
-        let open = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let open = support::model_progress(&session, "main");
         assert_eq!(open.thinking_started_at, None);
 
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3324,11 +3257,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.thinking == "again")
             .await
             .unwrap();
-        let next = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let next = support::model_progress(&session, "main");
         let next_part_id = next.thinking_part_id.clone().expect("next part id");
         let next_started_at = next.thinking_started_at.expect("next start");
         assert_ne!(next_part_id, part_id);
@@ -3350,11 +3279,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
             .wait_for(|progress| progress.tools.iter().any(|tool| tool.call_id == "call"))
             .await
             .unwrap();
-        let shown = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let shown = support::model_progress(&session, "main");
         assert!(
             shown.thinking_part_id.is_none(),
             "a tool start ends the thought"
@@ -3427,11 +3352,7 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session
-            .line("main")
-            .map(|owner| owner.on::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let send = |list: Vec<ModelChunk>| {
             for chunk in list {
                 chunks.send(chunk).unwrap();
@@ -3447,11 +3368,7 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .wait_for(|progress| progress.thinking == "first")
             .await
             .unwrap();
-        let thinking_id = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap()
+        let thinking_id = support::model_progress(&session, "main")
             .thinking_part_id
             .expect("open thinking part id");
         send(vec![
@@ -3477,11 +3394,7 @@ async fn end_markers_do_not_split_adjacent_blocks() {
             .wait_for(|progress| progress.text == "a")
             .await
             .unwrap();
-        let text_id = session
-            .line("main")
-            .map(|owner| owner.get::<ModelProgress>())
-            .unwrap()
-            .unwrap()
+        let text_id = support::model_progress(&session, "main")
             .text_part_id
             .expect("open text part id");
         send(vec![ModelChunk::TextEnd, ModelChunk::Text("b".into())]);
@@ -3550,11 +3463,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
             .submit("go".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        let mut progress = session
-            .line("main")
-            .map(|owner| owner.on::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         let texts = async || -> Vec<String> {
             chain_events(&session, "main", ..)
                 .await
@@ -4822,7 +4731,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -4955,7 +4864,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(
                 dim_agent_capabilities::history::HistoryRenderer::default(),
             ))
@@ -5093,7 +5002,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))
@@ -5999,11 +5908,13 @@ impl ResolveModelConnection for NoConnection {
 async fn tool_result_estimates(with_image: bool) -> Vec<f64> {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
-        .session_value(Arc::new(ToolHost(Arc::new(Screenshot(if with_image {
-            vec![tool_image("image/png", Some(TOOL_IMAGE), None)]
-        } else {
-            vec![]
-        })))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(Screenshot(
+            if with_image {
+                vec![tool_image("image/png", Some(TOOL_IMAGE), None)]
+            } else {
+                vec![]
+            },
+        )))))
         .session_value(Arc::new(
             dim_agent_capabilities::history::HistoryRenderer::default(),
         ))

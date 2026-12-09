@@ -1,5 +1,5 @@
 use crate::{
-    host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
+    host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::background::{WAKE_TASK_TAG, tagged},
 };
@@ -97,7 +97,7 @@ impl State {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WaitRequest {
+pub struct WaitCallRequest {
     #[serde(default)]
     pub task_id: Option<String>,
     pub timeout_ms: u64,
@@ -114,33 +114,10 @@ pub struct Wait {
 
 #[rutis::service]
 impl Wait {
-    pub async fn wait_for(&self, request: WaitRequest) -> Result<WaitResult, WaitCallError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
+    pub async fn wait(&self, request: WaitCallRequest) -> Result<WaitResult, WaitCallError> {
         self.arrival(
             request.task_id.as_deref(),
             Duration::from_millis(request.timeout_ms),
-            cancel,
-        )
-        .await
-    }
-
-    pub async fn wait(
-        &self,
-        task_id: Option<String>,
-        timeout_ms: u64,
-        cancelled: CancelledFn,
-    ) -> Result<WaitResult, WaitCallError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(
-            cancelled,
-            cancel.clone(),
-            self.arrival(
-                task_id.as_deref(),
-                Duration::from_millis(timeout_ms),
-                cancel,
-            ),
         )
         .await
     }
@@ -258,7 +235,6 @@ impl Wait {
         &self,
         task_id: Option<&str>,
         timeout: Duration,
-        cancel: CancellationToken,
     ) -> Result<WaitResult, WaitCallError> {
         let _call = {
             let mut state = self.state.lock().unwrap();
@@ -276,11 +252,6 @@ impl Wait {
         });
         let started = Instant::now();
         let waited = || started.elapsed().as_millis() as u64;
-        if cancel.is_cancelled() {
-            return Ok(WaitResult::Interrupted {
-                waited_ms: waited(),
-            });
-        }
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         loop {
@@ -315,7 +286,6 @@ impl Wait {
                 _ = self.generation.cancelled() => return Err(WaitCallError::Reloading),
                 _ = &mut arrived => continue,
                 _ = &mut deadline => WaitResult::Timeout { waited_ms: waited() },
-                _ = cancel.cancelled() => WaitResult::Interrupted { waited_ms: waited() },
             };
             return if self.generation.is_cancelled() {
                 Err(WaitCallError::Reloading)
@@ -327,12 +297,10 @@ impl Wait {
 }
 
 #[cfg(feature = "testing")]
-impl Wait {
-    pub fn subscription(&self) -> testing::Subscription {
-        let (signal, subscribed) = tokio::sync::mpsc::unbounded_channel();
-        *self.subscribed.lock().unwrap() = Some(signal);
-        testing::Subscription { signal: subscribed }
-    }
+pub fn subscribe(wait: &Wait) -> testing::Subscription {
+    let (signal, subscribed) = tokio::sync::mpsc::unbounded_channel();
+    *wait.subscribed.lock().unwrap() = Some(signal);
+    testing::Subscription { signal: subscribed }
 }
 
 fn wait_definition() -> ToolDefinition {
@@ -394,35 +362,37 @@ impl WaitTool {
                 }
             },
         };
-        let request = WaitRequest {
+        let request = WaitCallRequest {
             task_id,
             timeout_ms,
         };
         let call = self.scope.line_call(LineCall::new(
             context.branch_id.clone(),
             "wait",
-            "waitFor",
+            "wait",
             vec![serde_json::to_value(&request).expect("a wait request is data")],
         ));
         let started = std::time::Instant::now();
-        let result = match tokio::select! {
+        let result = tokio::select! {
             reply = call => match reply {
                 Ok(reply) => serde_json::from_value::<WaitResult>(reply.unwrap_or_default())
-                    .map_err(|error| HostError::failed(error.to_string())),
-                Err(error) => Err(HostError::failed(error.to_string())),
+                    .map_err(|error| HostError::failed(error.to_string()))?,
+                Err(dim_agent_runtime::RouteError::Owner {
+                    code: Some(code),
+                    message,
+                    ..
+                }) if code == "AlreadyWaiting" => return Ok(ToolResult::error(message)),
+                Err(dim_agent_runtime::RouteError::Owner {
+                    code: Some(code),
+                    ..
+                }) if code == "Reloading" => {
+                    return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
+                }
+                Err(error) => return Err(HostError::failed(error.to_string())),
             },
-            _ = cancel.cancelled() => Ok(WaitResult::Interrupted {
+            _ = cancel.cancelled() => WaitResult::Interrupted {
                 waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            }),
-        } {
-            Ok(result) => result,
-            Err(error) if error.to_string() == WaitCallError::AlreadyWaiting.to_string() => {
-                return Ok(ToolResult::error(WaitCallError::AlreadyWaiting.to_string()));
-            }
-            Err(error) if error.to_string() == WaitCallError::Reloading.to_string() => {
-                return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
-            }
-            Err(error) => return Err(error),
+            },
         };
         let content = match &result {
             WaitResult::Notification { task_ids, .. } => {

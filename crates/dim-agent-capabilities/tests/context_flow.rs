@@ -1,5 +1,6 @@
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
+    agent_loop::AgentLoop,
     defaults,
     history::{
         HistoryEntry, HistoryRenderer, project_context_history, project_history, summary_message,
@@ -249,7 +250,7 @@ fn builder_with_prepare(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(history))
         .session_value(Arc::new(PrepareContextHost(prepare)))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context)))))
@@ -1710,9 +1711,9 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
         assert_eq!(
             session
                 .line("main")
-                .map(|owner| owner.get::<LoopSnapshot>())
+                .and_then(|owner| owner.service::<AgentLoop>())
                 .unwrap()
-                .unwrap()
+                .state()
                 .turn_id,
             None
         );
@@ -2076,7 +2077,7 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(context.clone())))))

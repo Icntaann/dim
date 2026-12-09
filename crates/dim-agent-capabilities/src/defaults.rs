@@ -9,7 +9,7 @@ use crate::{
     input_queue::InputQueuePlugin,
     model_provider::ModelProviderPlugin,
     permission::{PermissionPlugin, PermissionRules},
-    prompt::{InitialPromptConfiguration, PromptPlugin},
+    prompt::PromptPlugin,
     prompt_sources::PromptSourcesConfig,
     session_broadcast::{SessionBroadcastEndPlugin, SessionBroadcastPlugin},
     summary_strategy::{ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin},
@@ -67,10 +67,8 @@ fn install_profile(
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
     branch_text: BranchToolConfig,
 ) {
-    builder
-        .session_data_value(Arc::new(PromptHost(host)))
-        .session_value(Arc::new(InitialPromptConfiguration::fixed(initial)))
-        .session_value(Arc::new(PermissionRules::empty()));
+    crate::prompt_sources::install_fixed(builder, host, initial);
+    builder.session_value(Arc::new(PermissionRules::empty()));
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
 
@@ -326,7 +324,7 @@ impl ToolDriver for NoTools {
 
 pub fn tool_host(builder: &mut AgentBuilder, driver: Arc<dyn ToolDriver>) {
     crate::register_names(builder);
-    builder.session_value(Arc::new(ToolHost(driver)));
+    builder.session_value(Arc::new(ToolHost::new(driver)));
 }
 
 pub fn mock_model_hosts(builder: &mut AgentBuilder) {

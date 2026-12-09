@@ -8,7 +8,9 @@ use crate::{
         CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
     },
 };
-use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
+use dim_agent_capabilities::{
+    approval::Approval, methods::RpcError, provider_service::ProviderService,
+};
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
     Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
@@ -22,7 +24,6 @@ use rutis::host::{
     BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
 };
 use rutis::{Ctx, Event, Plugin};
-use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
 use rutis_loader::edit::{Instance, InstanceResult};
 use rutis_loader::resolve::Build;
@@ -46,7 +47,9 @@ pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 
 mod sessions;
 pub use sessions::{
-    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionPermissions, SessionRef, SessionsError,
+    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
+    LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
+    Sessions, SessionsError, SessionsFailure, SessionsReply,
 };
 
 struct SessionCleanup {
@@ -84,15 +87,54 @@ impl Drop for SessionCleanup {
     }
 }
 
-struct StartedSession {
+pub(crate) struct StartedSession {
     session: Session,
     cleanup: SessionCleanup,
 }
 
 impl StartedSession {
+    fn session(&self) -> &Session {
+        &self.session
+    }
+
     fn into_session(mut self) -> Session {
         self.cleanup.disarm();
         self.session
+    }
+
+    async fn discard(self) {
+        self.cleanup.discard().await;
+    }
+}
+
+pub(crate) enum PendingSession {
+    Session(StartedSession),
+    Worktree(Box<crate::worktrees::Creation<StartedSession>>),
+}
+
+impl PendingSession {
+    pub(crate) fn session(&self) -> &Session {
+        match self {
+            Self::Session(started) => started.session(),
+            Self::Worktree(creation) => creation.value().session(),
+        }
+    }
+
+    pub(crate) fn adopt(self) -> (Session, Option<CreatedWorktreeReply>) {
+        match self {
+            Self::Session(started) => (started.into_session(), None),
+            Self::Worktree(creation) => {
+                let (created, started) = (*creation).adopt();
+                (started.into_session(), Some(created.reply()))
+            }
+        }
+    }
+
+    pub(crate) async fn discard(self) {
+        match self {
+            Self::Session(started) => started.discard().await,
+            Self::Worktree(creation) => (*creation).discard().await,
+        }
     }
 }
 
@@ -489,11 +531,8 @@ impl Plugin for AgentDirectoryPlugin {
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_at::<dyn HostDispatch>(
-            host_key("sessions"),
-            Arc::new(sessions::SessionsService(ctx.clone())),
-        )?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
         Ok(())
     }
 }
@@ -682,9 +721,9 @@ impl AgentIndex {
     pub(crate) fn selects_models(&self) -> bool {
         self.selects_models
     }
-    pub(crate) fn model_selection(&self) -> Option<Arc<ModelSelectionHost>> {
+    pub(crate) fn provider_service(&self) -> Option<Arc<ProviderService>> {
         self.selects_models
-            .then(|| self.ctx.get()?.get::<ModelSelectionHost>())
+            .then(|| self.ctx.get()?.get::<ProviderService>())
             .flatten()
     }
     const SUMMARY_SCAN_MAX_FACTS: NonZeroU64 = NonZeroU64::new(256).unwrap();
@@ -1322,6 +1361,9 @@ impl AgentIndex {
                 continue;
             };
             summary.attention = Some(SessionAttention::read(&session));
+            if let Ok(directory) = crate::session_tree::directory(&session) {
+                summary.branches = Some(crate::protocol::BranchSummary::from_directory(&directory));
+            }
             match default_line(&session).and_then(|default| {
                 self.line(&summary.session.session_id, &default)
                     .and_then(|line| line.context().state())
@@ -1750,7 +1792,7 @@ impl AgentIndex {
     pub(crate) async fn create_with_worktree<F>(
         self: &Arc<Self>,
         host: &Arc<AgentHost>,
-        mut config: SessionConfig,
+        config: SessionConfig,
         version: u32,
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
@@ -1760,11 +1802,34 @@ impl AgentIndex {
     where
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
+        Ok(self
+            .start_with_worktree(host, config, version, origin, request, launch, finish)
+            .await?
+            .adopt())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn start_with_worktree<F>(
+        self: &Arc<Self>,
+        host: &Arc<AgentHost>,
+        mut config: SessionConfig,
+        version: u32,
+        origin: SessionOrigin,
+        request: Option<CreateWorktree>,
+        launch: Option<LaunchKeyInput>,
+        finish: F,
+    ) -> Result<PendingSession, CreateSessionError>
+    where
+        F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
+    {
         let Some(request) = request else {
             let started = self
                 .start_session(host, config, version, origin, None, launch, finish)
                 .await?;
-            return Ok((started.into_session(), None));
+            return Ok(PendingSession::Session(started));
         };
         let Some(managed) = self.managed.clone() else {
             return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
@@ -1801,10 +1866,7 @@ impl AgentIndex {
             })
             .await;
         match created {
-            Ok(creation) => {
-                let (created, started) = creation.adopt();
-                Ok((started.into_session(), Some(created.reply())))
-            }
+            Ok(creation) => Ok(PendingSession::Worktree(Box::new(creation))),
             Err(WorktreeCreateError::Worktree(error)) => Err(CreateSessionError::Worktree(error)),
             Err(WorktreeCreateError::Start(error)) => Err(error),
         }
@@ -2866,7 +2928,7 @@ impl Plugin for AgentScopePlugin {
     async fn apply(&self, ctx: &Ctx, (directory, loader): Self::Deps) -> rutis::Result {
         let spec = &self.0;
         let slot = Arc::new(Mutex::new(None));
-        let sessions = ctx.plugin(Sessions(slot.clone()));
+        let sessions = ctx.plugin(SessionHost(slot.clone()));
         (&sessions).await.map_err(|error| {
             rutis::Error::from(ErrorKind::PluginFailed(
                 format!("Session host failed: {error}").into(),
@@ -2902,8 +2964,8 @@ impl Plugin for AgentScopePlugin {
     }
 }
 
-struct Sessions(Arc<Mutex<Option<Ctx>>>);
-impl Plugin for Sessions {
+struct SessionHost(Arc<Mutex<Option<Ctx>>>);
+impl Plugin for SessionHost {
     type Deps = ();
     fn name(&self) -> &str {
         "Sessions"

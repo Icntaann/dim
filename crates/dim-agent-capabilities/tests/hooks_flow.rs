@@ -1,4 +1,5 @@
 use dim_agent_capabilities::{
+    approval::DecideRequest,
     defaults,
     history::HistoryRenderer,
     hooks::{
@@ -2165,7 +2166,10 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     for _ in 0..200 {
@@ -2269,7 +2273,10 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     std::fs::write(&release, "").unwrap();
@@ -2316,7 +2323,10 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(&approval_id, ApprovalDecision::Deny)
+        .decide(DecideRequest::new(
+            approval_id.to_owned(),
+            ApprovalDecision::Deny,
+        ))
         .await
         .unwrap();
     session.idle("main").await.unwrap();
@@ -4294,7 +4304,7 @@ async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision
         .line("main")
         .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
-        .respond(approval_id, decision)
+        .decide(DecideRequest::new(approval_id.to_owned(), decision))
         .await
         .unwrap();
 }
@@ -5007,7 +5017,10 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
             .line("main")
             .and_then(|line| line.service::<dim_agent_capabilities::approval::Approval>())
             .unwrap()
-            .respond(&request, ApprovalDecision::Allow)
+            .decide(dim_agent_capabilities::approval::DecideRequest::new(
+                &request,
+                ApprovalDecision::Allow,
+            ))
             .await;
         assert!(
             answered.is_ok(),

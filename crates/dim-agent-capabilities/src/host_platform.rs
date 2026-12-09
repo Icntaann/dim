@@ -35,6 +35,8 @@ pub mod testing;
 pub use output::{Decoder, OutputPage, OutputPageError, truncate_preview};
 pub(crate) use task::{OutputRecord, TaskKind, TaskRecord, TaskStatus, Terminal};
 
+#[cfg(feature = "testing")]
+pub use confined::confined_for_test;
 pub use confined::{
     ConfinedError, ConfinedOutput, ConfinedSpec, ConfinedStream, Confinement, SystemServices,
 };
@@ -4515,7 +4517,7 @@ pub(crate) mod shell {
     }
 
     impl HostPlatform {
-        pub(crate) async fn start_shell(
+        pub(super) async fn start_shell(
             &self,
             id: &str,
             cwd: &Path,

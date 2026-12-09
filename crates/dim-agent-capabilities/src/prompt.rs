@@ -5,8 +5,8 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
-    host::{HostError, PromptHost},
     prompt_guide::GuideEntries,
+    prompt_sources::{PromptLoadError, PromptSources},
     prompt_state::PromptSnapshot,
 };
 use dim_agent_runtime::*;
@@ -43,22 +43,6 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
     Ok(())
 }
 
-pub struct InitialPromptConfiguration(Box<dyn Fn() -> Option<ConfigureUpdate> + Send + Sync>);
-#[rutis::service]
-impl InitialPromptConfiguration {
-    #[service(skip)]
-    pub fn fixed(update: Option<ConfigureUpdate>) -> Self {
-        Self(Box::new(move || update.clone()))
-    }
-    #[service(skip)]
-    pub fn read(read: impl Fn() -> Option<ConfigureUpdate> + Send + Sync + 'static) -> Self {
-        Self(Box::new(read))
-    }
-    pub fn get(&self) -> Option<ConfigureUpdate> {
-        (self.0)()
-    }
-}
-
 fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<InputBlock> {
     context_changes(before, changes, false)
 }
@@ -91,11 +75,12 @@ enum Adoption {
 
 struct Pending {
     update: ConfigureUpdate,
+    versions: BTreeMap<Key, u64>,
     cancel: CancellationToken,
     started: bool,
     loaded: Option<Result<LoadedPrompts>>,
     waiting_through: Option<u64>,
-    reply: Option<oneshot::Sender<Result<ConfigureOutcome>>>,
+    reply: Vec<oneshot::Sender<Result<ConfigureOutcome>>>,
 }
 
 #[derive(Default)]
@@ -103,12 +88,12 @@ struct PromptState {
     closed: bool,
     owners: BTreeMap<Key, String>,
     configuration_owner: Option<String>,
+    adopted_versions: BTreeMap<Key, u64>,
     pending: BTreeMap<String, Pending>,
 }
 
 pub struct Prompt {
-    host: Arc<PromptHost>,
-    initial: Arc<InitialPromptConfiguration>,
+    sources: Arc<PromptSources>,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -161,6 +146,7 @@ impl Prompt {
         &self,
         id: String,
         update: ConfigureUpdate,
+        versions: BTreeMap<Key, u64>,
         loaded: Option<LoadedPrompts>,
         reply: Option<oneshot::Sender<Result<ConfigureOutcome>>>,
     ) -> Result<()> {
@@ -178,11 +164,12 @@ impl Prompt {
             id,
             Pending {
                 update,
+                versions,
                 cancel: self.lifecycle.child_token(),
                 started: false,
                 loaded: loaded.map(Ok),
                 waiting_through: None,
-                reply,
+                reply: reply.into_iter().collect(),
             },
         );
         Ok(())
@@ -190,13 +177,27 @@ impl Prompt {
 
     fn finish(&self, id: &str, result: Result<ConfigureOutcome>) {
         let mut state = self.state.lock().unwrap();
-        if let Some(mut pending) = state.pending.remove(id) {
+        if let Some(pending) = state.pending.remove(id) {
+            if matches!(
+                result,
+                Ok(ConfigureOutcome::Adopted | ConfigureOutcome::Unchanged)
+            ) {
+                for (key, version) in &pending.versions {
+                    let slot = state
+                        .adopted_versions
+                        .entry(key.clone())
+                        .or_insert(*version);
+                    if *version > *slot {
+                        *slot = *version;
+                    }
+                }
+            }
             state.owners.retain(|_, owner| owner != id);
             if state.configuration_owner.as_deref() == Some(id) {
                 state.configuration_owner = None;
             }
-            if let Some(reply) = pending.reply.take() {
-                let _ = reply.send(result);
+            for reply in pending.reply {
+                let _ = reply.send(result.clone());
             }
         }
     }
@@ -229,7 +230,8 @@ impl Prompt {
                 self.report_panic(panic)
             };
             let future = catch_unwind(AssertUnwindSafe(|| {
-                self.host.load(target.clone(), cancel.clone())
+                self.sources
+                    .load(target.clone(), crate::host::cancelled_on(&cancel))
             }))
             .map_err(defect)?;
             let value = AssertUnwindSafe(future)
@@ -240,7 +242,10 @@ impl Prompt {
                 "outcome",
                 match &value {
                     Ok(_) if !cancel.is_cancelled() => "returned",
-                    Ok(_) | Err(HostError::Cancelled(_)) => "interrupted",
+                    Ok(_)
+                    | Err(PromptLoadError::Cancelled { .. } | PromptLoadError::Closed { .. }) => {
+                        "interrupted"
+                    }
                     Err(_) => "failure",
                 },
             );
@@ -248,7 +253,14 @@ impl Prompt {
                 span.record("prompt_version", entry.version.as_str());
             }
             let value = match value {
-                Err(HostError::Cancelled(_)) if cancel.is_cancelled() => return Ok(loaded),
+                Err(PromptLoadError::Cancelled { .. } | PromptLoadError::Closed { .. })
+                    if cancel.is_cancelled() =>
+                {
+                    return Ok(loaded);
+                }
+                Err(PromptLoadError::Closed { message }) => {
+                    return Err(AgentError::Closed(message));
+                }
                 Err(other) => {
                     return Err(AgentError::InvalidInput(format!(
                         "prompt source {} failed: {other}",
@@ -278,31 +290,71 @@ impl Prompt {
                 return Ok(());
             };
             let update = pending.update.clone();
+            let versions = pending.versions.clone();
             let cancel = pending.cancel.clone();
-            let mut replaced = BTreeSet::new();
-            for target in &update.sources {
-                if let Some(previous) = state
-                    .owners
-                    .get(&(target.source.clone(), target.scope.clone()))
+            let stale = versions.iter().any(|(key, version)| {
+                state
+                    .adopted_versions
+                    .get(key)
+                    .is_some_and(|&adopted| adopted > *version)
+                    || state.owners.get(key).is_some_and(|owner| {
+                        owner != id
+                            && state.pending.get(owner).is_some_and(|current| {
+                                !current.cancel.is_cancelled()
+                                    && current
+                                        .versions
+                                        .get(key)
+                                        .is_some_and(|&current_version| current_version > *version)
+                            })
+                    })
+            });
+            if stale {
+                cancel.cancel();
+            } else {
+                let coalesced = (update.model.is_none() && !versions.is_empty()).then(|| {
+                    state.owners.values().find_map(|owner| {
+                        (owner != id
+                            && state.pending.get(owner).is_some_and(|current| {
+                                !current.cancel.is_cancelled()
+                                    && current.update.model.is_none()
+                                    && current.versions == versions
+                            }))
+                        .then(|| owner.clone())
+                    })
+                });
+                if let Some(Some(owner_id)) = coalesced {
+                    if let Some(mut duplicate) = state.pending.remove(id)
+                        && let Some(current) = state.pending.get_mut(&owner_id)
+                    {
+                        current.reply.append(&mut duplicate.reply);
+                    }
+                    return Ok(());
+                }
+                let mut replaced = BTreeSet::new();
+                for target in &update.sources {
+                    if let Some(previous) = state
+                        .owners
+                        .get(&(target.source.clone(), target.scope.clone()))
+                    {
+                        replaced.insert(previous.clone());
+                    }
+                }
+                if update.model.is_some()
+                    && let Some(previous) = &state.configuration_owner
                 {
                     replaced.insert(previous.clone());
                 }
-            }
-            if update.model.is_some()
-                && let Some(previous) = &state.configuration_owner
-            {
-                replaced.insert(previous.clone());
-            }
-            for previous in replaced {
-                Self::supersede(&mut state, &previous);
-            }
-            for target in &update.sources {
-                state
-                    .owners
-                    .insert((target.source.clone(), target.scope.clone()), id.to_owned());
-            }
-            if update.model.is_some() {
-                state.configuration_owner = Some(id.to_owned());
+                for previous in replaced {
+                    Self::supersede(&mut state, &previous);
+                }
+                for target in &update.sources {
+                    state
+                        .owners
+                        .insert((target.source.clone(), target.scope.clone()), id.to_owned());
+                }
+                if update.model.is_some() {
+                    state.configuration_owner = Some(id.to_owned());
+                }
             }
             let pending = state.pending.get_mut(id).unwrap();
             if std::mem::replace(&mut pending.started, true) {
@@ -570,10 +622,15 @@ impl Prompt {
             .adopt(changes, update.model, None, context_rules, |events| {
                 let mut state = self.state.lock().unwrap();
                 let valid = !state.closed
-                    && state
-                        .pending
-                        .get(id)
-                        .is_some_and(|pending| !pending.cancel.is_cancelled());
+                    && state.pending.get(id).is_some_and(|pending| {
+                        !pending.cancel.is_cancelled()
+                            && pending.versions.iter().all(|(key, version)| {
+                                state
+                                    .adopted_versions
+                                    .get(key)
+                                    .is_none_or(|&adopted| *version >= adopted)
+                            })
+                    });
                 if !valid {
                     return Err(AgentError::Cancelled("prompt adoption superseded".into()));
                 }
@@ -632,6 +689,16 @@ impl Prompt {
         model: Option<ModelSelection>,
         sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
     ) -> Result<ConfigureOutcome> {
+        self.configure_loaded_versioned(model, sources, BTreeMap::new())
+            .await
+    }
+
+    async fn configure_loaded_versioned(
+        self: Arc<Self>,
+        model: Option<ModelSelection>,
+        sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
+        versions: BTreeMap<Key, u64>,
+    ) -> Result<ConfigureOutcome> {
         for (target, entry) in &sources {
             if let Some(entry) = entry {
                 validate_entry(target, entry)?;
@@ -641,12 +708,60 @@ impl Prompt {
             sources: sources.iter().map(|(target, _)| target.clone()).collect(),
             model,
         };
-        self.submit(update, Some(sources)).await
+        if !versions.is_empty() {
+            Self::validate_update(&update)?;
+            let coalesced = {
+                let mut state = self.state.lock().unwrap();
+                if state.closed {
+                    return Err(AgentError::Closed("Prompt".into()));
+                }
+                let stale = versions.iter().any(|(key, version)| {
+                    state
+                        .adopted_versions
+                        .get(key)
+                        .is_some_and(|&adopted| adopted > *version)
+                        || state.pending.values().any(|pending| {
+                            !pending.cancel.is_cancelled()
+                                && pending
+                                    .versions
+                                    .get(key)
+                                    .is_some_and(|&pending_version| pending_version > *version)
+                        })
+                });
+                if stale {
+                    return Ok(ConfigureOutcome::Superseded);
+                }
+                if update.model.is_none() {
+                    state
+                        .pending
+                        .values_mut()
+                        .find(|pending| {
+                            !pending.cancel.is_cancelled()
+                                && pending.update.model.is_none()
+                                && pending.versions == versions
+                        })
+                        .map(|pending| {
+                            let (send, receive) = oneshot::channel();
+                            pending.reply.push(send);
+                            receive
+                        })
+                } else {
+                    None
+                }
+            };
+            if let Some(receive) = coalesced {
+                return receive.await.map_err(|_| {
+                    AgentError::fault("Prompt", "configure operation ended without result")
+                })?;
+            }
+        }
+        self.submit(update, versions, Some(sources)).await
     }
 
     async fn submit(
         &self,
         update: ConfigureUpdate,
+        versions: BTreeMap<Key, u64>,
         loaded: Option<LoadedPrompts>,
     ) -> Result<ConfigureOutcome> {
         let id = Uuid::new_v4().to_string();
@@ -658,7 +773,13 @@ impl Prompt {
                 let EventKind::PromptConfigureRequest(data) = &event.kind else {
                     unreachable!("before preserves event kind")
                 };
-                self.register(data.operation_id.clone(), update, loaded, Some(send))
+                self.register(
+                    data.operation_id.clone(),
+                    update,
+                    versions,
+                    loaded,
+                    Some(send),
+                )
             },
         )?;
         receive
@@ -672,15 +793,14 @@ impl ConfigureControl for Prompt {
         self: Arc<Self>,
         update: ConfigureUpdate,
     ) -> BoxFuture<'static, Result<ConfigureOutcome>> {
-        Box::pin(async move { self.submit(update, None).await })
+        Box::pin(async move { self.submit(update, BTreeMap::new(), None).await })
     }
 }
 
 pub struct PromptPlugin {
     timeline: rutis::host::Key<Timeline>,
     dispatcher: rutis::host::Key<Dispatcher>,
-    host: rutis::host::Key<PromptHost>,
-    initial: rutis::host::Key<InitialPromptConfiguration>,
+    sources: rutis::host::Key<PromptSources>,
     publisher: rutis::host::Key<ConfigurationPublisher>,
     lifecycle: rutis::host::Key<BranchLifecycle>,
     scope: rutis::host::Key<dim_agent_runtime::SessionScope>,
@@ -696,8 +816,7 @@ impl PromptPlugin {
         Ok(Self {
             timeline: names.key()?,
             dispatcher: names.key()?,
-            host: names.key()?,
-            initial: names.key()?,
+            sources: names.key()?,
             publisher: names.key()?,
             lifecycle: names.key()?,
             scope: names.key()?,
@@ -719,8 +838,7 @@ impl DynPlugin for PromptPlugin {
             self.lifecycle.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.host.erase(),
-            self.initial.erase(),
+            self.sources.erase(),
             self.publisher.erase(),
             self.scope.erase(),
             self.branch_phase.erase(),
@@ -732,8 +850,7 @@ impl DynPlugin for PromptPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let host = ctx.require_at(&self.host)?;
-            let initial = ctx.require_at(&self.initial)?;
+            let sources = ctx.require_at(&self.sources)?;
             let publisher = ctx.require_at(&self.publisher)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let scope = ctx.require_at(&self.scope)?;
@@ -747,8 +864,7 @@ impl DynPlugin for PromptPlugin {
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
             let service = Arc::new(Prompt {
                 this: std::sync::OnceLock::new(),
-                host,
-                initial,
+                sources,
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
@@ -1051,10 +1167,21 @@ pub struct PromptSourceAdoption {
     pub target: PromptSourceTarget,
     #[serde(default)]
     pub entry: Option<PromptEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
 }
 
 #[rutis::service]
 impl Prompt {
+    pub fn adopted_version(&self, target: PromptSourceTarget) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap()
+            .adopted_versions
+            .get(&(target.source, target.scope))
+            .copied()
+    }
+
     pub async fn adopt_sources(
         &self,
         adoption: PromptAdoption,
@@ -1064,12 +1191,19 @@ impl Prompt {
             .get()
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| AgentError::Closed("Prompt".into()))?;
-        let sources = adoption
-            .sources
-            .into_iter()
-            .map(|source| (source.target, source.entry))
-            .collect();
-        this.configure_loaded_inner(adoption.model, sources).await
+        let mut sources = Vec::with_capacity(adoption.sources.len());
+        let mut versions = BTreeMap::new();
+        for source in adoption.sources {
+            if let Some(version) = source.version {
+                versions.insert(
+                    (source.target.source.clone(), source.target.scope.clone()),
+                    version,
+                );
+            }
+            sources.push((source.target, source.entry));
+        }
+        this.configure_loaded_versioned(adoption.model, sources, versions)
+            .await
     }
 }
 
@@ -1119,7 +1253,7 @@ impl Prompt {
     }
 
     async fn open(&self, event: &AgentEvent, mut current: PromptSnapshot) -> Result<()> {
-        let Some(initial) = self.initial.get() else {
+        let Some(initial) = self.sources.initial() else {
             return Ok(());
         };
         let new_session = matches!(

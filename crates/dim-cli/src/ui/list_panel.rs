@@ -2,10 +2,12 @@ use std::cell::Cell;
 
 use crate::ui::i18n::t;
 use crate::ui::line_input::LineInput;
-use crate::ui::render::panel::{bordered, follow_window, key_hints, visible_width, wrap_words};
+use crate::ui::render::panel::{
+    CONTENT_PREFIX, bordered, follow_window, key_hints, strip_escapes, visible_width, wrap_words,
+};
 use crate::ui::rows::{Columns, Kind, Row, RowEdit, panel_row, panel_row_caret, title_plain};
 use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers};
-use crate::ui::text::truncate_cells;
+use crate::ui::text::{display_width, truncate_cells};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 
@@ -80,6 +82,7 @@ pub struct ListPanel {
     page: Cell<usize>,
     window: Cell<usize>,
     query_row: Cell<Option<usize>>,
+    mouse_rows: std::cell::RefCell<Vec<(usize, std::ops::Range<usize>, String)>>,
     row_edit: std::cell::RefCell<Option<EditingRow>>,
     refreshable: bool,
     notes: Vec<String>,
@@ -117,6 +120,7 @@ impl ListPanel {
             page: Cell::new(6),
             window: Cell::new(0),
             query_row: Cell::new(Some(2)),
+            mouse_rows: std::cell::RefCell::new(Vec::new()),
             row_edit: std::cell::RefCell::new(None),
             refreshable,
             notes: Vec::new(),
@@ -220,6 +224,35 @@ impl ListPanel {
             .into_iter()
             .filter(|i| !i.heading)
             .nth(self.selected)
+    }
+
+    pub fn mouse_item(&self, row: usize) -> Option<(std::ops::Range<usize>, String)> {
+        if self.loading || self.error.is_some() || self.confirmation.is_some() {
+            return None;
+        }
+        self.mouse_rows
+            .borrow()
+            .iter()
+            .find(|(at, _, _)| *at == row)
+            .map(|(_, cells, id)| (cells.clone(), id.clone()))
+            .filter(|(_, id)| {
+                self.shown()
+                    .iter()
+                    .any(|item| !item.heading && item.id == *id)
+            })
+    }
+
+    pub fn select_mouse_item(&mut self, row: usize) -> bool {
+        let Some((_, id)) = self.mouse_item(row) else {
+            return false;
+        };
+        self.selected = self
+            .shown()
+            .into_iter()
+            .filter(|item| !item.heading)
+            .position(|item| item.id == id)
+            .expect("the rendered item is still shown");
+        true
     }
 
     pub fn set_items(&mut self, items: Result<Vec<Item>, String>, preselect: Option<&str>) {
@@ -391,6 +424,7 @@ impl ListPanel {
         fill: bool,
         focused_footer_row: Option<usize>,
     ) -> Vec<String> {
+        self.mouse_rows.borrow_mut().clear();
         if rows < 2 {
             self.query_row.set(None);
             self.page.set(0);
@@ -538,6 +572,18 @@ impl ListPanel {
                     };
                     if let (Some((_, _, cell)), Some(column)) = (editing, caret) {
                         cell.set(Some((content.len() + 1, column + 1)));
+                    }
+                    if editing.is_none() {
+                        let plain = strip_escapes(&drawn);
+                        let origin = display_width(CONTENT_PREFIX);
+                        let first =
+                            origin + display_width(&plain) - display_width(plain.trim_start());
+                        let end = origin + display_width(plain.trim_end());
+                        self.mouse_rows.borrow_mut().push((
+                            content.len() + 1,
+                            first..end,
+                            shown[start + offset].id.clone(),
+                        ));
                     }
                     content.push(drawn);
                 }

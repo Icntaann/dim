@@ -707,8 +707,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "実行中の下書き: Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "下書きが空なら {keys} でキューの先頭を steer",
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O/Ctrl+P コマンド · Esc 中断、キューのメッセージは入力欄へ戻る · Shift+← 最後のキューを編集"
+        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+O コマンド · Esc 中断、キューのメッセージは入力欄へ戻る · Shift+← 最後のキューを編集"
         }
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter で中断して即送信：下書きと保留中の全メッセージを 1 通にまとめます"

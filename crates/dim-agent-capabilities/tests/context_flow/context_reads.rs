@@ -1,4 +1,6 @@
 use super::*;
+use crate::support;
+use dim_agent_capabilities::model_provider::ModelProgress;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::TimelineQueryScope;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
@@ -1055,7 +1057,7 @@ fn builder_with_usage_resolver(resolver: Arc<dyn ResolveContextModel>) -> AgentB
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(resolver))))
@@ -1547,7 +1549,7 @@ async fn model_reload_recovers_the_old_terminal_before_its_publication() {
         let reload = ModelReload::default();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(HistoryRenderer::default()))
             .require_feature(
                 Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -1672,7 +1674,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         let reload = ModelReload::default();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(HistoryRenderer::default()))
             .require_feature(
                 Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
@@ -1692,7 +1694,10 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let old_loop = session.line("main").and_then(|owner| owner.service::<dyn LoopState>()).unwrap();
+        let old_loop = session
+            .line("main")
+            .and_then(|owner| owner.service::<AgentLoop>())
+            .unwrap();
         let generation = || session.branch_diagnostics("main").unwrap().plugins
             .into_iter().find(|plugin| plugin.name == "Loop").unwrap();
         let before = generation().generation;
@@ -1712,7 +1717,15 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(session.line("main").and_then(|owner| owner.service::<dyn LoopState>()).unwrap().state().phase, LoopPhase::Idle);
+        assert_eq!(
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<AgentLoop>())
+                .unwrap()
+                .state()
+                .phase,
+            LoopPhase::Idle
+        );
         drop(old_loop);
         let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();
@@ -2416,7 +2429,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(Some(Arc::new(
@@ -2577,7 +2590,7 @@ async fn progress_keeps_committed_output_until_it_is_published() {
         let end = Arc::new(tokio::sync::Notify::new());
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
-            .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+            .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
             .session_value(Arc::new(HistoryRenderer::default()))
             .process_value(Arc::new(ModelHost(Arc::new(HeldTextModel(end.clone())))))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -2595,11 +2608,7 @@ async fn progress_keeps_committed_output_until_it_is_published() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let mut progress = session
-            .line("main")
-            .map(|owner| owner.on::<ModelProgress>())
-            .unwrap()
-            .unwrap();
+        let mut progress = support::observe_progress(&session, "main").await;
         session
             .submit("go".into(), InputMode::Queue, "main")
             .await
@@ -5925,7 +5934,7 @@ async fn multi_step_turn_folds_incrementally_and_releases_projection_on_idle() {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
         .process_value(Arc::new(ModelHost(model)))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .session_value(Arc::new(ContextModelHost(None)))

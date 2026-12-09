@@ -76,6 +76,8 @@ mod migrate_v63;
 #[path = "storage_flow/admission.rs"]
 mod admission;
 
+#[path = "storage_flow/fork_references_upgrade.rs"]
+mod fork_references_upgrade;
 #[path = "storage_flow/v60_content_addressing.rs"]
 mod v60_content_addressing;
 #[path = "storage_flow/v62_format_evolution.rs"]

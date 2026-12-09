@@ -89,13 +89,6 @@ async fn start(home: &Path) -> RunningServer {
         .session_value(Arc::new(
             dim_agent_capabilities::permission::PermissionRules::empty(),
         ))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(
-                    dim_agent_capabilities::prompt_registry::PromptRegistryPlugin::new(names)?,
-                ))
-            }),
-        )
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .require_feature(
@@ -103,6 +96,7 @@ async fn start(home: &Path) -> RunningServer {
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
     defaults::install_compaction(
         &mut builder,
         Arc::new(ProductContextModel),
@@ -2254,6 +2248,445 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
             .base_url,
         OFFICIAL
     );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_startup_retains_releases_cleans_up_and_matches_binding_state() {
+    use dim_agent_capabilities::host::ModelPortError;
+    use dim_agent_capabilities::provider_service::{
+        AdoptStartupAdopted, AdoptStartupRequest, ProviderService as ProviderFace,
+        RetainStartupRequest, StartupConnectionInput, StartupInput, StartupTarget,
+    };
+    use dim_app_server::provider::{
+        ProviderService,
+        testing::{
+            cancel_provider_stop, hold_after_startup_retain, hold_before_startup_retain,
+            startup_binding_counts,
+        },
+    };
+
+    let home = std::env::temp_dir().join(format!("dim-adopt-startup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let face = server.service::<ProviderFace>().unwrap();
+    let provider = server.service::<ProviderService>().unwrap();
+    let make_request = |model_id: &str| AdoptStartupRequest {
+        target: StartupTarget {
+            provider: None,
+            model_id: Some(model_id.into()),
+        },
+        cwd: home.to_string_lossy().into_owned(),
+        preferences: Default::default(),
+        input: StartupInput {
+            connection: Some(StartupConnectionInput {
+                api_format: dim_agent_types::ModelProtocol::OpenaiCompatible,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: Some("secret-key".into()),
+                auth_token: None,
+                headers: Default::default(),
+            }),
+            context_window: Some(64_000),
+            max_output_tokens: Some(2048),
+            auto_compact_window: None,
+        },
+        current: None,
+        selection_scope: None,
+    };
+
+    let failed = face
+        .adopt_startup(make_request("fail-model"), |_| {
+            Box::pin(async {
+                Err(ModelPortError::InvalidRequest {
+                    message: "callback failed".into(),
+                })
+            })
+        })
+        .await
+        .expect_err("callback failure fails adoptStartup");
+    assert!(matches!(failed, ModelPortError::InvalidRequest { .. }));
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let abandoned = tokio::spawn({
+        let face = face.clone();
+        let request = make_request("abandon-model");
+        async move {
+            let _ = face
+                .adopt_startup(request, move |_| {
+                    let signal = signal.clone();
+                    Box::pin(async move {
+                        signal.notify_one();
+                        std::future::pending::<Result<AdoptStartupAdopted, ModelPortError>>().await
+                    })
+                })
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(startup_binding_counts(&provider), (1, 0));
+    abandoned.abort();
+    let _ = abandoned.await;
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"seed"},"startup":startup("http://127.0.0.1:1/v1", "openai-compatible", "seed-key")}),
+        )
+        .await;
+    assert_ok(&created);
+    let closed_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let closed_session = server.agent().unwrap().get_session(&closed_id).unwrap();
+    let closed_generation = closed_session.instance().unwrap().to_string();
+    let closed_err = face
+        .adopt_startup(make_request("closed-before-retain"), {
+            let session = closed_session.clone();
+            let id = closed_id.clone();
+            let generation = closed_generation.clone();
+            move |_| {
+                let session = session.clone();
+                let id = id.clone();
+                let generation = generation.clone();
+                Box::pin(async move {
+                    session.close().await.unwrap();
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: Some(generation),
+                    })
+                })
+            }
+        })
+        .await
+        .expect_err("closing the Session before retention must fail adoptStartup");
+    assert!(matches!(closed_err, ModelPortError::Failed { .. }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while startup_binding_counts(&provider) != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let live_create = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"live-seed"},"startup":startup("http://127.0.0.1:1/v1", "openai-compatible", "live-key")}),
+        )
+        .await;
+    assert_ok(&live_create);
+    let live_id = live_create["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let live_session = server.agent().unwrap().get_session(&live_id).unwrap();
+    let live_model = live_session.config().model.clone();
+    let missing_retain = face
+        .retain_startup(RetainStartupRequest {
+            session_id: "missing-session".into(),
+            generation: None,
+            model: live_model,
+        })
+        .await
+        .expect_err("retainStartup must fail when the Session is absent");
+    assert!(matches!(missing_retain, ModelPortError::Failed { .. }));
+
+    let live_generation = live_session.instance().unwrap().to_string();
+    let adopted = face
+        .adopt_startup(make_request("adopted-live"), {
+            let id = live_id.clone();
+            let generation = live_generation.clone();
+            move |_| {
+                let id = id.clone();
+                let generation = generation.clone();
+                Box::pin(async move {
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: Some(generation),
+                    })
+                })
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(adopted.adopted.session_id, live_id);
+    assert_eq!(startup_binding_counts(&provider), (2, 2));
+    live_session.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while startup_binding_counts(&provider) != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let pre_create = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"pre-seed"},"startup":startup("http://127.0.0.1:1/v1", "openai-compatible", "pre-key")}),
+        )
+        .await;
+    assert_ok(&pre_create);
+    let pre_id = pre_create["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pre_session = server.agent().unwrap().get_session(&pre_id).unwrap();
+    let hold_before = hold_before_startup_retain(&provider);
+    let before_task = tokio::spawn({
+        let face = face.clone();
+        let request = make_request("cancel-before-retain");
+        let id = pre_id.clone();
+        async move {
+            face.adopt_startup(request, move |_| {
+                let id = id.clone();
+                Box::pin(async move {
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: None,
+                    })
+                })
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold_before.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(startup_binding_counts(&provider), (2, 1));
+    before_task.abort();
+    let _ = before_task.await;
+    assert_eq!(
+        startup_binding_counts(&provider),
+        (1, 1),
+        "dropping right before retain releases the unretained connection"
+    );
+
+    let hold_after = hold_after_startup_retain(&provider);
+    let after_task = tokio::spawn({
+        let face = face.clone();
+        let request = make_request("cancel-after-retain");
+        let id = pre_id.clone();
+        async move {
+            face.adopt_startup(request, move |_| {
+                let id = id.clone();
+                Box::pin(async move {
+                    Ok(AdoptStartupAdopted {
+                        session_id: id,
+                        generation: None,
+                    })
+                })
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold_after.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(startup_binding_counts(&provider), (2, 2));
+    cancel_provider_stop(&provider);
+    hold_after.release.notify_one();
+    let after_reply = after_task
+        .await
+        .unwrap()
+        .expect("cancelling after retention commits still returns Ok");
+    assert_eq!(after_reply.adopted.session_id, pre_id);
+    assert_eq!(startup_binding_counts(&provider), (2, 2));
+    drop(pre_session);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_startup_create_and_model_update_roll_back_on_retain_failure_and_caller_leave() {
+    use dim_app_server::provider::{
+        ProviderService,
+        testing::{cancel_provider_stop, hold_before_startup_retain, startup_binding_counts},
+    };
+
+    let home = std::env::temp_dir().join(format!("dim-startup-rollback-{}", uuid::Uuid::new_v4()));
+    let repo = home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let provider_id = uuid::Uuid::new_v4().to_string();
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":provider_id,"displayName":"Rollback fixture","enabled":true,
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"}},
+        "models":[{"modelId":"alpha","displayName":"alpha","status":"active",
+            "capabilities":dim_agent_types::CatalogCapabilities::with_limits(64000,2048)}]
+    })).await);
+    let provider = server.service::<ProviderService>().unwrap();
+
+    let hold = hold_before_startup_retain(&provider);
+    let create_req = client
+        .send(
+            "session.create",
+            json!({
+                "cwd": repo,
+                "worktree": {},
+                "model": {"modelId": "direct-create-fail"},
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "create-fail-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    let created_sessions = server.agent().unwrap().sessions();
+    assert_eq!(created_sessions.len(), 1);
+    created_sessions[0].close().await.unwrap();
+    hold.release.notify_one();
+    let create_reply = client.response(create_req).await;
+    assert!(
+        create_reply.get("error").is_some(),
+        "session.create must fail when retention fails: {create_reply}"
+    );
+    assert!(server.agent().unwrap().sessions().is_empty());
+    let worktrees = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&worktrees);
+    assert_eq!(worktrees["result"]["worktrees"], json!([]));
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let hold = hold_before_startup_retain(&provider);
+    let abandon_create = client
+        .send(
+            "session.create",
+            json!({
+                "cwd": repo,
+                "worktree": {},
+                "model": {"modelId": "direct-create-abandon"},
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "create-abandon-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(server.agent().unwrap().sessions().len(), 1);
+    server.restart("Rpc").await.unwrap();
+    hold.release.notify_one();
+    let abandon_reply = client.response(abandon_create).await;
+    assert!(abandon_reply.get("error").is_some(), "{abandon_reply}");
+    assert!(server.agent().unwrap().sessions().is_empty());
+    let mut client = Client::new_version(&server, false, 4).await;
+    let worktrees = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&worktrees);
+    assert_eq!(worktrees["result"]["worktrees"], json!([]));
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let ordinary = client.rpc("session.create", json!({"cwd": home})).await;
+    assert_ok(&ordinary);
+    let sid = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let current_model = || {
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .configuration
+            .unwrap()
+            .model_id
+    };
+    assert_eq!(current_model(), "alpha");
+
+    let hold = hold_before_startup_retain(&provider);
+    let abandon_update = client
+        .send(
+            "session.model.update",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "modelId": "direct-update-abandon",
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "update-abandon-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(current_model(), "direct-update-abandon");
+    server.restart("Rpc").await.unwrap();
+    hold.release.notify_one();
+    let abandon_update_reply = client.response(abandon_update).await;
+    assert!(
+        abandon_update_reply.get("error").is_some(),
+        "{abandon_update_reply}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while current_model() != "alpha" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("caller leave after adopt rolled the branch model back to alpha");
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    let mut client = Client::new_version(&server, false, 4).await;
+    let hold = hold_before_startup_retain(&provider);
+    let fail_update = client
+        .send(
+            "session.model.update",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "modelId": "direct-update-fail",
+                "startup": startup("http://127.0.0.1:1/v1", "openai-compatible", "update-fail-key")
+            }),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(current_model(), "direct-update-fail");
+    cancel_provider_stop(&provider);
+    hold.release.notify_one();
+    let fail_update_reply = client.response(fail_update).await;
+    assert!(
+        fail_update_reply.get("error").is_some(),
+        "session.model.update must fail when retention fails: {fail_update_reply}"
+    );
+    assert_eq!(
+        current_model(),
+        "alpha",
+        "explicit startup retention failure must roll back the branch model"
+    );
+    assert_eq!(startup_binding_counts(&provider), (0, 0));
+
+    drop(client);
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

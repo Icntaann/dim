@@ -1,4 +1,4 @@
-use crate::workspace_tools::background::{BackgroundExec, StartError, StartRequest, WaitError};
+use crate::workspace_tools::background::{AdoptError, AdoptRequest, BackgroundExec, WaitError};
 use crate::{
     host::{HostError, SessionFiles},
     host_platform::{
@@ -983,7 +983,7 @@ impl ShellSession {
         let omitted = page.as_ref().is_some_and(|page| page.truncated);
         let started = self
             .background
-            .start(StartRequest {
+            .adopt(AdoptRequest {
                 turn_id: context.turn_id.clone(),
                 request_id: context.request_id.clone(),
                 call_id: context.call_id.clone(),
@@ -995,8 +995,8 @@ impl ShellSession {
             })
             .await
             .map_err(|error| match error {
-                StartError::Closing => "shell session closed".to_owned(),
-                StartError::Timeline(error) => error.to_string(),
+                AdoptError::Closing => "shell session closed".to_owned(),
+                AdoptError::Timeline { reason } => reason,
             })?;
         {
             let mut inner = self.inner.lock().await;
@@ -1083,7 +1083,7 @@ impl ShellSession {
         .map_err(|error| error.to_string())?;
         let started = self
             .background
-            .start(StartRequest {
+            .adopt(AdoptRequest {
                 turn_id: context.turn_id.clone(),
                 request_id: context.request_id.clone(),
                 call_id: context.call_id.clone(),
@@ -1095,8 +1095,8 @@ impl ShellSession {
             })
             .await
             .map_err(|error| match error {
-                StartError::Closing => "shell session closed".to_owned(),
-                StartError::Timeline(error) => error.to_string(),
+                AdoptError::Closing => "shell session closed".to_owned(),
+                AdoptError::Timeline { reason } => reason,
             })?;
         let mut text = format!(
             "Background command started.\nTask ID: {started}\nOutput: {}",

@@ -5,12 +5,16 @@ use crate::{
     control::ServerControl,
     outbound::{Admission, Frame, Sender},
     protocol::*,
-    skills_management::skills_error,
+    skills_management::skills_face_error,
 };
 use dim_agent_capabilities::{
-    host::{HostError, HostErrorKind, ModelPortError, ModelSelectionRequest},
+    host::{HostError, HostErrorKind, ModelPortError},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
+    provider_service::{
+        AdoptStartupAdopted, AdoptStartupRequest, PreferencesRequest,
+        ProviderService as ProviderFace, ResolveRequest, RetainStartupRequest, StartupTarget,
+    },
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
@@ -1351,6 +1355,10 @@ impl Connection {
                         preview,
                         updated_at,
                         source_cwd: None,
+                        branches: crate::session_tree::directory(&session)
+                            .ok()
+                            .as_ref()
+                            .map(crate::protocol::BranchSummary::from_directory),
                     });
                 }
                 Ok(Reply::Summaries(summaries))
@@ -1521,24 +1529,26 @@ impl Connection {
                     .branch_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_BRANCH_ID.into());
-                let result = match rpc.index.session(&params.session_id) {
-                    Some((_, session)) => crate::approval::respond(
-                        &session,
-                        &branch,
-                        &params.request_id,
-                        params.decision,
-                    )
-                    .await
-                    .map(|_| Reply::empty()),
-                    None => Err(RpcError::closed()),
-                };
+                let result = crate::approval::respond(
+                    rpc.index.as_ref(),
+                    &params.session_id,
+                    &branch,
+                    &params.request_id,
+                    params.decision,
+                )
+                .await
+                .map(|_| Reply::empty());
                 result.map_err(|error| {
-                    let live = rpc
-                        .index
-                        .line(&params.session_id, &branch)
-                        .ok()
-                        .and_then(|line| line.context().state().ok())
-                        .is_some_and(|state| !state.closed);
+                    let closing = usage
+                        .as_ref()
+                        .is_some_and(|used| used.session.is_closing());
+                    let live = !closing
+                        && rpc
+                            .index
+                            .line(&params.session_id, &branch)
+                            .ok()
+                            .and_then(|line| line.context().state().ok())
+                            .is_some_and(|state| !state.closed);
                     if error.is_closed() && live {
                         RpcError::reloading()
                     } else {
@@ -1777,7 +1787,7 @@ impl Connection {
                     .line(&p.branch_id)
                     .and_then(|owner| owner.service::<SkillsBranch>())?
                     .list()
-                    .map_err(skills_error)?;
+                    .map_err(skills_face_error)?;
                 Reply::SessionSkills(SessionSkillsResult { skills })
             }
             Call::ModelUpdate(p) => {
@@ -1793,7 +1803,6 @@ impl Connection {
                     })?
                     .and_then(|state| state.configuration);
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
-                let startup_input = p.startup.is_some();
                 if p.require_expired_route
                     && (self.entry != Entry::Local || !scoped_target || p.model_id.is_none())
                 {
@@ -1825,8 +1834,17 @@ impl Connection {
                 } else {
                     None
                 };
-                let mut startup_admission = None;
-                let mut model = if let Some(startup) = p.startup {
+                let previous_model = current.as_ref().map_or_else(
+                    || session.config().model.clone(),
+                    |model| dim_agent_types::ModelSelection {
+                        provider_id: model.provider_id.clone(),
+                        model_id: model.model_id.clone(),
+                        capability_snapshot: model.capability_snapshot.clone(),
+                        config: model.config.clone(),
+                        metadata: model.metadata.clone(),
+                    },
+                );
+                if let Some(startup) = p.startup {
                     if self.entry != Entry::Local || rpc.config.product_home.is_none() {
                         return Err(RpcError::invalid(
                             "Model startup requires the protected-local product entry",
@@ -1845,85 +1863,183 @@ impl Connection {
                             line.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
                         })?
                         .ok_or_else(RpcError::reloading)?;
-                    let current = state
+                    let adopted_current = state
                         .configuration
                         .ok_or_else(|| RpcError::invalid("No model configuration is adopted"))?;
                     let provider = rpc
                         .ctx
-                        .get::<crate::provider::ProviderService>()
+                        .get::<ProviderFace>()
                         .ok_or_else(RpcError::reloading)?;
-                    let admission = provider
-                        .startup_configuration(
-                            crate::protocol::ModelSelection {
-                                provider: p.provider_id,
-                                model_id: p.model_id,
-                            },
-                            Path::new(&session.config().cwd),
-                            p.model_preferences.values(),
-                            startup,
-                            Some(&self.id),
-                            Some(&current),
-                            &rpc.unloading,
-                        )
-                        .await
-                        .map_err(provider_error)?;
-                    let model = admission.model.clone();
-                    startup_admission = Some(admission);
-                    model
-                } else {
-                    match (p.provider_id, p.model_id) {
-                        (Some(provider_id), Some(model_id)) => {
-                            if provider_id.trim().is_empty() || model_id.trim().is_empty() {
-                                return Err(RpcError::invalid("Model target must not be empty"));
+                    let request = AdoptStartupRequest {
+                        target: StartupTarget {
+                            provider: p.provider_id,
+                            model_id: p.model_id,
+                        },
+                        cwd: session.config().cwd.clone(),
+                        preferences: p.model_preferences.values(),
+                        input: startup,
+                        current: Some(adopted_current),
+                        selection_scope: Some(self.id.clone()),
+                    };
+                    let rollback_slot = Arc::new(Mutex::new(None::<ModelRollback>));
+                    let outcome_slot =
+                        Arc::new(Mutex::new(None::<(dim_agent_types::ModelId, &'static str)>));
+                    let adopt_error_slot = Arc::new(Mutex::new(None::<RpcError>));
+                    let adopt_session = session.clone();
+                    let adopt_branch = branch.clone();
+                    let adopt_previous = previous_model;
+                    let adopt_rollback = rollback_slot.clone();
+                    let adopt_outcome = outcome_slot.clone();
+                    let adopt_error = adopt_error_slot.clone();
+                    let adopt = move |mut model: dim_agent_types::ModelSelection| -> BoxFuture<
+                        'static,
+                        Result<AdoptStartupAdopted, ModelPortError>,
+                    > {
+                        let session = adopt_session.clone();
+                        let branch = adopt_branch.clone();
+                        let previous = adopt_previous.clone();
+                        let rollback_slot = adopt_rollback.clone();
+                        let outcome_slot = adopt_outcome.clone();
+                        let adopt_error = adopt_error.clone();
+                        Box::pin(async move {
+                            let agent_id = match session.line(&branch).map(|owner| {
+                                owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                            }) {
+                                Ok(state) => state
+                                    .and_then(|state| state.configuration)
+                                    .and_then(|configuration| configuration.metadata)
+                                    .and_then(|metadata| metadata.agent_id),
+                                Err(error) => {
+                                    let rpc_error = RpcError::from(error);
+                                    let message = rpc_error.message.clone();
+                                    *adopt_error.lock().unwrap() = Some(rpc_error);
+                                    return Err(ModelPortError::Failed { message });
+                                }
+                            };
+                            if let Some(agent_id) = agent_id {
+                                let mut metadata = model.metadata.take().unwrap_or_default();
+                                metadata.agent_id = Some(agent_id);
+                                model.metadata = Some(metadata);
                             }
-                            rpc.model_selection(
-                                Some(dim_agent_types::ModelId {
-                                    provider_id,
-                                    model_id,
-                                }),
-                                Some(PathBuf::from(&session.config().cwd)),
-                                p.model_preferences.values().into(),
-                                Some(&self.id),
-                            )
-                            .await?
+                            let id = dim_agent_types::ModelId {
+                                provider_id: model.provider_id.clone(),
+                                model_id: model.model_id.clone(),
+                            };
+                            let outcome = match session
+                                .configure(
+                                    dim_agent_runtime::ConfigureUpdate {
+                                        model: Some(model),
+                                        ..Default::default()
+                                    },
+                                    &branch,
+                                )
+                                .await
+                                .map_err(RpcError::from)
+                                .and_then(configuration_outcome)
+                            {
+                                Ok(outcome) => outcome,
+                                Err(rpc_error) => {
+                                    let message = rpc_error.message.clone();
+                                    *adopt_error.lock().unwrap() = Some(rpc_error);
+                                    return Err(ModelPortError::Failed { message });
+                                }
+                            };
+                            *rollback_slot.lock().unwrap() =
+                                Some(ModelRollback::armed(session.clone(), branch, previous));
+                            *outcome_slot.lock().unwrap() = Some((id, outcome));
+                            Ok(AdoptStartupAdopted {
+                                session_id: session.id().to_owned(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                            })
+                        })
+                    };
+                    let reply = match provider.adopt_startup(request, adopt).await {
+                        Ok(reply) => {
+                            let rollback = rollback_slot.lock().unwrap().take();
+                            if let Some(mut rollback) = rollback {
+                                rollback.disarm();
+                            }
+                            reply
                         }
-                        (None, None) => {
-                            if p.model_preferences.is_empty() {
-                                return Err(RpcError::invalid(
-                                    "Supply at least one model preference",
-                                ));
+                        Err(error) => {
+                            let rollback = rollback_slot.lock().unwrap().take();
+                            if let Some(rollback) = rollback {
+                                rollback.rollback().await?;
                             }
-                            if rpc.config.product_home.is_none() {
-                                return Err(provider_error(
-                                    dim_agent_capabilities::host::HostError::failed(
-                                        "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
-                                    ),
-                                ));
+                            drop(scoped_admission);
+                            let rpc_error = adopt_error_slot.lock().unwrap().take();
+                            if let Some(rpc_error) = rpc_error {
+                                return Err(rpc_error);
                             }
-                            use dim_agent_capabilities::prompt_state::PromptSnapshot;
-                            let state = session
-                                .line(&branch)?
-                                .get::<PromptSnapshot>()
-                                .ok_or_else(RpcError::reloading)?;
-                            let current = state.configuration.ok_or_else(|| {
+                            return Err(port_error(error));
+                        }
+                    };
+                    drop(scoped_admission);
+                    let (id, outcome) = outcome_slot
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("adopt configured the branch");
+                    return Ok(Reply::ModelUpdate(ModelUpdateResult {
+                        model: id,
+                        outcome,
+                        auto_compact_window_elevation: reply.auto_compact_window_elevation,
+                    }));
+                }
+                let mut startup_admission = None;
+                let mut model = match (p.provider_id, p.model_id) {
+                    (Some(provider_id), Some(model_id)) => {
+                        if provider_id.trim().is_empty() || model_id.trim().is_empty() {
+                            return Err(RpcError::invalid("Model target must not be empty"));
+                        }
+                        rpc.model_selection(
+                            Some(dim_agent_types::ModelId {
+                                provider_id,
+                                model_id,
+                            }),
+                            Some(PathBuf::from(&session.config().cwd)),
+                            p.model_preferences.values().into(),
+                            Some(&self.id),
+                        )
+                        .await?
+                    }
+                    (None, None) => {
+                        if p.model_preferences.is_empty() {
+                            return Err(RpcError::invalid("Supply at least one model preference"));
+                        }
+                        if rpc.config.product_home.is_none() {
+                            return Err(provider_error(
+                                dim_agent_capabilities::host::HostError::failed(
+                                    "Model preferences require a catalog with capability declarations; configure the API-key model's generation settings in --model-config",
+                                ),
+                            ));
+                        }
+                        use dim_agent_capabilities::prompt_state::PromptSnapshot;
+                        let state = session
+                            .line(&branch)?
+                            .get::<PromptSnapshot>()
+                            .ok_or_else(RpcError::reloading)?;
+                        let current = state.configuration.ok_or_else(|| {
                             RpcError::invalid(
                                 "No model configuration is adopted; supply providerId and modelId",
                             )
                         })?;
-                            let provider = rpc
-                                .ctx
-                                .get::<crate::provider::ProviderService>()
-                                .ok_or_else(RpcError::reloading)?;
-                            provider
-                                .apply_preferences(&current, &p.model_preferences, &rpc.unloading)
-                                .await
-                                .map_err(provider_error)?
-                        }
-                        _ => {
-                            return Err(RpcError::invalid(
-                                "providerId and modelId must appear together",
-                            ));
-                        }
+                        let provider = rpc
+                            .ctx
+                            .get::<ProviderFace>()
+                            .ok_or_else(RpcError::reloading)?;
+                        provider
+                            .preferences(PreferencesRequest {
+                                current,
+                                update: p.model_preferences,
+                            })
+                            .await
+                            .map_err(port_error)?
+                    }
+                    _ => {
+                        return Err(RpcError::invalid(
+                            "providerId and modelId must appear together",
+                        ));
                     }
                 };
                 if scoped_target
@@ -1935,11 +2051,10 @@ impl Connection {
                     model = admission.model.clone();
                     startup_admission = Some(admission);
                 }
-                if !startup_input
-                    && let Some(startup) = current
-                        .as_ref()
-                        .and_then(|model| model.metadata.as_ref())
-                        .and_then(|metadata| metadata.startup.as_ref())
+                if let Some(startup) = current
+                    .as_ref()
+                    .and_then(|model| model.metadata.as_ref())
+                    .and_then(|metadata| metadata.startup.as_ref())
                     && (startup.auto_compact_window.is_some()
                         || startup.auto_compact_window_explicit)
                 {
@@ -1976,52 +2091,34 @@ impl Connection {
                     .await?;
                 let outcome = configuration_outcome(outcome)?;
                 if startup_admission.is_some() {
+                    let mut rollback =
+                        ModelRollback::armed(session.clone(), branch.clone(), previous_model);
                     let retained = if scoped_admission.is_some() && self.closed.is_cancelled() {
                         Err(RpcError::closed())
                     } else {
-                        rpc.ctx
-                            .get::<crate::provider::ProviderService>()
-                            .ok_or_else(RpcError::reloading)
-                            .and_then(|provider| {
-                                provider
-                                    .retain_startup(session, &model)
-                                    .map_err(provider_error)
-                            })
+                        match rpc.ctx.get::<ProviderFace>() {
+                            Some(provider) => provider
+                                .retain_startup(RetainStartupRequest {
+                                    session_id: session.id().to_owned(),
+                                    generation: session.instance().ok().map(|id| id.to_string()),
+                                    model,
+                                })
+                                .await
+                                .map_err(port_error),
+                            None => Err(RpcError::reloading()),
+                        }
                     };
                     if let Err(error) = retained {
-                        if scoped_admission.is_some() {
-                            let previous = current.map_or_else(
-                                || session.config().model.clone(),
-                                |model| dim_agent_types::ModelSelection {
-                                    provider_id: model.provider_id,
-                                    model_id: model.model_id,
-                                    capability_snapshot: model.capability_snapshot,
-                                    config: model.config,
-                                    metadata: model.metadata,
-                                },
-                            );
-                            let rollback = session
-                                .configure(
-                                    dim_agent_runtime::ConfigureUpdate {
-                                        model: Some(previous),
-                                        ..Default::default()
-                                    },
-                                    &branch,
-                                )
-                                .await?;
-                            configuration_outcome(rollback)?;
-                        }
+                        rollback.rollback().await?;
                         return Err(error);
                     }
+                    rollback.disarm();
                 }
                 drop(scoped_admission);
-                let auto_compact_window_elevation = startup_admission
-                    .as_ref()
-                    .and_then(|admission| admission.auto_compact_window_elevation.clone());
                 Reply::ModelUpdate(ModelUpdateResult {
                     model: id,
                     outcome,
-                    auto_compact_window_elevation,
+                    auto_compact_window_elevation: None,
                 })
             }
             Call::PromptRefresh(p) => {
@@ -2092,73 +2189,6 @@ impl Connection {
         })?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
         config.cwd = cwd.clone();
-        let mut startup_admission = None;
-        if let Some(source) = &source {
-            let adopted = source
-                .session
-                .line(ROOT_BRANCH_ID)
-                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
-                .and_then(|state| state.configuration.clone())
-                .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
-            config.model = dim_agent_types::ModelSelection {
-                provider_id: adopted.provider_id,
-                model_id: adopted.model_id,
-                capability_snapshot: adopted.capability_snapshot,
-                config: adopted.config,
-                metadata: adopted
-                    .metadata
-                    .map(|metadata| dim_agent_types::RequestMetadata {
-                        startup: metadata.startup,
-                        extensions: {
-                            let mut extensions = metadata.extensions;
-                            extensions.remove("requestId");
-                            extensions
-                        },
-                        ..Default::default()
-                    }),
-            };
-            if let Some(connection) = config
-                .model
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.startup.as_ref())
-                .and_then(|startup| startup.connection.as_ref())
-            {
-                let provider = rpc
-                    .ctx
-                    .get::<crate::provider::ProviderService>()
-                    .ok_or_else(RpcError::reloading)?;
-                provider.scoped_connection_owner(
-                    &self.id,
-                    config.model.metadata.as_ref(),
-                    false,
-                )?;
-                provider
-                    .startup_connection(connection)
-                    .map_err(provider_error)?;
-            }
-        } else {
-            startup_admission = rpc
-                .session_model(
-                    &mut config,
-                    &host.profile,
-                    params.model,
-                    params.model_preferences.unwrap_or_default(),
-                    params.startup,
-                    Some(&self.id),
-                )
-                .await?;
-        }
-        if startup_admission.is_none()
-            && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
-            && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
-        {
-            config.model = admission.model.clone();
-            startup_admission = Some(admission);
-        }
-        let auto_compact_window_elevation = startup_admission
-            .as_ref()
-            .and_then(|admission| admission.auto_compact_window_elevation.clone());
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
@@ -2197,40 +2227,241 @@ impl Connection {
                 ));
             }
         };
-        let retain = startup_admission.is_some() || source.is_some();
-        let provider = rpc.ctx.get::<crate::provider::ProviderService>();
-        let finish = move |session: Session| -> BoxFuture<
-            'static,
-            Result<(), crate::agents::CreateSessionError>,
-        > {
-            let provider = provider.clone();
-            let _source = source;
-            Box::pin(async move {
-                if !retain {
-                    return Ok(());
+        let (session, worktree, auto_compact_window_elevation) =
+            if let Some(startup) = params.startup {
+                let preferences = params.model_preferences.unwrap_or_default();
+                if !rpc.index.selects_models() && !preferences.is_empty() {
+                    return Err(RpcError::invalid(
+                        "Model preferences require the product provider",
+                    ));
                 }
-                let provider = provider
-                    .ok_or_else(|| crate::agents::CreateSessionError::Rpc(RpcError::reloading()))?;
-                provider
-                    .retain_startup(&session, &session.config().model)
-                    .map_err(|error| {
-                        crate::agents::CreateSessionError::Rpc(provider_error(error))
-                    })?;
-                Ok(())
-            })
-        };
-        let (session, worktree) = rpc
-            .index
-            .create_with_worktree(
-                &host,
-                config,
-                self.protocol_version(),
-                origin,
-                params.worktree,
-                None,
-                finish,
-            )
-            .await?;
+                if preferences.clears_reasoning() || preferences.clears_service_tier() {
+                    return Err(RpcError::invalid(
+                        "Startup preferences accept set values only",
+                    ));
+                }
+                let provider = rpc
+                    .ctx
+                    .get::<ProviderFace>()
+                    .ok_or_else(RpcError::reloading)?;
+                let target = params.model.unwrap_or_else(|| {
+                    host.profile
+                        .model
+                        .clone()
+                        .map(|model| ModelSelection {
+                            provider: Some(model.provider_id),
+                            model_id: Some(model.model_id),
+                        })
+                        .unwrap_or_default()
+                });
+                let request = AdoptStartupRequest {
+                    target: StartupTarget {
+                        provider: target.provider,
+                        model_id: target.model_id,
+                    },
+                    cwd: config.cwd.clone(),
+                    preferences: preferences.values(),
+                    input: startup,
+                    current: None,
+                    selection_scope: Some(self.id.clone()),
+                };
+                let pending_slot = Arc::new(Mutex::new(None::<crate::agents::PendingSession>));
+                let adopt_error_slot = Arc::new(Mutex::new(None::<RpcError>));
+                let adopt_state = Arc::new(Mutex::new(Some((config, params.worktree))));
+                let adopt_index = rpc.index.clone();
+                let adopt_host = host.clone();
+                let adopt_version = self.protocol_version();
+                let adopt_pending = pending_slot.clone();
+                let adopt_error = adopt_error_slot.clone();
+                let adopt = move |model: dim_agent_types::ModelSelection| -> BoxFuture<
+                    'static,
+                    Result<AdoptStartupAdopted, ModelPortError>,
+                > {
+                    let state = adopt_state.clone();
+                    let index = adopt_index.clone();
+                    let host = adopt_host.clone();
+                    let pending_slot = adopt_pending.clone();
+                    let adopt_error = adopt_error.clone();
+                    Box::pin(async move {
+                        let (mut config, worktree) = state
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("adoptStartup calls adopt once");
+                        config.model = model;
+                        let pending = match index
+                            .start_with_worktree(
+                                &host,
+                                config,
+                                adopt_version,
+                                origin,
+                                worktree,
+                                None,
+                                |_| Box::pin(async { Ok(()) }),
+                            )
+                            .await
+                        {
+                            Ok(pending) => pending,
+                            Err(error) => {
+                                let rpc_error = RpcError::from(error);
+                                let message = rpc_error.message.clone();
+                                *adopt_error.lock().unwrap() = Some(rpc_error);
+                                return Err(ModelPortError::Failed { message });
+                            }
+                        };
+                        let session_id = pending.session().id().to_owned();
+                        let generation = pending.session().instance().ok().map(|id| id.to_string());
+                        *pending_slot.lock().unwrap() = Some(pending);
+                        Ok(AdoptStartupAdopted {
+                            session_id,
+                            generation,
+                        })
+                    })
+                };
+                let adopted = tokio::select! {
+                    biased;
+                    result = provider.adopt_startup(request, adopt) => result,
+                    _ = rpc.unloading.cancelled() => Err(ModelPortError::Cancelled {
+                        message: "Provider operation cancelled".into(),
+                    }),
+                };
+                match adopted {
+                    Ok(reply) => {
+                        let (session, worktree) = pending_slot
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .expect("adopt created a Session")
+                            .adopt();
+                        (session, worktree, reply.auto_compact_window_elevation)
+                    }
+                    Err(error) => {
+                        let pending = pending_slot.lock().unwrap().take();
+                        if let Some(pending) = pending {
+                            pending.discard().await;
+                        }
+                        let rpc_error = adopt_error_slot.lock().unwrap().take();
+                        if let Some(rpc_error) = rpc_error {
+                            return Err(rpc_error);
+                        }
+                        return Err(port_error(error));
+                    }
+                }
+            } else {
+                let mut startup_admission = None;
+                if let Some(source) = &source {
+                    let adopted = source
+                        .session
+                        .line(ROOT_BRANCH_ID)
+                        .map(|owner| {
+                            owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        })?
+                        .and_then(|state| state.configuration.clone())
+                        .ok_or_else(|| RpcError::invalid("Source Session has no adopted model"))?;
+                    config.model = dim_agent_types::ModelSelection {
+                        provider_id: adopted.provider_id,
+                        model_id: adopted.model_id,
+                        capability_snapshot: adopted.capability_snapshot,
+                        config: adopted.config,
+                        metadata: adopted.metadata.map(|metadata| {
+                            dim_agent_types::RequestMetadata {
+                                startup: metadata.startup,
+                                extensions: {
+                                    let mut extensions = metadata.extensions;
+                                    extensions.remove("requestId");
+                                    extensions
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                    };
+                    if let Some(connection) = config
+                        .model
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.startup.as_ref())
+                        .and_then(|startup| startup.connection.as_ref())
+                    {
+                        let provider = rpc
+                            .ctx
+                            .get::<crate::provider::ProviderService>()
+                            .ok_or_else(RpcError::reloading)?;
+                        provider.scoped_connection_owner(
+                            &self.id,
+                            config.model.metadata.as_ref(),
+                            false,
+                        )?;
+                        provider
+                            .startup_connection(connection)
+                            .map_err(provider_error)?;
+                    }
+                } else {
+                    rpc.session_model(
+                        &mut config,
+                        &host.profile,
+                        params.model,
+                        params.model_preferences.unwrap_or_default(),
+                        None,
+                        Some(&self.id),
+                    )
+                    .await?;
+                }
+                if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                    && let Some(admission) = provider.scoped_model(&self.id, &config.model)?
+                {
+                    config.model = admission.model.clone();
+                    startup_admission = Some(admission);
+                }
+                let retain = (startup_admission.is_some() || source.is_some())
+                    && config
+                        .model
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.startup.as_ref())
+                        .is_some_and(|startup| startup.connection.is_some());
+                let provider = rpc.ctx.get::<ProviderFace>();
+                let finish = move |session: Session| -> BoxFuture<
+                    'static,
+                    Result<(), crate::agents::CreateSessionError>,
+                > {
+                    Box::pin(async move {
+                        let _source = source;
+                        let _admission = startup_admission;
+                        if !retain {
+                            return Ok(());
+                        }
+                        let provider = provider.ok_or_else(|| {
+                            crate::agents::CreateSessionError::Rpc(RpcError::reloading())
+                        })?;
+                        provider
+                            .retain_startup(RetainStartupRequest {
+                                session_id: session.id().to_owned(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                                model: session.config().model.clone(),
+                            })
+                            .await
+                            .map_err(|error| {
+                                crate::agents::CreateSessionError::Rpc(port_error(error))
+                            })?;
+                        drop(_admission);
+                        drop(_source);
+                        Ok(())
+                    })
+                };
+                let (session, worktree) = rpc
+                    .index
+                    .create_with_worktree(
+                        &host,
+                        config,
+                        self.protocol_version(),
+                        origin,
+                        params.worktree,
+                        None,
+                        finish,
+                    )
+                    .await?;
+                (session, worktree, None)
+            };
         rpc.index.retain_versions();
         Ok(Reply::Create(CreateResult {
             session_id: session.id().to_owned(),
@@ -2303,6 +2534,74 @@ fn integration_pending() -> RpcError {
         "product_integration_pending",
         "Programming integration is pending",
     )
+}
+
+struct ModelRollback {
+    session: Session,
+    branch: String,
+    previous: dim_agent_types::ModelSelection,
+    armed: bool,
+}
+
+impl ModelRollback {
+    fn armed(session: Session, branch: String, previous: dim_agent_types::ModelSelection) -> Self {
+        Self {
+            session,
+            branch,
+            previous,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn rollback(mut self) -> Result<(), RpcError> {
+        self.armed = false;
+        match self
+            .session
+            .configure(
+                dim_agent_runtime::ConfigureUpdate {
+                    model: Some(self.previous.clone()),
+                    ..Default::default()
+                },
+                &self.branch,
+            )
+            .await
+        {
+            Ok(outcome) => {
+                configuration_outcome(outcome)?;
+                Ok(())
+            }
+            Err(AgentError::Closed(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for ModelRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let session = self.session.clone();
+        let branch = self.branch.clone();
+        let previous = self.previous.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = session
+                    .configure(
+                        dim_agent_runtime::ConfigureUpdate {
+                            model: Some(previous),
+                            ..Default::default()
+                        },
+                        &branch,
+                    )
+                    .await;
+            });
+        }
+    }
 }
 
 pub(crate) fn provider_error(error: dim_agent_capabilities::host::HostError) -> RpcError {
@@ -2843,11 +3142,14 @@ impl RpcService {
                 ),
             ));
         }
-        let request = ModelSelectionRequest::at(explicit, cwd.as_deref()).map_err(port_error)?;
         self.index
-            .model_selection()
+            .provider_service()
             .ok_or_else(RpcError::reloading)?
-            .resolve(request, self.unloading.clone())
+            .resolve(ResolveRequest {
+                explicit,
+                cwd: cwd.map(|path| path.to_string_lossy().into_owned()),
+                reasoning_effort: None,
+            })
             .await
             .map_err(port_error)
     }

@@ -8,7 +8,7 @@ mod tests;
 pub(crate) use names::ToolNames;
 
 use crate::config::ProviderKind;
-use aimux_core::{
+use aimux_provider::{
     language_model_message::{
         AssistantPart, FilePart, LanguageModelMessage, ReasoningPart, TextPart, ToolCallPart,
         ToolPart, ToolResultContent, ToolResultOutput, ToolResultPart, UserPart,

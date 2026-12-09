@@ -87,14 +87,14 @@ impl From<RouteError> for crate::AgentError {
                 ..
             } => match code.as_str() {
                 "InvalidInput" => crate::AgentError::InvalidInput(message),
-                "Closed" => crate::AgentError::Closed(message),
+                "Closed" | "closed" => crate::AgentError::Closed(message),
                 "UnknownBranch" => crate::AgentError::UnknownBranch(message),
                 "BranchEnded" => crate::AgentError::BranchEnded(message),
                 "InputBlocked" => crate::AgentError::InputBlocked(message),
                 "PublicationUnknown" => crate::AgentError::PublicationUnknown(message),
                 "StorageBusy" => crate::AgentError::StorageBusy(message),
                 "Cancelled" => crate::AgentError::Cancelled(message),
-                "Reloading" => crate::AgentError::Reloading(message),
+                "Reloading" | "reloading" => crate::AgentError::Reloading(message),
                 "AmbiguousSubmission" => crate::AgentError::AmbiguousSubmission(message),
                 _ => crate::AgentError::fault(name, message),
             },
@@ -160,27 +160,33 @@ impl SessionCall {
 
 const RELOADING: &str = "Reloading";
 
-pub const LIFECYCLE_METHODS: [(&str, &str); 10] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 17] = [
+    ("agentLoop", "observe"),
+    ("approval", "admit"),
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
-    ("permission", "check"),
+    ("modelProvider", "observe"),
+    ("permission", "admitDecision"),
+    ("permission", "advise"),
+    ("permission", "decide"),
     ("permissionRules", "rules"),
+    ("promptSources", "load"),
+    ("promptSources", "register"),
     ("timelineStore", "commits"),
     ("timelineTree", "create"),
     ("toolHost", "execute"),
+    ("toolHost", "resolveWrite"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
-    ("wait", "wait"),
 ];
 
 const NOT_CALLABLE: [&str; 1] = ["sessionScope"];
 
 const LIFECYCLE_SERVICES: [&str; 2] = ["sessionLifecycle", "branchLifecycle"];
 
-const REGISTRATION_POINTS: [&str; 5] = [
+const REGISTRATION_POINTS: [&str; 4] = [
     "sessionMethods",
     "toolRegistry",
-    "promptRegistry",
     "guideEntries",
     "submitChecks",
 ];
@@ -576,6 +582,73 @@ pub(crate) async fn call_face(
     reply_value(value)
 }
 
+pub(crate) fn read_face(
+    ctx: &Ctx,
+    instance: rutis::host::InstanceId,
+    service: &str,
+    method: &str,
+    args: Vec<serde_json::Value>,
+) -> std::result::Result<Option<serde_json::Value>, crate::AgentError> {
+    let dispatch = ctx
+        .get_at::<dyn HostDispatch>(&host_key_in(service, instance))
+        .ok_or_else(|| crate::AgentError::Reloading(service.into()))?;
+    let value = dispatch
+        .invoke(
+            method,
+            BridgeValue::List(args.into_iter().map(BridgeValue::Data).collect()),
+        )
+        .map_err(|error| match error.code() {
+            Some(rutis_bridge::session::code::UNAVAILABLE) => {
+                crate::AgentError::Reloading(service.into())
+            }
+            _ => crate::AgentError::fault(service, error.to_string()),
+        })?;
+    match value {
+        BridgeValue::Undefined => Ok(None),
+        value => decode_value::<serde_json::Value>(value)
+            .map(Some)
+            .map_err(|error| crate::AgentError::fault(service, error.to_string())),
+    }
+}
+
+pub(crate) fn observe_loop(
+    ctx: &Ctx,
+    instance: rutis::host::InstanceId,
+    cancel: tokio_util::sync::CancellationToken,
+    tx: tokio::sync::watch::Sender<Option<crate::LoopSnapshot>>,
+) -> Option<rutis::host::BoxFuture<'static, ()>> {
+    let dispatch = ctx.get_at::<dyn HostDispatch>(&host_key_in("agentLoop", instance))?;
+    let listener = BridgeValue::callback(move |args| {
+        if let Ok(mut list) = args.list()
+            && let Some(first) = list.drain(..).next()
+            && let Ok(snapshot) = decode_value::<crate::LoopSnapshot>(first)
+        {
+            tx.send_if_modified(|current| {
+                if current.as_ref() != Some(&snapshot) {
+                    *current = Some(snapshot);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        Ok(BridgeValue::Undefined)
+    });
+    let cancelled = BridgeValue::callback(move |_| {
+        let cancel = cancel.clone();
+        Ok(BridgeValue::future(async move {
+            cancel.cancelled().await;
+            Ok(BridgeValue::Undefined)
+        }))
+    });
+    let reply = dispatch
+        .invoke("observe", BridgeValue::List(vec![listener, cancelled]))
+        .ok()?;
+    Some(Box::pin(async move {
+        let _ = settle(reply).await;
+    }))
+}
+
 fn reply_value(value: BridgeValue) -> Routed<Option<serde_json::Value>> {
     if matches!(value, BridgeValue::Undefined) {
         return Ok(None);
@@ -643,7 +716,7 @@ impl From<BridgeError> for Failure {
     fn from(error: BridgeError) -> Self {
         match error {
             error @ (BridgeError::Remote { .. } | BridgeError::Binding { .. }) => {
-                let reloading = error.code() == Some(RELOADING);
+                let reloading = matches!(error.code(), Some(RELOADING | "reloading"));
                 let code = error.code().map(str::to_owned);
                 let data = error.data().map(Box::new);
                 let name = match &error {
@@ -766,6 +839,25 @@ mod tests {
             ),
             "{reloading:?}"
         );
+        let snake_reloading = owner(remote("reloading", "loop is reloading"));
+        assert!(
+            matches!(
+                snake_reloading,
+                RouteError::Owner {
+                    reloading: true,
+                    ..
+                }
+            ),
+            "{snake_reloading:?}"
+        );
+        assert!(matches!(
+            AgentError::from(snake_reloading),
+            AgentError::Reloading(_)
+        ));
+        assert!(matches!(
+            AgentError::from(owner(remote("closed", "branch is closed"))),
+            AgentError::Closed(_)
+        ));
         let permanent = owner(remote(
             "not_reloadable",
             "a permanent failure whose name mentions reload",
