@@ -3952,7 +3952,7 @@ impl App {
                 return self.composer_key(key);
             }
             if (key.code == KeyCode::Char('/') && key.mods.0 & !Modifiers::SHIFT.0 == 0)
-                || (ctrl && key.code == KeyCode::Char('o'))
+                || (ctrl && key.code == KeyCode::Char('p'))
             {
                 self.open_palette();
                 return Outcome::Continue;
@@ -4082,7 +4082,7 @@ impl App {
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
-            KeyCode::Char('o') if ctrl && !self.composer.palette_open() => {
+            KeyCode::Char('p') if ctrl && !self.composer.palette_open() => {
                 self.open_palette();
                 return Outcome::Continue;
             }
@@ -10305,7 +10305,7 @@ fn fullscreen_home(cols: usize, p: &Palette) -> Vec<String> {
     ];
     rows.extend(
         [
-            (t("Commands"), "Ctrl+O"),
+            (t("Commands"), "Ctrl+P"),
             (t("Sessions"), "/resume"),
             (t("Models"), "/models"),
             (t("scrollback"), "/tui"),
@@ -10349,7 +10349,7 @@ fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
             "Welcome to DIM {version}!",
             &[("version", version.as_str())],
         ),
-        t("Type / for commands · Ctrl+O for the palette").to_owned(),
+        t("Type / for commands · Ctrl+P for the palette").to_owned(),
     ];
     let header = startup_header(&greeting, body_width);
     let mut info = vec![String::new()];
@@ -22860,7 +22860,7 @@ mod tests {
         for (row, mark) in home.iter().skip(1).zip(STARTUP_LOGO) {
             assert!(row.contains(&fg(mark, &palette.accent)), "{row:?}");
         }
-        assert!(home[3].contains(&fg("Ctrl+O", &palette.keybind)));
+        assert!(home[3].contains(&fg("Ctrl+P", &palette.keybind)));
         let render_frame = |app: &mut App, size: (u16, u16)| {
             let frame = app.frame(size);
             let mut screen = FullScreen::new(size, true);
@@ -22870,7 +22870,7 @@ mod tests {
         };
         let wide = render_frame(&mut drawn.app, drawn.size).join("\n");
         assert!(
-            wide.contains("Welcome to DIM") && wide.contains("Ctrl+O"),
+            wide.contains("Welcome to DIM") && wide.contains("Ctrl+P"),
             "{wide}"
         );
         assert!(wide.contains("fixture notice"), "{wide}");
@@ -25273,9 +25273,9 @@ mod tests {
     fn closing_the_palette_gives_the_keys_back_to_the_question() {
         let (mut app, sent, _home) = asked();
         press(&mut app, KeyCode::Char(' '));
-        let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-        let _ = app.handle(InputEvent::Key(ctrl_o));
-        assert!(app.composer.palette_open(), "Ctrl+O opened the palette");
+        let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+        let _ = app.handle(InputEvent::Key(ctrl_p));
+        assert!(app.composer.palette_open(), "Ctrl+P opened the palette");
         typed(&mut app, "mc");
         press(&mut app, KeyCode::Esc);
         assert!(app.composer.palette_open(), "Esc resets the query first");
@@ -25477,8 +25477,8 @@ mod tests {
             let draft = app.composer.text().to_owned();
             assert_eq!(draft, "/skill:review remote draft");
 
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "models");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(app.prompt, Some(Prompt::Models(_))));
@@ -25508,8 +25508,8 @@ mod tests {
             let draft = app.composer.text().to_owned();
             assert_eq!(draft, "/skill:review remote draft");
 
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             assert!(app.palette_stash.is_some());
             assert_eq!(app.composer.text(), "/");
 
@@ -25534,8 +25534,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "keep");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25558,7 +25558,7 @@ mod tests {
                 "the replaced draft comes back last"
             );
 
-            app.handle(InputEvent::Key(ctrl_o));
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             app.apply(Update::UpgradeChecked(Ok(None)));
@@ -25576,8 +25576,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25610,9 +25610,9 @@ mod tests {
                     let (mut app, sent, _home) = session_with_queue(false, &[]);
                     app.fullscreen = fullscreen;
                     typed(&mut app, "old");
-                    let ctrl_o =
-                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                    app.handle(InputEvent::Key(ctrl_o));
+                    let ctrl_p =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_p));
                     typed(&mut app, "upd");
                     press(&mut app, KeyCode::Enter);
                     assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25657,8 +25657,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25687,9 +25687,9 @@ mod tests {
                 let (mut app, sent, _home) = session_with_queue(false, &[]);
                 app.fullscreen = fullscreen;
                 typed(&mut app, "old");
-                let ctrl_o =
-                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                app.handle(InputEvent::Key(ctrl_o));
+                let ctrl_p =
+                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                app.handle(InputEvent::Key(ctrl_p));
                 typed(&mut app, "upd");
                 press(&mut app, KeyCode::Enter);
                 assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
@@ -25724,14 +25724,14 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "old");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "upd");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
 
             typed(&mut app, "new");
-            app.handle(InputEvent::Key(ctrl_o));
+            app.handle(InputEvent::Key(ctrl_p));
             assert!(app.composer.palette_open());
             app.apply(Update::UpgradeChecked(Ok(None)));
             assert!(app.composer.palette_open(), "the new menu stays open");
@@ -25749,22 +25749,22 @@ mod tests {
     #[test]
     fn an_empty_command_bar_during_an_update_check_keeps_the_old_draft() {
         for fullscreen in [false, true] {
-            for gesture in ["ctrl_o", "slash"] {
+            for gesture in ["ctrl_p", "slash"] {
                 for offer in [false, true] {
                     let (mut app, sent, _home) = session_with_queue(false, &[]);
                     app.fullscreen = fullscreen;
                     app.composer.prepend_skill("/skill:review");
                     typed(&mut app, "keep");
                     let draft = app.composer.text().to_owned();
-                    let ctrl_o =
-                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-                    app.handle(InputEvent::Key(ctrl_o));
+                    let ctrl_p =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_p));
                     typed(&mut app, "upd");
                     press(&mut app, KeyCode::Enter);
                     assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
 
-                    if gesture == "ctrl_o" {
-                        app.handle(InputEvent::Key(ctrl_o));
+                    if gesture == "ctrl_p" {
+                        app.handle(InputEvent::Key(ctrl_p));
                     } else {
                         typed(&mut app, "/");
                     }
@@ -25796,8 +25796,8 @@ mod tests {
             let (mut app, sent, _home) = session_with_queue(false, &[]);
             app.fullscreen = fullscreen;
             typed(&mut app, "keep");
-            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
-            app.handle(InputEvent::Key(ctrl_o));
+            let ctrl_p = crate::ui::terminal::KeyEvent::new(KeyCode::Char('p'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_p));
             typed(&mut app, "mod");
             assert_eq!(app.composer.text(), "/mod");
 
