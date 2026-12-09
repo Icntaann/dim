@@ -916,6 +916,9 @@ fn classify(call: Call<'_>) -> Item<'_> {
         }
         "exec" | "bash" => {
             let command = call.string("command").unwrap_or("").to_owned();
+            if call.title().is_some() {
+                return Item::Command { call, command };
+            }
             let output = call.exit_code.filter(|code| *code != 0).and_then(|code| {
                 let note = format!("Command exited with code {code}.");
                 call.result
@@ -1129,11 +1132,11 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
         PhraseKey::Search => format!("{} {}", verb("ran", "running"), counted(n, SEARCH)),
         PhraseKey::Skill => format!("{} {}", verb("read", "reading"), counted(n, SKILL)),
         PhraseKey::Explore => {
-            let files = members
+            let files = explore_file_paths(members).len();
+            let pages = members
                 .iter()
-                .filter(|item| item.explore_kind() == Some(ExploreKind::File))
+                .filter(|item| item.explore_kind() == Some(ExploreKind::Page))
                 .count();
-            let pages = n - files;
             let items = match (files, pages) {
                 (0, pages) => counted(pages, WEB_PAGE),
                 (files, 0) => counted(files, FILE),
@@ -1180,6 +1183,42 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
     vec![span(text, Tone::Text)]
 }
 
+fn explore_file_paths(members: &[&Item<'_>]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for item in members {
+        if item.explore_kind() == Some(ExploreKind::File) {
+            let path = item.call().path();
+            if !path.is_empty() && !paths.iter().any(|seen| seen.as_str() == path) {
+                paths.push(path.to_owned());
+            }
+        }
+    }
+    paths
+}
+
+fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
+    let paths = explore_file_paths(members);
+    let bases: Vec<&str> = paths.iter().map(|path| base_name(path)).collect();
+    let mut names: Vec<String> = Vec::new();
+    for path in paths {
+        let base = base_name(&path);
+        let name = if bases.iter().filter(|seen| *seen == base).count() > 1 {
+            let parent = path.trim_end_matches('/').rsplit('/').nth(1).unwrap_or("");
+            if parent.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{parent}/{base}")
+            }
+        } else {
+            base.to_owned()
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
     let count = |kind| {
         members
@@ -1187,25 +1226,33 @@ fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
             .filter(|item| item.explore_kind() == Some(kind))
             .count()
     };
+    let files = explore_file_paths(members).len();
     let parts: Vec<String> = [
-        (ExploreKind::File, FILE),
-        (ExploreKind::Page, WEB_PAGE),
-        (ExploreKind::Skill, SKILL),
-        (ExploreKind::Search, SEARCH),
+        (ExploreKind::File, FILE, files),
+        (ExploreKind::Page, WEB_PAGE, count(ExploreKind::Page)),
+        (ExploreKind::Skill, SKILL, count(ExploreKind::Skill)),
+        (ExploreKind::Search, SEARCH, count(ExploreKind::Search)),
     ]
     .into_iter()
-    .filter(|(kind, _)| count(*kind) > 0)
-    .map(|(kind, noun)| counted(count(kind), noun))
+    .filter(|(_, _, total)| *total > 0)
+    .map(|(_, noun, total)| counted(total, noun))
     .collect();
     let verb = if running(members) {
         "Exploring"
     } else {
         "Explored"
     };
-    vec![
+    let mut spans = vec![
         span(t(verb), Tone::Text),
         span(format!(" {}", parts.join(t(", "))), Tone::Muted),
-    ]
+    ];
+    let names = explore_file_names(members);
+    if !names.is_empty() {
+        spans.push(span(" (", Tone::Muted));
+        spans.extend(names.into_iter().map(|name| span(name, Tone::Path)));
+        spans.push(span(")", Tone::Muted));
+    }
+    spans
 }
 
 fn edit_header(members: &[&Item<'_>]) -> Vec<Span> {
@@ -2225,7 +2272,7 @@ fn lay_out_group(
             };
         let rest_indent = line.indent + line.hang;
         let first_width = width.saturating_sub(lead).max(1);
-        let laid = if at == 0 && line.spans.iter().any(|span| span.tone == Tone::Path) {
+        let laid = if line.spans.iter().any(|span| span.tone == Tone::Path) {
             vec![layout_paths(&line.spans, first_width)]
         } else {
             layout(

@@ -676,6 +676,79 @@ mod tests {
     }
 
     #[test]
+    fn a_titled_read_only_command_stays_out_of_an_explore_group() {
+        let titled = [
+            call(
+                "exec",
+                json!({"command": "rg TODO src/", "title": "Find TODO markers"}),
+                Some("src/a.rs:1: TODO"),
+            ),
+            call("read", json!({"path": "src/lib.rs"}), Some("ok")),
+        ];
+        assert_eq!(
+            drawn(&titled, Detail::Collapsed, 120),
+            ["✓ Ran 1 command (Find TODO markers), read 1 file"]
+        );
+
+        let untitled = [
+            call(
+                "exec",
+                json!({"command": "rg TODO src/"}),
+                Some("src/a.rs:1: TODO"),
+            ),
+            call("read", json!({"path": "src/lib.rs"}), Some("ok")),
+        ];
+        assert_eq!(
+            drawn(&untitled, Detail::Collapsed, 120),
+            ["✓ Ran 1 search, read 1 file · rg"]
+        );
+    }
+
+    #[test]
+    fn an_explore_header_lists_unique_file_names_and_keeps_parents_on_collisions() {
+        let rows = [
+            call("read", json!({"path": "crates/a/mod.rs"}), Some("ok")),
+            call("read", json!({"path": "crates/a/mod.rs"}), Some("ok")),
+            call("read", json!({"path": "src/mod.rs"}), Some("ok")),
+            call("read", json!({"path": "README.md"}), Some("ok")),
+        ];
+        let header = "✓ Explored 3 files (a/mod.rs, src/mod.rs, README.md)";
+        assert_eq!(drawn(&rows, Detail::Collapsed, 160), [header]);
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 160),
+            [format!("▸ {header}")]
+        );
+
+        let search = [call(
+            "grep",
+            json!({"path": "src/", "pattern": "BranchLifecycle"}),
+            Some("  src/lib.rs:1: BranchLifecycle"),
+        )];
+        assert_eq!(
+            drawn(&search, Detail::Collapsed, 120),
+            ["✓ Explored 1 search"]
+        );
+    }
+
+    #[test]
+    fn a_narrow_explore_header_drops_names_but_keeps_the_closing_parenthesis() {
+        let rows = [
+            call("read", json!({"path": "result-4.json"}), Some("ok")),
+            call("read", json!({"path": "result-5.json"}), Some("ok")),
+            call("read", json!({"path": "result-7.json"}), Some("ok")),
+            call("read", json!({"path": "result-9.json"}), Some("ok")),
+        ];
+        let narrow = drawn(&rows, Detail::Collapsed, 46);
+        assert_eq!(narrow.len(), 1, "{narrow:?}");
+        assert!(narrow[0].contains("… 3 more"), "{narrow:?}");
+        assert!(narrow[0].ends_with(')'), "{narrow:?}");
+        assert!(
+            crate::ui::text::display_width(&narrow[0]) <= 46,
+            "{narrow:?}"
+        );
+    }
+
+    #[test]
     fn a_call_waiting_on_approval_keeps_its_group_running() {
         let mut parked = call("bash", json!({ "command": "rm x" }), None);
         parked.pending = true;
