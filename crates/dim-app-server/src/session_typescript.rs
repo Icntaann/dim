@@ -590,9 +590,13 @@ mod tests {
             assert_eq!(grouped(builder.catalog()).as_deref(), Some(group), "{name}");
             assert!(builder.catalog().is_shared(&name), "{name}");
         }
-        let name = name_of::<crate::agents::SessionPermissions>();
-        assert!(builder.catalog().is_shared(&name), "{name}");
-        assert!(builder.catalog().key(&name).is_some(), "{name}");
+        for name in [
+            name_of::<crate::agents::Sessions>(),
+            name_of::<crate::agents::SessionPermissions>(),
+        ] {
+            assert!(builder.catalog().is_shared(&name), "{name}");
+            assert!(builder.catalog().key(&name).is_some(), "{name}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

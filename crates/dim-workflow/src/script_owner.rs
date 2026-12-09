@@ -15,7 +15,7 @@ use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicServ
 use dim_agent_types::PermissionPolicy;
 use dim_app_server::methods::ManagementMethods;
 use dim_app_server::protocol::Empty;
-use dim_app_server::{ProcessActivity, SessionPermissions};
+use dim_app_server::{ProcessActivity, SessionPermissions, Sessions};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::{HostDispatch, host_key};
@@ -200,7 +200,7 @@ pub struct Shared {
     pub archive: Arc<RunArchive>,
     pub engine: Arc<RunEngine>,
     pub sessions: Arc<dyn HostDispatch>,
-    pub permissions: Arc<SessionPermissions>,
+    sessions_service: Arc<Sessions>,
     pub activity: Arc<ProcessActivity>,
     pub closing: CancellationToken,
     pub tasks: TaskTracker,
@@ -220,9 +220,10 @@ impl Shared {
     }
 
     pub async fn host_policy(&self) -> Result<PermissionPolicy, WorkflowError> {
-        self.permissions
+        self.sessions_service
             .permission_defaults(Empty {})
             .await
+            .into_result()
             .map_err(|error| WorkflowError::new("service_reloading", error.to_string()))
     }
 
@@ -527,6 +528,7 @@ pub struct WorkflowPlugin {
     activity: Key<ProcessActivity>,
     methods: Key<ManagementMethods>,
     sessions: Key<dyn HostDispatch>,
+    sessions_service: Key<Sessions>,
     permissions: Key<SessionPermissions>,
     skills: Key<dyn HostDispatch>,
     parts: Key<PartRegistry>,
@@ -539,6 +541,7 @@ impl WorkflowPlugin {
             activity: names.key()?,
             methods: names.key()?,
             sessions: host_key("sessions"),
+            sessions_service: names.key()?,
             permissions: names.key()?,
             skills: host_key("skillsCatalog"),
             parts: names.key()?,
@@ -557,6 +560,7 @@ impl DynPlugin for WorkflowPlugin {
             self.activity.erase(),
             self.methods.erase(),
             self.sessions.erase(),
+            self.sessions_service.erase(),
             self.permissions.erase(),
             self.parts.erase(),
         ]
@@ -572,6 +576,7 @@ impl DynPlugin for WorkflowPlugin {
             })?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
+            let sessions_service = ctx.require_at(&self.sessions_service)?;
             let permissions = ctx.require_at(&self.permissions)?;
             let parts = ctx.require_at(&self.parts)?;
             let Some(product) = self.product.clone() else {
@@ -600,7 +605,7 @@ impl DynPlugin for WorkflowPlugin {
                 archive,
                 engine,
                 sessions,
-                permissions,
+                sessions_service,
                 activity,
                 closing: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),

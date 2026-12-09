@@ -336,6 +336,7 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
  * `ctx.use<Services['name']>('name')`. */
 export type {
   AgentErrorThrown, AgentLoop, LoopPhase, LoopSnapshot, LoopOperationError, LoopOperationErrorThrown,
+  AgentDescriptionsReply, ApprovalDestination, CollaborationSession, DestinationRequest,
   ModelProvider, ModelProgress, ModelFailureKind, RetryProgress, ToolProgress,
   BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
   TimelineTree, PermissionState, SessionPermissions, SessionsErrorThrown,
@@ -379,6 +380,7 @@ export interface Sessions {
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
   exists(request: { sessionId: string }): Promise<SessionsResult<{ exists: boolean }>>;
+  permissionDefaults(request: Record<string, never>): Promise<SessionsResult<PermissionPolicy>>;
   /** The line the Session's conversation is on; reads the tree's current
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
@@ -848,18 +850,6 @@ export type TimelineAppend = import('./branch-services.js').TimelineAppend;
 export type TimelineStore = import('./branch-services.js').TimelineStoreFace;
 
 export type FsEntryName = string | { Unix: number[] } | { Windows: number[] };
-
-export type ApprovalDestination = {
-  branchId: string;
-  delegationId: string;
-  agentId: string;
-  interactive: boolean;
-  approvalTools: boolean;
-};
-/** Session service owned by Collaboration; reads an active delegation without changing it. */
-export interface CollaborationSession {
-  approvalDestination(request: { memberSessionId: string }): ApprovalDestination | null;
-}
 
 export type SkillIssue =
   | { kind: 'invalidManifest'; path: string; reason: string }

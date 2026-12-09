@@ -57,8 +57,9 @@ mod worktrees;
 
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
-    LaunchModelRequest, LaunchOrigin, LaunchRequest, SessionDeleted, SessionPermissions,
-    SessionRef, SessionsError,
+    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
+    LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
+    SessionRequest, Sessions, SessionsError, SessionsFailure, SessionsReply,
 };
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
@@ -1609,10 +1610,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<worktrees::ManagedWorktrees>(catalog, None);
     catalog.register_shared("managedWorktrees");
     register::<AgentIndex>(catalog, None);
+    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        collaboration::CollaborationDirectory,
-    >());
     register::<ConnectionHub>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
@@ -1634,6 +1633,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<runtime_manager::RuntimeService>(catalog, None);
+    register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     register::<plugin_files::PluginFiles>(catalog, None);

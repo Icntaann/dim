@@ -101,36 +101,6 @@
       "item": "ScheduleJobsFace"
     },
     {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/agents/sessions.rs",
-      "item": "SessionPermissions::0"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/agents/sessions.rs",
-      "item": "SessionsService"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/collaboration.rs",
-      "item": "CollaborationConfig::leader_description"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/collaboration.rs",
-      "item": "CollaborationConfig::member_description"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/collaboration.rs",
-      "item": "CollaborationDirectory::record"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/collaboration/approvals.rs",
-      "item": "CollaborationSession"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/connection.rs",
       "item": "ForeignCallChannel"
@@ -335,6 +305,8 @@
     "agentConfig",
     "auxiliaryModel",
     "basePromptSettingsHost",
+    "collaborationConfig",
+    "collaborationDirectory",
     "commandRules",
     "executionSettingsHost",
     "loopState",

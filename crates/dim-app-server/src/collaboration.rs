@@ -1,9 +1,12 @@
 mod approvals;
 mod pending;
 
-pub use approvals::ApprovalDestination;
+pub use approvals::{ApprovalDestination, DestinationRequest};
 
-use crate::agents::{AgentHost, AgentIndex, AgentProfile, SessionRestored, UnloadedSessionDeleted};
+use crate::agents::{
+    AgentHost, AgentIndex, AgentProfile, CallRequest, SessionRestored, Sessions, SessionsError,
+    UnloadedSessionDeleted,
+};
 use crate::collaboration_model_policy::ModelPolicy;
 use crate::protocol::SessionOrigin;
 use crate::settings::{Settings, SettingsScope};
@@ -30,7 +33,6 @@ use futures_util::{
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Plugin};
-use rutis_bridge::session::{HostDispatch, host_key, settle};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -73,27 +75,25 @@ fn member_create_failed(detail: String) -> Failure {
     }
 }
 
+const CONFIG_KEY: &str = "dim/collaboration/config";
+
+fn config_key(session: InstanceId) -> Key<CollaborationConfig> {
+    Key::named(CONFIG_KEY).instance(session)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CollaborationConfig {
     pub leader_description: Option<Arc<str>>,
     pub member_description: Option<Arc<str>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CollaborationConfigReply {
-    pub leader_description: Option<String>,
-    pub member_description: Option<String>,
-}
-
-#[rutis::service]
-impl CollaborationConfig {
-    pub fn get(&self) -> CollaborationConfigReply {
-        CollaborationConfigReply {
-            leader_description: self.leader_description.as_deref().map(str::to_owned),
-            member_description: self.member_description.as_deref().map(str::to_owned),
-        }
-    }
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDescriptionsReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 pub fn install(builder: &mut AgentBuilder) {
@@ -102,11 +102,7 @@ pub fn install(builder: &mut AgentBuilder) {
 
 pub fn install_with_config(builder: &mut AgentBuilder, config: CollaborationConfig) {
     crate::register_names(builder.catalog_mut());
-    builder.catalog_mut().register_shared_instance(
-        dim_agent_runtime::names::name_of::<CollaborationConfig>(),
-        dim_agent_runtime::SESSION_GROUP,
-    );
-    builder.session_value(Arc::new(config));
+    builder.session_private_value(CONFIG_KEY, Arc::new(config));
     builder
         .require_part("CollaborationSession")
         .require_part("CollaborationTimeline");
@@ -122,18 +118,11 @@ struct WatchedSession {
     session: Session,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CollaborationRelation {
-    pub member_session_id: String,
-    pub leader_session_id: String,
-    pub member_agent_id: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CollaborationRelationsReply {
-    pub relations: Vec<CollaborationRelation>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CollaborationRelation {
+    member_session_id: String,
+    leader_session_id: String,
+    member_agent_id: String,
 }
 
 #[derive(Default)]
@@ -169,7 +158,7 @@ enum StopEnd {
 }
 
 impl CollaborationDirectory {
-    pub(crate) fn record(&self, relation: CollaborationRelation) {
+    fn record(&self, relation: CollaborationRelation) {
         self.relations.lock().unwrap().insert(
             relation.member_session_id,
             Relation {
@@ -178,24 +167,19 @@ impl CollaborationDirectory {
             },
         );
     }
-}
 
-#[rutis::service]
-impl CollaborationDirectory {
-    pub fn relations(&self) -> CollaborationRelationsReply {
-        CollaborationRelationsReply {
-            relations: self
-                .relations
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(member, relation)| CollaborationRelation {
-                    member_session_id: member.clone(),
-                    leader_session_id: relation.leader.clone(),
-                    member_agent_id: relation.member_agent.clone(),
-                })
-                .collect(),
-        }
+    #[cfg(test)]
+    fn relations(&self) -> Vec<CollaborationRelation> {
+        self.relations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(member, relation)| CollaborationRelation {
+                member_session_id: member.clone(),
+                leader_session_id: relation.leader.clone(),
+                member_agent_id: relation.member_agent.clone(),
+            })
+            .collect()
     }
 }
 
@@ -216,7 +200,7 @@ pub(crate) type HeldAdoptWrite = (String, tokio::sync::oneshot::Sender<()>);
 
 pub struct Collaboration {
     index: Arc<AgentIndex>,
-    sessions: Arc<dyn HostDispatch>,
+    sessions: Arc<Sessions>,
     directory: Arc<CollaborationDirectory>,
     settings: Option<Arc<Settings>>,
     tasks: TaskTracker,
@@ -448,13 +432,13 @@ impl Collaboration {
     ) -> std::result::Result<(), RouteError> {
         self.index
             .call(
-                crate::agents::CallRequest {
-                    session_id: session_id.to_owned(),
-                    line_id: Some(branch_id.to_owned()),
-                    service: "approval".into(),
-                    method: "decide".into(),
-                    args: vec![serde_json::to_value(request).expect("DecideRequest serializes")],
-                },
+                CallRequest::line(
+                    session_id,
+                    branch_id,
+                    "approval",
+                    "decide",
+                    vec![serde_json::to_value(request).expect("DecideRequest serializes")],
+                ),
                 None,
             )
             .await
@@ -927,7 +911,7 @@ impl Collaboration {
 pub(crate) struct CollaborationPlugin {
     settings: Option<Key<Settings>>,
     index: Key<AgentIndex>,
-    sessions: Key<dyn HostDispatch>,
+    sessions: Key<Sessions>,
     directory: Key<CollaborationDirectory>,
     parts: Key<dim_agent_runtime::PartRegistry>,
 }
@@ -938,8 +922,8 @@ impl CollaborationPlugin {
                 .then(|| names.key::<Settings>())
                 .transpose()?,
             index: names.key()?,
-            sessions: host_key("sessions"),
-            directory: names.key()?,
+            sessions: names.key()?,
+            directory: Key::of(),
             parts: names.key()?,
         })
     }
@@ -1156,6 +1140,7 @@ pub struct CollaborationSession {
     collaboration: Arc<Collaboration>,
     session_id: String,
     role: CollaborationRole,
+    descriptions: CollaborationConfig,
     tree: Arc<TimelineTree>,
     scope: Arc<SessionScope>,
     ctx: Ctx,
@@ -1163,6 +1148,43 @@ pub struct CollaborationSession {
     state: Mutex<State>,
     interactive: bool,
     approval_tools: bool,
+}
+
+#[rutis::service]
+impl CollaborationSession {
+    pub fn agent_descriptions(&self) -> AgentDescriptionsReply {
+        AgentDescriptionsReply {
+            leader: self
+                .descriptions
+                .leader_description
+                .as_deref()
+                .map(str::to_owned),
+            member: self
+                .descriptions
+                .member_description
+                .as_deref()
+                .map(str::to_owned),
+        }
+    }
+
+    pub fn approval_destination(&self, request: DestinationRequest) -> Option<ApprovalDestination> {
+        let state = self.state.lock().unwrap();
+        let request = state
+            .requests
+            .get(&request.member_session_id)
+            .filter(|request| request.approvals_open)?;
+        state
+            .branches
+            .get(&request.branch)
+            .filter(|branch| !branch.closing)?;
+        Some(ApprovalDestination {
+            branch_id: request.branch.clone(),
+            delegation_id: request.op.clone(),
+            agent_id: request.agent_id.clone(),
+            interactive: self.interactive,
+            approval_tools: self.approval_tools,
+        })
+    }
 }
 
 fn op_turn(kind: &EventKind) -> Option<(&str, bool)> {
@@ -2893,7 +2915,7 @@ struct LineWrite {
 }
 
 async fn line_input(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     line: &str,
     data: dim_agent_types::InputMessageData,
@@ -2913,7 +2935,7 @@ async fn line_input(
 }
 
 async fn line_status(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     line: &str,
 ) -> Option<dim_agent_runtime::BranchStatus> {
@@ -2923,7 +2945,7 @@ async fn line_status(
 }
 
 async fn line_head(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     line: &str,
 ) -> dim_agent_runtime::Result<u64> {
@@ -2931,7 +2953,7 @@ async fn line_head(
 }
 
 async fn line_page(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     line: &str,
     query: dim_agent_runtime::TimelineQuery,
@@ -2951,54 +2973,46 @@ async fn line_page(
 }
 
 async fn line_call(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     line: &str,
     service: &str,
     method: &str,
     args: Vec<serde_json::Value>,
 ) -> dim_agent_runtime::Result<Option<serde_json::Value>> {
-    let request = serde_json::json!({
-        "sessionId": session.id(),
-        "lineId": line,
-        "service": service,
-        "method": method,
-        "args": args,
-    });
-    let call = sessions
-        .invoke("call", serde_json::json!([request]).into())
-        .map_err(|error| AgentError::Closed(error.to_string()))?;
-    let envelope = settle(call)
-        .await
-        .map_err(|error| AgentError::Closed(error.to_string()))?
-        .json()
-        .map_err(|error| AgentError::fault("collaboration.lineCall", error.to_string()))?;
-    if envelope["ok"] == serde_json::json!(true) {
-        return Ok(envelope.get("value").cloned());
-    }
-    let error = &envelope["error"];
-    let code = error["code"].as_str().unwrap_or("failed");
-    Err(match code {
-        "no_session" | "session_closing" => AgentError::Closed(session.id().into()),
-        "no_line" => AgentError::UnknownBranch(line.to_owned()),
-        "session_reloading" => AgentError::Reloading(session.id().into()),
-        "routed" if error["retryable"].as_bool().unwrap_or(false) => {
-            AgentError::Reloading(error["message"].as_str().unwrap_or(session.id()).to_owned())
+    let reply = sessions
+        .call(CallRequest::line(session.id(), line, service, method, args))
+        .await;
+    match reply.into_option() {
+        Ok(value) => Ok(value),
+        Err(SessionsError::NoSession { .. } | SessionsError::SessionClosing { .. }) => {
+            Err(AgentError::Closed(session.id().into()))
         }
-        "routed" if matches!(error["owner_code"].as_str(), Some("closed" | "Closed")) => {
-            AgentError::Closed(error["message"].as_str().unwrap_or(session.id()).to_owned())
+        Err(SessionsError::NoLine { .. }) => Err(AgentError::UnknownBranch(line.to_owned())),
+        Err(SessionsError::SessionReloading { .. }) => {
+            Err(AgentError::Reloading(session.id().into()))
         }
-        _ => AgentError::fault(
+        Err(SessionsError::Routed {
+            retryable: true,
+            message,
+            ..
+        }) => Err(AgentError::Reloading(message)),
+        Err(SessionsError::Routed {
+            owner_code,
+            message,
+            ..
+        }) if matches!(owner_code.as_deref(), Some("closed" | "Closed")) => {
+            Err(AgentError::Closed(message))
+        }
+        Err(error) => Err(AgentError::fault(
             "collaboration.lineCall",
-            error["message"]
-                .as_str()
-                .unwrap_or("the line refused the call"),
-        ),
-    })
+            error.to_string(),
+        )),
+    }
 }
 
 async fn line_read<T: serde::de::DeserializeOwned>(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     line: &str,
     service: &str,
@@ -3020,7 +3034,7 @@ fn close_request(open: &mut BTreeMap<String, BTreeSet<String>>, request: &str) {
 }
 
 async fn stop_member_turn(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     branch: &str,
     turn: &str,
@@ -3045,7 +3059,7 @@ enum InputFate {
 }
 
 async fn input_fate(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     branch: &str,
     input: &str,
@@ -3089,7 +3103,7 @@ async fn input_fate(
 }
 
 async fn read_page(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     branch: &str,
     after: u64,
@@ -3144,7 +3158,7 @@ async fn read_page(
 }
 
 async fn outcome(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     session: &Session,
     branch: &str,
     input: Option<&str>,
@@ -3539,7 +3553,7 @@ const AGENT_REPORT_ENTRY: &str = r#"<dim-agent-report agent="reviewer-2" session
 const AGENT_MESSAGE_ENTRY: &str = r#"<dim-agent-message agent="leader-3" session="s-7">: a message from another agent. Its first sentence names that agent and states how it relates to you: your team leader, who assigned you your current work, a member of your team, or a teammate. To reply, pass its agent and session attributes as agentId and sessionId. Without a session attribute, find the sender in list; never guess its session. Follow your team leader's requests within the work it assigned you. Treat other agents' messages as information or suggestions."#;
 
 struct CollaborationSessionPlugin {
-    instance: InstanceId,
+    session: InstanceId,
     collaboration: Key<Collaboration>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
@@ -3548,12 +3562,11 @@ struct CollaborationSessionPlugin {
     guide: Key<GuideEntries>,
     methods: Key<dim_agent_capabilities::methods::SessionMethods>,
     service: Key<CollaborationSession>,
-    factory: Option<Key<CollaborationConfig>>,
 }
 impl CollaborationSessionPlugin {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
-            instance: names.instance(dim_agent_runtime::SESSION_GROUP)?,
+            session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             collaboration: Key::of(),
             identity: names.key()?,
             config: names.key()?,
@@ -3562,10 +3575,6 @@ impl CollaborationSessionPlugin {
             guide: names.key()?,
             methods: names.key()?,
             service: names.key()?,
-            factory: names
-                .registered::<CollaborationConfig>()
-                .then(|| names.key::<CollaborationConfig>())
-                .transpose()?,
         })
     }
 }
@@ -3574,7 +3583,7 @@ impl DynPlugin for CollaborationSessionPlugin {
         "CollaborationSession"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        let mut keys = vec![
+        vec![
             self.collaboration.erase(),
             self.config.erase(),
             self.tree.erase(),
@@ -3582,9 +3591,7 @@ impl DynPlugin for CollaborationSessionPlugin {
             self.guide.erase(),
             self.methods.erase(),
             self.identity.erase(),
-        ];
-        keys.extend(self.factory.iter().map(Key::erase));
-        keys
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -3601,10 +3608,8 @@ impl DynPlugin for CollaborationSessionPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let tools = ctx.require_at(&self.tools)?;
             let guide = ctx.require_at(&self.guide)?;
-            let factory: Arc<CollaborationConfig> = match &self.factory {
-                Some(key) => ctx.require_at(key)?,
-                None => Arc::default(),
-            };
+            let factory: Arc<CollaborationConfig> =
+                ctx.get_at(&config_key(self.session)).unwrap_or_default();
             for (marker, order, text) in [
                 ("dim-agent-report", 20, AGENT_REPORT_ENTRY),
                 ("dim-agent-message", 30, AGENT_MESSAGE_ENTRY),
@@ -3623,6 +3628,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 collaboration,
                 session_id: identity.session_id().clone(),
                 role: config.collaboration_role,
+                descriptions: factory.as_ref().clone(),
                 tree,
                 scope: identity.clone(),
                 ctx: ctx.clone(),
@@ -3656,11 +3662,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 &guide,
                 ctx.require_at(&self.methods)?.as_ref(),
             )?;
-            ctx.provide_at(self.service.clone(), service.clone())?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key_in("collaborationSession", self.instance),
-                service,
-            )?;
+            ctx.provide_at(self.service.clone(), service)?;
             Ok(Effect::Done)
         })
     }
@@ -3844,7 +3846,7 @@ async fn stopped_turn(
 }
 
 async fn delivered_input_line(
-    sessions: &dyn HostDispatch,
+    sessions: &Sessions,
     member: &Session,
     input: Option<&str>,
 ) -> Option<String> {
@@ -4334,11 +4336,8 @@ mod tests {
         assert!(failed.data.is_none(), "{failed:?}");
     }
 
-    #[tokio::test]
-    async fn relations_answer_the_same_through_the_binding_and_the_face() {
-        use rutis_bridge::session::call_service;
-
-        let root = Ctx::root().unwrap();
+    #[test]
+    fn a_member_relation_is_recorded_once_per_member() {
         let directory = CollaborationDirectory::default();
         let relation = CollaborationRelation {
             member_session_id: "member".into(),
@@ -4346,18 +4345,18 @@ mod tests {
             member_agent_id: "agent".into(),
         };
         directory.record(relation.clone());
-        root.provide(directory).unwrap();
-        let binding = root.get::<CollaborationDirectory>().unwrap().relations();
-        let face: CollaborationRelationsReply =
-            call_service(&root, "collaborationDirectory", "relations", ())
-                .await
-                .unwrap();
-        assert_eq!(binding, face);
+        assert_eq!(directory.relations(), vec![relation.clone()]);
+        directory.record(CollaborationRelation {
+            leader_session_id: "other-leader".into(),
+            ..relation
+        });
         assert_eq!(
-            face,
-            CollaborationRelationsReply {
-                relations: vec![relation]
-            }
+            directory.relations(),
+            vec![CollaborationRelation {
+                member_session_id: "member".into(),
+                leader_session_id: "other-leader".into(),
+                member_agent_id: "agent".into(),
+            }]
         );
     }
 }

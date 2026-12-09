@@ -55,13 +55,17 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   writeFileSync(waitToolHostFixture, readFileSync(path.join(root, 'runtime/fixtures/wait-tool-host.ts'), 'utf8')
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
     .replace("'./part-row.ts'", "'./part-row.mjs'"));
+  const collaborationDestinationFixture = path.join(directory, 'collaboration-destination.mts');
+  writeFileSync(collaborationDestinationFixture, readFileSync(path.join(root, 'runtime/fixtures/collaboration-destination.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
   const routed = path.join(directory, 'branch-calls.mts');
   writeFileSync(routed, readFileSync(path.join(root, 'runtime/fixtures/branch-calls.ts'), 'utf8')
     .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
@@ -136,10 +140,16 @@ const at = { sessionId: 'session', branchId: 'main' };
 const permission: PermissionState = await permissions.permission(at);
 const permissionVersion: number | bigint = permission.version;
 const livePolicy: PermissionPolicy = permission.policy;
-const defaults: PermissionPolicy = await permissions.permissionDefaults({});
-const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.preset;
+const defaults = await sessions.permissionDefaults({});
+const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.ok ? defaults.value.preset : 'read-only';
 const allowed: string[] = livePolicy.allowedTools;
-const disallowed: string[] = defaults.disallowedTools;
+const disallowed: string[] = defaults.ok ? defaults.value.disallowedTools : [];
+declare const collaboration: CollaborationSession;
+const descriptions: AgentDescriptionsReply = await collaboration.agentDescriptions();
+const destination: ApprovalDestination | null = await collaboration.approvalDestination({ memberSessionId: 'member' });
+const routedDescriptions = await sessions.call({ sessionId: at.sessionId, service: 'collaborationSession', method: 'agentDescriptions', args: [] });
+const routedDestination = await sessions.call({ sessionId: at.sessionId, service: 'collaborationSession', method: 'approvalDestination', args: [{ memberSessionId: 'member' }] });
+void [descriptions, destination, routedDescriptions, routedDestination];
 declare const permissionError: SessionsErrorThrown;
 const permissionCode: 'rejected' | 'routed' | 'no_session' | 'session_closing' | 'session_reloading' | 'session_unavailable' | 'no_line' | 'no_service' | 'not_data_face' | 'method_not_routable' | 'wrong_scope' | 'agent_unknown' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'future_sequence' | 'ambiguous' | 'publication_unknown' | 'failed' = permissionError.code;
 void permissionVersion; void preset; void allowed; void disallowed; void permissionCode;
@@ -562,7 +572,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

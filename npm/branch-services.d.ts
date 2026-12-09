@@ -2330,37 +2330,134 @@ export type SessionsError =
   | { code: "publication_unknown"; message: string }
   | { code: "failed"; message: string }
 
-export type Empty2 = {
-}
-
 export interface SessionPermissions {
   /** @throws {SessionsErrorThrown} */
   permission(request: SessionRef): Promise<PermissionState>
-  /** @throws {SessionsErrorThrown} */
-  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
 }
 
-export type CollaborationConfigReply = {
-  leaderDescription?: string | null
-  memberDescription?: string | null
+export type LaunchOrigin = "automation"
+
+export type CreateWorktree = {
+  base?: string | null
+  branch?: string | null
 }
 
-export interface CollaborationConfig {
-  get(): Promise<CollaborationConfigReply>
+export type LaunchRequest = {
+  launchId?: string | null
+  agent?: string | null
+  cwd: string
+  model?: ModelId | null
+  reasoningEffort?: string | null
+  policy?: import('./plugin.js').PermissionPolicy | null
+  starter?: SessionRef | null
+  origin?: LaunchOrigin | null
+  title?: string | null
+  tools?: string[] | null
+  skills?: string[] | null
+  worktree?: CreateWorktree | null
 }
 
-export type CollaborationRelation = {
+export type SessionsFailure = {
+  retryable: boolean
+} & SessionsError
+
+export type SessionsReply<T> = {
+  ok: boolean
+  value?: T | null
+  error?: SessionsFailure | null
+}
+
+export type CreatedWorktreeReply = {
+  taskId: string
+  root: string
+  cwd: string
+  repository: string
+  sourceCwd?: string | null
+  base: string
+  branch: string
+}
+
+export type LaunchReply = {
+  sessionId: string
+  policy: import('./plugin.js').PermissionPolicy
+  worktree?: CreatedWorktreeReply | null
+}
+
+export type LaunchModelRequest = {
+  cwd: string
+  agent?: string | null
+  model?: ModelId | null
+  reasoningEffort?: string | null
+}
+
+export type SessionRequest = {
+  sessionId: string
+}
+
+export type ExistsReply = {
+  exists: boolean
+}
+
+export type Empty2 = {
+}
+
+export type DefaultBranchReply = {
+  defaultBranchId: string
+}
+
+export type HistoryRequest = {
+  sessionId: string
+  branchId: string
+  after?: number | bigint | null
+  through?: number | bigint | null
+  atLeast?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type HistoryPage = {
+  through: number | bigint
+  events: import('./plugin.js').BranchEvent[]
+}
+
+export type CallRequest = {
+  sessionId: string
+  lineId?: string | null
+  service: string
+  method: string
+  args?: import('./plugin.js').BridgeJsonValue[]
+}
+
+export interface Sessions {
+  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
+  validateLaunchModel(request: LaunchModelRequest): Promise<SessionsReply<null>>
+  exists(request: SessionRequest): Promise<SessionsReply<ExistsReply>>
+  delete(request: SessionRequest): Promise<SessionsReply<Empty2>>
+  permissionDefaults(request: Empty2): Promise<SessionsReply<import('./plugin.js').PermissionPolicy>>
+  defaultBranchId(request: SessionRequest): Promise<SessionsReply<DefaultBranchReply>>
+  history(request: HistoryRequest): Promise<SessionsReply<HistoryPage>>
+  call(request: CallRequest): Promise<SessionsReply<import('./plugin.js').BridgeJsonValue>>
+}
+
+export type AgentDescriptionsReply = {
+  leader?: string | null
+  member?: string | null
+}
+
+export type DestinationRequest = {
   memberSessionId: string
-  leaderSessionId: string
-  memberAgentId: string
 }
 
-export type CollaborationRelationsReply = {
-  relations: CollaborationRelation[]
+export type ApprovalDestination = {
+  branchId: string
+  delegationId: string
+  agentId: string
+  interactive: boolean
+  approvalTools: boolean
 }
 
-export interface CollaborationDirectory {
-  relations(): Promise<CollaborationRelationsReply>
+export interface CollaborationSession {
+  agentDescriptions(): Promise<AgentDescriptionsReply>
+  approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
 }
 
 export interface ProcessActivity {
@@ -2983,8 +3080,8 @@ export interface Services {
   timelineStore: TimelineStoreFace
   dimAccount: DimAccount
   sessionPermissions: SessionPermissions
-  collaborationConfig: CollaborationConfig
-  collaborationDirectory: CollaborationDirectory
+  sessions: Sessions
+  collaborationSession: CollaborationSession
   processActivity: ProcessActivity
   hooksService: HooksService
   mcpService: McpService
@@ -3017,7 +3114,7 @@ export type LineFaces = {
 
 /** The data faces a Session reaches. */
 export type SessionFaces = {
-  collaborationConfig: CollaborationConfig
+  collaborationSession: CollaborationSession
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   permissionRules: Omit<PermissionRules, 'rules'>
