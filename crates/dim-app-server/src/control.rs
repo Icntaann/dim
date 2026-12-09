@@ -235,3 +235,42 @@ impl PublicationHold {
         self.release.notify_one();
     }
 }
+
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct AssemblyProbe {
+    provider_reached: tokio::sync::Notify,
+    provider_release: tokio::sync::Notify,
+    agents_applied: tokio::sync::Notify,
+}
+
+#[cfg(feature = "testing")]
+impl std::fmt::Debug for AssemblyProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssemblyProbe").finish()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl AssemblyProbe {
+    pub async fn provider_reached(&self) {
+        self.provider_reached.notified().await;
+    }
+
+    pub fn release_provider(&self) {
+        self.provider_release.notify_one();
+    }
+
+    pub async fn agents_applied(&self) {
+        self.agents_applied.notified().await;
+    }
+
+    pub(crate) async fn hold_provider(&self) {
+        self.provider_reached.notify_one();
+        self.provider_release.notified().await;
+    }
+
+    pub(crate) fn note_agents_applied(&self) {
+        self.agents_applied.notify_one();
+    }
+}

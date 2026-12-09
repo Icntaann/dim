@@ -64,6 +64,8 @@ pub use agents::{
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
+pub use control::AssemblyProbe;
+#[cfg(feature = "testing")]
 pub use control::PublicationHold;
 pub use control::{ProcessActivity, ProcessHold};
 use control::{ServerControl, ServerControlPlugin};
@@ -121,6 +123,8 @@ pub struct ServerConfig {
     pub plugin_tools: bool,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
+    #[cfg(feature = "testing")]
+    pub assembly_probe: Option<Arc<AssemblyProbe>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -156,6 +160,8 @@ impl Default for ServerConfig {
             plugin_tools: true,
             #[cfg(feature = "testing")]
             publication_hold: None,
+            #[cfg(feature = "testing")]
+            assembly_probe: None,
         }
     }
 }
@@ -955,14 +961,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         .clone()
         .filter(|_| config.database_path.is_some())
     {
+        #[cfg(feature = "testing")]
+        let probe = config.assembly_probe.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(worktrees::ManagedWorktreesPlugin::new(
-                    names,
-                    home.clone(),
-                )?))
+                let plugin = worktrees::ManagedWorktreesPlugin::new(names, home.clone())?;
+                #[cfg(feature = "testing")]
+                let plugin = plugin.with_probe(probe.clone());
+                Ok(Box::new(plugin))
             },
         )?);
     }

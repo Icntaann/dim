@@ -545,7 +545,6 @@ pub struct AgentIndex {
     selects_models: bool,
     ctx: OnceLock<Ctx>,
     loader: OnceLock<(Loader, Ctx)>,
-    pub(crate) managed: Option<Arc<ManagedWorktrees>>,
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
@@ -1375,8 +1374,9 @@ impl AgentIndex {
                 }
             }
         }
+        let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         if !page.sessions.is_empty()
-            && let Some(managed) = &self.managed
+            && let Some(managed) = &managed
         {
             let sessions: Vec<String> = page
                 .sessions
@@ -1831,7 +1831,7 @@ impl AgentIndex {
                 .await?;
             return Ok(PendingSession::Session(started));
         };
-        let Some(managed) = self.managed.clone() else {
+        let Some(managed) = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>()) else {
             return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
                 "This daemon has no managed worktree root".into(),
             )));
@@ -2677,6 +2677,8 @@ pub(crate) struct AgentsPlugin {
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
     parts: Key<dim_agent_runtime::PartRegistry>,
+    #[cfg(feature = "testing")]
+    probe: Option<Arc<crate::AssemblyProbe>>,
 }
 impl AgentsPlugin {
     pub fn new(
@@ -2700,6 +2702,8 @@ impl AgentsPlugin {
             activity: names.key()?,
             parts: names.key()?,
             builder,
+            #[cfg(feature = "testing")]
+            probe: config.assembly_probe.clone(),
             config,
             root,
         })
@@ -2801,7 +2805,6 @@ impl DynPlugin for AgentsPlugin {
                 session_defaults: self.config.session_defaults.clone(),
                 ctx: OnceLock::from(ctx.clone()),
                 loader: OnceLock::from(((*loader).clone(), self.root.clone())),
-                managed: ctx.get::<ManagedWorktrees>(),
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
@@ -2826,6 +2829,10 @@ impl DynPlugin for AgentsPlugin {
                 })?;
             }
             ctx.provide_as::<AgentIndex>(index.clone())?;
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.note_agents_applied();
+            }
             if index.session_store.is_some() {
                 let grace = self.config.idle_unload_after;
                 ctx.effect(move || {
