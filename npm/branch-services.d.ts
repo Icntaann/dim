@@ -3057,6 +3057,33 @@ export interface UiResources {
   withdraw(reference: ResourceRef): Promise<void>
 }
 
+export type RunProgram = {
+  outerCallId: string
+  code: string
+  context: ToolExecutionContext
+}
+
+export type CodeModeError =
+  | { code: "invalid_input"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "runtime"; message: string }
+
+export interface CodeModeLine {
+  /** @throws {CodeModeErrorThrown} */
+  run(request: RunProgram): Promise<import('./plugin.js').ToolResult>
+}
+
+export type CodeModeSlotsError =
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export interface CodeModeSlots {
+  /** @throws {CodeModeSlotsErrorThrown} */
+  run(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
+}
+
 /** What a method returning `Err(AccountError)` throws. */
 export type AccountErrorThrown = RustError<"AccountError", "unavailable" | "search_failed" | "invalid_request" | "cancelled" | "reloading" | "failed", AccountError>
 
@@ -3071,6 +3098,12 @@ export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" 
 
 /** What a method returning `Err(CallChannelError)` throws. */
 export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
+
+/** What a method returning `Err(CodeModeError)` throws. */
+export type CodeModeErrorThrown = RustError<"CodeModeError", "invalid_input" | "closed" | "cancelled" | "runtime", CodeModeError>
+
+/** What a method returning `Err(CodeModeSlotsError)` throws. */
+export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" | "cancelled" | "work_failed", CodeModeSlotsError>
 
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
@@ -3267,6 +3300,8 @@ export interface Services {
   store: SessionStore
   listenAddresses: ListenAddresses
   uiResources: UiResources
+  codeModeLine: CodeModeLine
+  codeModeSlots: CodeModeSlots
 }
 
 /** The data faces a line reaches. */
@@ -3275,6 +3310,7 @@ export type LineFaces = {
   approval: Omit<Approval, 'admit'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
+  codeModeLine: CodeModeLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
@@ -3352,6 +3388,11 @@ export interface SessionScope {
 export interface ProcessActivity {
   keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>
   keep(work: () => void | Promise<void>): Promise<null>
+}
+
+export interface CodeModeSlots {
+  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>
+  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>
 }
 
 export interface ManagementMethods {

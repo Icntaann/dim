@@ -353,6 +353,8 @@ export type {
   HookSourcesSnapshot, HooksFaceError, HooksFaceErrorThrown,
   McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
   McpErrorThrown,
+  CodeModeLine, RunProgram, CodeModeError, CodeModeErrorThrown,
+  CodeModeSlots, CodeModeSlotsError, CodeModeSlotsErrorThrown,
 } from './branch-services.js';
 export type {
   Prompt, PromptConfigure, PromptSourceAdoption, ConfigureOutcome, ConfigureUpdate,

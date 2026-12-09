@@ -10,9 +10,9 @@ use crate::{
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
-    AgentError, Branch, BranchDirectory, BranchDirectoryEntry, BranchDirectoryState,
-    BranchLifecycle, BranchOptions, BranchRefusal, BranchRuntime, Dispatcher, InputWrite, LineCall,
-    Names, OpeningKind, OpeningReporter, QueryComparison, QueryEvent, QueryFilter, QueryOperand,
+    AgentError, BranchDirectory, BranchDirectoryEntry, BranchDirectoryState, BranchLifecycle,
+    BranchOptions, BranchRefusal, BranchRuntime, Dispatcher, InputWrite, LineCall, Names,
+    OpeningKind, OpeningReporter, QueryComparison, QueryEvent, QueryFilter, QueryOperand,
     QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result, RouteError,
     SessionScope, StoredBranch, StoredEvent, Timeline, TimelineFactory, TimelineInfo, TimelineKey,
     TimelineLifecycle, TimelineQuery, TimelineQueryReply, TimelineQueryScope, TimelineStore,
@@ -268,6 +268,9 @@ pub mod testing {
     }
 }
 
+type Ready = watch::Sender<Option<Result<Arc<BranchRuntime>>>>;
+type ReadyWait = watch::Receiver<Option<Result<Arc<BranchRuntime>>>>;
+
 enum Opening {
     Start {
         start: BranchStartData,
@@ -280,7 +283,7 @@ struct Node {
     info: TimelineInfo,
     opening_idle_notice: IdleNotice,
     context: Option<Arc<BranchRuntime>>,
-    ready: watch::Sender<Option<Result<Branch>>>,
+    ready: Ready,
     turn_end: watch::Sender<u64>,
     started: bool,
     owed: VecDeque<DefaultMove>,
@@ -1181,7 +1184,7 @@ impl TimelineTree {
         state: &mut TreeState,
         info: TimelineInfo,
         idle_notice: IdleNotice,
-    ) -> Result<watch::Receiver<Option<Result<Branch>>>> {
+    ) -> Result<ReadyWait> {
         if state.closing {
             return Err(AgentError::Closed("TimelineTree".into()));
         }
@@ -1322,13 +1325,13 @@ impl TimelineTree {
                         return Err(AgentError::Cancelled("branch creation".into())),
                 }
                 if let Some(first) = first {
-                    context.branch().input(first).await?;
+                    context.face().input(first).await?;
                     started = true;
                 }
                 if owner.cancel.is_cancelled() {
                     return Err(AgentError::Cancelled("branch creation".into()));
                 }
-                Ok(context.branch())
+                Ok(context)
             })
             .catch_unwind()
             .await
@@ -2217,7 +2220,7 @@ impl TimelineTree {
             .get(id)
             .and_then(|node| node.context.clone());
         let running = context
-            .and_then(|context| context.branch().state().ok())
+            .and_then(|context| context.face().state().ok())
             .is_some_and(|status| status.running);
         if running && matches!(data.source, BranchSource::Tool { .. }) {
             self.state
@@ -2423,7 +2426,7 @@ impl TimelineTree {
                 }
             }
         }
-        if let Err(error) = context.branch().close().await {
+        if let Err(error) = context.close().await {
             errors.push(error);
         }
         #[cfg(feature = "testing")]
@@ -2497,8 +2500,8 @@ impl TimelineTree {
             ..InputMessageData::default()
         };
         let timeline = context.timeline();
-        let event = context.branch().input(data).await?;
-        Self::published(timeline, event.sequence).await
+        let write = context.face().input(data).await?;
+        Self::published(timeline, write.event.sequence).await
     }
     fn create_child(
         &self,
@@ -2507,7 +2510,7 @@ impl TimelineTree {
         options: BranchOptions,
         admission: CancellationToken,
         open: Option<ToolOpen>,
-    ) -> BoxFuture<'_, Result<Branch>> {
+    ) -> BoxFuture<'_, Result<Arc<BranchRuntime>>> {
         Box::pin(async move {
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
@@ -2666,7 +2669,7 @@ impl TimelineTree {
         );
         Ok(())
     }
-    async fn await_branch(mut ready: watch::Receiver<Option<Result<Branch>>>) -> Result<Branch> {
+    async fn await_branch(mut ready: ReadyWait) -> Result<Arc<BranchRuntime>> {
         loop {
             if let Some(result) = ready.borrow().clone() {
                 return result;
@@ -2677,10 +2680,7 @@ impl TimelineTree {
                 .map_err(|_| AgentError::fault("TimelineTree", "build result channel closed"))?;
         }
     }
-    fn cancel_pending(
-        state: &mut TreeState,
-        parent: Option<&str>,
-    ) -> Vec<(TimelineInfo, watch::Sender<Option<Result<Branch>>>)> {
+    fn cancel_pending(state: &mut TreeState, parent: Option<&str>) -> Vec<(TimelineInfo, Ready)> {
         let mut cancelled = Vec::new();
         state.nodes.retain(|_, node| {
             if !node.started
@@ -2694,10 +2694,7 @@ impl TimelineTree {
         });
         cancelled
     }
-    fn settle_cancelled(
-        &self,
-        cancelled: Vec<(TimelineInfo, watch::Sender<Option<Result<Branch>>>)>,
-    ) {
+    fn settle_cancelled(&self, cancelled: Vec<(TimelineInfo, Ready)>) {
         for (info, ready) in cancelled {
             let error = AgentError::Cancelled("branch creation closed before dispatch".into());
             let outcome = self.settle_failed(&info, error);
@@ -3211,7 +3208,7 @@ impl TimelineLifecycle for TimelineTree {
             Ok(())
         })
     }
-    fn published(&self, id: &str) -> Result<Branch> {
+    fn published(&self, id: &str) -> Result<Arc<BranchRuntime>> {
         let state = self.state.lock().unwrap();
         if state.ended.contains_key(id) {
             return Err(AgentError::BranchEnded(id.into()));
