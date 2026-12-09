@@ -268,7 +268,7 @@ fn assert_held(
     let hashes: Vec<&str> = reachable.keys().map(String::as_str).collect();
     let mut statement = connection
         .prepare_cached(
-            "SELECT j.value, c.kind, c.body, c.encoding \
+            "SELECT j.value, c.kind, c.body, c.encoding, c.refs \
              FROM json_each(?2) j \
              LEFT JOIN timeline_content c ON c.session_id = ?1 AND c.hash = unhex(j.value)",
         )
@@ -289,6 +289,7 @@ fn assert_held(
                 )));
             };
             let encoding: i64 = row.get(3).map_err(error)?;
+            let refs: Option<String> = row.get(4).map_err(error)?;
             let body = codec::decode_content(&stored, encoding)?;
             let expected = reachable[&address];
             if kind != expected {
@@ -301,10 +302,33 @@ fn assert_held(
                     "Session {session} content {address} hash mismatch"
                 )));
             }
-            if kind == "node" && serde_json::from_str::<codec::Node>(&body).is_err() {
-                return Err(error(format!(
-                    "Session {session} node content {address} is not a valid node"
-                )));
+            let node = if kind == "node" {
+                Some(serde_json::from_str::<codec::Node>(&body).map_err(|_| {
+                    error(format!(
+                        "Session {session} node content {address} is not a valid node"
+                    ))
+                })?)
+            } else {
+                None
+            };
+            if let Some(node) = node
+                && encoding == codec::CONTENT_ENCODING_ZSTD
+            {
+                let refs = refs.ok_or_else(|| {
+                    error(format!(
+                        "Session {session} compressed node content {address} does not record its references"
+                    ))
+                })?;
+                let refs: codec::ContentRefs = serde_json::from_str(&refs).map_err(|_| {
+                    error(format!(
+                        "Session {session} compressed node content {address} records unreadable references"
+                    ))
+                })?;
+                if refs.parent != node.parent || refs.response_output != node.response_output {
+                    return Err(error(format!(
+                        "Session {session} compressed node content {address} records references that disagree with its body"
+                    )));
+                }
             }
         }
     }

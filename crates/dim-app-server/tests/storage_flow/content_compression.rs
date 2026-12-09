@@ -964,6 +964,84 @@ async fn damaged_compressed_rows_are_refused_and_nothing_is_reclaimed() {
 }
 
 #[tokio::test]
+async fn compressed_node_rows_must_record_the_references_their_bodies_carry() {
+    let base = Database::new();
+    let db = SqliteStorage::open(base.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("refs", &SessionConfig::default())
+        .await
+        .unwrap();
+    let request = request(
+        vec![Message::text(
+            Role::User,
+            format!("refs {}", "q".repeat(3000)),
+        )],
+        false,
+    );
+    append(&store, key("refs", "main"), vec![prepare(1, request)])
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let connection = Connection::open(&base.0).unwrap();
+    let hash: String = connection
+        .query_row(
+            "SELECT lower(hex(hash)) FROM timeline_content \
+             WHERE session_id='refs' AND kind='node' AND encoding=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(connection);
+
+    let cases = [
+        (
+            "missing references",
+            format!(
+                "UPDATE timeline_content SET refs=NULL WHERE session_id='refs' AND hash=unhex('{hash}')"
+            ),
+        ),
+        (
+            "stale references",
+            format!(
+                "UPDATE timeline_content SET refs=json_set(refs,'$.parent',lower(hex(hash))) WHERE session_id='refs' AND hash=unhex('{hash}')"
+            ),
+        ),
+    ];
+    for (name, sql) in cases {
+        let damaged = Database::new();
+        std::fs::copy(&base.0, &damaged.0).unwrap();
+        Connection::open(&damaged.0)
+            .unwrap()
+            .execute_batch(&sql)
+            .unwrap();
+        let rows_before: i64 = Connection::open(&damaged.0)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM timeline_content WHERE session_id='refs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            matches!(vacuum_store(damaged.0.clone()), Err(AgentError::Storage(_))),
+            "{name}: a compressed node must keep the references its body carries"
+        );
+        let rows_after: i64 = Connection::open(&damaged.0)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM timeline_content WHERE session_id='refs'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows_before, rows_after, "{name}: vacuum deletes nothing");
+    }
+}
+
+#[tokio::test]
 async fn content_past_the_decoded_limit_stays_text_and_reads_back() {
     const LIMIT: usize = 16 << 20;
     let pad = LIMIT - node_body_len("");
