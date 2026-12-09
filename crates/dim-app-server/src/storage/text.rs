@@ -998,6 +998,27 @@ pub(super) fn candidate_plan(
     )
 }
 
+fn decoded_data(
+    connection: &Connection,
+    session: &str,
+    record: &mut super::codec::WireEvent,
+) -> Result<()> {
+    if record.changes.is_none() && record.response_output.is_none() {
+        return Ok(());
+    }
+    let mut reader = super::codec::Reader::new(0);
+    loop {
+        match reader.property(connection, session, record, "data")? {
+            Some(dim_agent_runtime::QueryValue::Value { value }) => {
+                record.event["data"] = value;
+                return Ok(());
+            }
+            Some(_) => return Err(error("referenced event has no data object")),
+            None => reader.begin_hold(),
+        }
+    }
+}
+
 pub(super) fn candidates_in_range(
     connection: &Connection,
     scope: &TimelineReadScope,
@@ -1027,7 +1048,10 @@ pub(super) fn candidates_in_range(
         let indexed_hi = hi.min(w_eff);
         if lo <= indexed_hi {
             let sql = "SELECT sequence, last_sequence, kind, body FROM timeline_events \
-                 WHERE session_id=?1 AND branch_id=?2 AND sequence>=?3 AND sequence<=?4 \
+                 WHERE session_id=?1 AND branch_id=?2 \
+                   AND sequence>=coalesce((SELECT max(p.sequence) FROM timeline_events p \
+                       WHERE p.session_id=?1 AND p.branch_id=?2 AND p.sequence<=?3), ?3) \
+                   AND sequence<=?4 AND last_sequence>=?3 \
                  ORDER BY sequence";
             let parameters = vec![
                 SqlValue::Text(scope.key.session_id.clone()),
@@ -1043,32 +1067,47 @@ pub(super) fn candidates_in_range(
                 let sequence = read_sequence(row, 0).map_err(error)?;
                 let last_sequence = read_sequence(row, 1).map_err(error)?;
                 let kind: String = row.get(2).map_err(error)?;
-                if !indexed(&kind, "data") || matches!(kind.as_str(), "step/text" | "step/thinking")
-                {
+                if !indexed(&kind, "data") {
                     continue;
                 }
                 let body: String = row.get(3).map_err(error)?;
                 let parsed: Row = serde_json::from_str(&body).map_err(error)?;
-                let Row::Event { mut record } = parsed else {
-                    continue;
-                };
-                if record.changes.is_some() || record.response_output.is_some() {
-                    let mut reader = super::codec::Reader::new(0);
-                    loop {
-                        match reader.property(connection, &scope.key.session_id, &record, "data")? {
-                            Some(dim_agent_runtime::QueryValue::Value { value }) => {
-                                record.event["data"] = value;
+                let matched = match parsed {
+                    Row::Event { mut record } => {
+                        decoded_data(connection, &scope.key.session_id, &mut record)?;
+                        let text = record.event["data"].to_string().to_lowercase();
+                        terms.iter().all(|term| text.contains(term))
+                    }
+                    Row::Output {
+                        turn_id,
+                        request_id,
+                        records,
+                        ..
+                    } => {
+                        let mut matched = false;
+                        for mut record in records {
+                            let Some(event_sequence) = record.event["sequence"].as_u64() else {
+                                continue;
+                            };
+                            if event_sequence < lo || event_sequence > indexed_hi {
+                                continue;
+                            }
+                            decoded_data(connection, &scope.key.session_id, &mut record)?;
+                            let mut data = record.event["data"].clone();
+                            if let Some(data) = data.as_object_mut() {
+                                data.insert("turn_id".into(), json!(turn_id));
+                                data.insert("request_id".into(), json!(request_id));
+                            }
+                            let text = data.to_string().to_lowercase();
+                            if terms.iter().all(|term| text.contains(term)) {
+                                matched = true;
                                 break;
                             }
-                            Some(_) => {
-                                return Err(error("referenced event has no data object"));
-                            }
-                            None => reader.begin_hold(),
                         }
+                        matched
                     }
-                }
-                let text = record.event["data"].to_string().to_lowercase();
-                if terms.iter().all(|term| text.contains(term)) {
+                };
+                if matched {
                     insert
                         .execute(params![
                             ordinal as i64,
