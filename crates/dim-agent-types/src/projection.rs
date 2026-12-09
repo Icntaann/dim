@@ -106,7 +106,15 @@ fn is_uuid_segment(segment: &str) -> bool {
     if segment.len() == 32 && hex(segment) {
         return true;
     }
-    let mut parts = segment.split('-');
+    let hyphenated = segment
+        .strip_prefix("urn:uuid:")
+        .or_else(|| {
+            segment
+                .strip_prefix('{')
+                .and_then(|rest| rest.strip_suffix('}'))
+        })
+        .unwrap_or(segment);
+    let mut parts = hyphenated.split('-');
     match (
         parts.next(),
         parts.next(),
@@ -198,5 +206,13 @@ mod tests {
     fn a_non_temporary_server_named_with_a_temporary_prefix_stays_whole() {
         assert!(temporary_mcp_server("temporary:a:b").is_none());
         assert!(temporary_mcp_server("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").is_none());
+    }
+
+    #[test]
+    fn the_binding_accepts_simple_and_braced_spellings() {
+        assert!(temporary_mcp_server("temporary:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:x").is_some());
+        assert!(
+            temporary_mcp_server("temporary:{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}:x").is_some()
+        );
     }
 }
