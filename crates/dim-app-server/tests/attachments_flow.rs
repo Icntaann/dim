@@ -1087,13 +1087,13 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         service_tier: None,
     });
     active
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(selected.clone()),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selected.clone()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     active.idle("main").await.unwrap();
@@ -1118,13 +1118,13 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         target.provider_id = provider.into();
         target.model_id = "scripted".into();
         active
-            .configure(
-                dim_agent_runtime::ConfigureUpdate {
-                    model: Some(selected.clone()),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selected.clone()),
+                ..Default::default()
+            })
             .await
             .unwrap();
         active.idle("main").await.unwrap();
@@ -1177,13 +1177,13 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         ..Default::default()
     });
     active
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(selected),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selected),
+            ..Default::default()
+        })
         .await
         .unwrap();
     active.idle("main").await.unwrap();
@@ -1354,13 +1354,13 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
         assert_eq!(model.provider_id, provider);
         model.metadata = None;
         active
-            .configure(
-                dim_agent_runtime::ConfigureUpdate {
-                    model: Some(model),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(model),
+                ..Default::default()
+            })
             .await
             .unwrap();
         active.idle("main").await.unwrap();

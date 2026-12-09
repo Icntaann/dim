@@ -79,7 +79,6 @@ pub fn catalog() -> ServiceCatalog {
     catalog.register_shared_instance("timelineContext", BRANCH_GROUP);
     register::<Dispatcher>(&mut catalog, branch);
     register::<BranchLifecycle>(&mut catalog, branch);
-    register::<dyn ConfigureControl>(&mut catalog, branch);
     catalog
 }
 

@@ -186,6 +186,181 @@ async fn atomic_mutations_preserve_native_metadata() {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn atomic_mutations_preserve_native_security() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            ACL_REVISION, AddAccessAllowedAce,
+            Authorization::{
+                ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
+            },
+            DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION, InitializeAcl,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            SE_DACL_AUTO_INHERITED,
+        },
+        Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER},
+    };
+
+    fn sid(text: &str) -> *mut core::ffi::c_void {
+        let mut wide = text.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let mut sid = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { ConvertStringSidToSidW(wide.as_mut_ptr(), &mut sid) },
+            0
+        );
+        sid
+    }
+
+    fn open(path: &Path, access: u32) -> fs::File {
+        fs::OpenOptions::new()
+            .read(true)
+            .access_mode(access)
+            .open(path)
+            .unwrap()
+    }
+
+    fn security(path: &Path) -> Vec<u8> {
+        let file = open(path, READ_CONTROL);
+        let (mut owner, mut group, mut dacl, mut sacl) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let mut descriptor = std::ptr::null_mut();
+        let error = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                &mut sacl,
+                &mut descriptor,
+            )
+        };
+        assert_eq!(
+            error,
+            0,
+            "read security: {}",
+            std::io::Error::last_os_error()
+        );
+        let length =
+            unsafe { windows_sys::Win32::Security::GetSecurityDescriptorLength(descriptor) };
+        let mut bytes = unsafe {
+            std::slice::from_raw_parts(descriptor.cast::<u8>(), length as usize).to_vec()
+        };
+        unsafe { LocalFree(descriptor) };
+        let control = u16::from_le_bytes([bytes[2], bytes[3]]) & !SE_DACL_AUTO_INHERITED;
+        bytes[2..4].copy_from_slice(&control.to_le_bytes());
+        bytes
+    }
+
+    fn set_group(path: &Path, group: *mut core::ffi::c_void) {
+        let file = open(path, READ_CONTROL | WRITE_OWNER);
+        let error = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                GROUP_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                group,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(error, 0, "set group: {}", std::io::Error::last_os_error());
+    }
+
+    fn deny_owner_rights(path: &Path) {
+        const MODIFY: u32 = 0x1301bf;
+        let file = open(path, READ_CONTROL | WRITE_DAC);
+        let everyone = sid("S-1-1-0");
+        let mut buffer = [0u64; 8];
+        let acl = buffer.as_mut_ptr().cast();
+        let capacity = size_of_val(&buffer) as u32;
+        assert_ne!(unsafe { InitializeAcl(acl, capacity, ACL_REVISION) }, 0);
+        assert_ne!(
+            unsafe { AddAccessAllowedAce(acl, ACL_REVISION, MODIFY, everyone) },
+            0
+        );
+        let error = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                acl,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { LocalFree(everyone) };
+        assert_eq!(
+            error,
+            0,
+            "deny owner rights: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn group_of(descriptor: &[u8]) -> Vec<u8> {
+        let offset = u32::from_le_bytes(descriptor[8..12].try_into().unwrap()) as usize;
+        let length = 8 + 4 * descriptor[offset + 1] as usize;
+        descriptor[offset..offset + length].to_vec()
+    }
+
+    let group = sid("S-1-5-32-545");
+    for (tool, denied) in [
+        ("write", true),
+        ("edit", true),
+        ("write", false),
+        ("edit", false),
+    ] {
+        let workspace = Workspace::new();
+        workspace.put("file", b"before\n");
+        let path = workspace.path("file");
+        let inherited = security(&path);
+        set_group(&path, group);
+        assert_ne!(
+            group_of(&security(&path)),
+            group_of(&inherited),
+            "{tool}: the target group is not the process default"
+        );
+        if denied {
+            let permissive = security(&path);
+            deny_owner_rights(&path);
+            assert_ne!(
+                security(&path),
+                permissive,
+                "{tool}: the target DACL was tightened"
+            );
+        }
+        let before = security(&path);
+        let reads = branch();
+        workspace.read(&reads, "file").await;
+        let result = workspace
+            .call(
+                &reads,
+                tool,
+                json!({"path": "file", "content": "after\n", "oldText": "before", "newText": "after"}),
+            )
+            .await;
+        assert_eq!(result.is_error, None, "{}: {}", tool, text(&result));
+        assert_eq!(workspace.bytes("file"), b"after\n");
+        assert_eq!(
+            security(&path),
+            before,
+            "{tool} kept the security descriptor"
+        );
+    }
+    unsafe { LocalFree(group) };
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn atomic_mutations_advance_modification_time() {

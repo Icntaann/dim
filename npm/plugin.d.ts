@@ -344,6 +344,12 @@ export type {
   McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
   McpErrorThrown,
 } from './branch-services.js';
+export type {
+  Prompt, PromptConfigure, PromptSourceAdoption, ConfigureOutcome, ConfigureUpdate,
+  PromptConfigureError, PromptConfigureErrorThrown,
+  ContextPreparation, ContextUsage, BaselineSource,
+  ContextUsageError, ContextUsageErrorThrown,
+} from './branch-services.js';
 /** Registered `PromptSources` loaders receive `(target, loadId)` and observe caller cancellation or owner close via `promptSources.cancelled(loadId)` while settling their returned result. */
 export type {
   PromptEntry, PromptDelivery, PromptScope, PromptSourceTarget,

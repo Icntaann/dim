@@ -9268,19 +9268,19 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         patient(session.idle(&line)).await.unwrap();
     }
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "flow".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            &line,
-        )
+        .line(&line)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let command = session

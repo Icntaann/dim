@@ -2,6 +2,7 @@ use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     agent_loop::{AgentLoop, LoopOperationError},
     approval::{AdmitRequest, Approval},
+    context_preparation::{ContextPreparation, ContextUsage, ContextUsageError},
     defaults,
     host::*,
     input_queue::{InputQueue, InputUpdateRequest, PendingRequest},
@@ -9,6 +10,8 @@ use dim_agent_capabilities::{
     permission::{
         AdmitDecisionRequest, AdviceReply, Decision, DecisionReply, DecisionRequest, Permission,
     },
+    prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
+    prompt_state::PromptSnapshot,
     wait::{Wait, WaitCallError, WaitCallRequest, WaitResult},
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -1584,6 +1587,707 @@ async fn agent_loop_and_model_provider_faces_match_typed_methods_observe_and_rep
         .expect_err("unloaded HostDispatch after close returns unavailable");
     assert_eq!(
         unavailable_after_close.code(),
+        Some(rutis_bridge::session::code::UNAVAILABLE)
+    );
+}
+
+struct MutablePromptSources {
+    entries:
+        Mutex<std::collections::BTreeMap<String, std::result::Result<Option<PromptEntry>, String>>>,
+}
+
+impl LoadPrompt for MutablePromptSources {
+    fn load(
+        &self,
+        target: PromptSourceTarget,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, Option<PromptEntry>> {
+        let reply = self.entries.lock().unwrap().get(&target.source).cloned();
+        Box::pin(async move {
+            match reply {
+                Some(Ok(entry)) => Ok(entry),
+                Some(Err(message)) => Err(HostError::failed(message)),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+struct SimpleContextModel;
+
+impl ContextCounter for SimpleContextModel {
+    fn algorithm(&self) -> &str {
+        "faces-simple"
+    }
+    fn fixed(
+        &self,
+        system: Option<&SystemPrompt>,
+        tools: Option<&[ToolDefinition]>,
+    ) -> ContextContribution {
+        ContextContribution {
+            serialized_bytes: system.map_or(0, |s| serde_json::to_vec(s).unwrap().len() as u64)
+                + tools.map_or(0, |t| serde_json::to_vec(t).unwrap().len() as u64),
+            images: 0,
+        }
+    }
+    fn message(&self, message: &Message) -> ContextContribution {
+        ContextContribution {
+            serialized_bytes: serde_json::to_vec(message).unwrap().len() as u64,
+            images: 0,
+        }
+    }
+    fn estimate(&self, contribution: ContextContribution) -> f64 {
+        (contribution.serialized_bytes as f64 / 4.0).max(1.0)
+    }
+}
+
+impl ContextModel for SimpleContextModel {
+    fn context_window(&self) -> f64 {
+        4_096.0
+    }
+    fn output_tokens(&self) -> f64 {
+        512.0
+    }
+    fn threshold_tokens(&self) -> f64 {
+        3_000.0
+    }
+    fn count_tokens(&self, request: &ModelRequest) -> f64 {
+        (serde_json::to_vec(&request.messages).unwrap().len() as f64 / 4.0).max(1.0)
+    }
+    fn contribution_counter(&self) -> Option<&dyn ContextCounter> {
+        Some(self)
+    }
+}
+
+struct SimpleCompactionStrategy;
+
+impl CompactionStrategy for SimpleCompactionStrategy {
+    fn name(&self) -> &str {
+        "faces-simple"
+    }
+    fn replacement_size(&self, _model: &dyn ContextModel, _budget: f64) -> f64 {
+        64.0
+    }
+    fn compact(
+        &self,
+        _input: CompactionInput,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, StrategyOutcome> {
+        Box::pin(async { Err(HostError::failed("unused in faces test")) })
+    }
+}
+
+#[derive(Default)]
+struct ControlledContextResolver {
+    fail: std::sync::atomic::AtomicBool,
+    hold: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ResolveContextModel for ControlledContextResolver {
+    fn resolve(
+        &self,
+        _request: Arc<ModelRequest>,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        Box::pin(async move {
+            if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(HostError::Cancelled("held resolve cancelled".into())),
+                    _ = self.release.notified() => {}
+                }
+            }
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(HostError::failed("context model unavailable"));
+            }
+            Ok(Arc::new(SimpleContextModel) as Arc<dyn ContextModel>)
+        })
+    }
+}
+
+struct HoldPromptAndContextUnload {
+    prompt: rutis::host::Key<Prompt>,
+    context: rutis::host::Key<ContextPreparation>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl DynPlugin for HoldPromptAndContextUnload {
+    fn name(&self) -> &str {
+        "HoldPromptAndContextUnload"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.prompt.erase(), self.context.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let _ = ctx.require_at(&self.prompt)?;
+            let _ = ctx.require_at(&self.context)?;
+            let armed = self.armed.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            ctx.effect(move || async move {
+                if armed.load(std::sync::atomic::Ordering::SeqCst) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(())
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_and_context_preparation_faces_match_typed_methods_and_report_wire_errors() {
+    let branch_ctx = Arc::new(Mutex::new(None));
+    let close_armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let close_entered = Arc::new(tokio::sync::Notify::new());
+    let close_release = Arc::new(tokio::sync::Notify::new());
+    let scope = PromptScope::Branch {
+        timeline: "main".into(),
+    };
+    let entry = |source: &str, version: &str, body: &str| PromptEntry {
+        source: source.into(),
+        version: version.into(),
+        body: body.into(),
+        scope: scope.clone(),
+        delivery: PromptDelivery::Context,
+        order: 10,
+    };
+    let target = |source: &str| PromptSourceTarget {
+        source: source.into(),
+        scope: scope.clone(),
+    };
+    let prompt_host = Arc::new(MutablePromptSources {
+        entries: Mutex::new(std::collections::BTreeMap::from([
+            ("loaded".into(), Ok(Some(entry("loaded", "1", "loaded v1")))),
+            ("broken".into(), Err("boom".into())),
+        ])),
+    });
+    let resolver = Arc::new(ControlledContextResolver::default());
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(MockTools))))
+        .session_value(Arc::new(
+            dim_agent_capabilities::history::HistoryRenderer::default(),
+        ))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(resolver.clone()))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(
+            SimpleCompactionStrategy,
+        )))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    let branches = branch_ctx.clone();
+    builder.require_feature(
+        Feature::new("FaceProbe").branch("FaceProbeBranch", move |_| {
+            Ok(Box::new(HandsItsContext {
+                name: "FaceProbeBranch",
+                slot: branches.clone(),
+            }))
+        }),
+    );
+    let armed = close_armed.clone();
+    let entered = close_entered.clone();
+    let release_close = close_release.clone();
+    builder.require_feature(Feature::new("HoldPromptAndContextUnload").branch(
+        "HoldPromptAndContextUnload",
+        move |names| {
+            Ok(Box::new(HoldPromptAndContextUnload {
+                prompt: names.key()?,
+                context: names.key()?,
+                armed: armed.clone(),
+                entered: entered.clone(),
+                release: release_close.clone(),
+            }))
+        },
+    ));
+    defaults::install_with_prompt(&mut builder, prompt_host.clone(), None);
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let branch_instance =
+        group_instance(&session.branch_diagnostics("main").unwrap(), "BranchScope");
+    let branch_ctx = branch_ctx.lock().unwrap().take().expect("the branch probe");
+
+    let typed_prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .expect("prompt service");
+    let typed_context = session
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
+        .expect("contextPreparation service");
+    let prompt_dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key("prompt").instance(branch_instance))
+        .expect("prompt HostDispatch");
+    let context_dispatch = branch_ctx
+        .get_at::<dyn HostDispatch>(&host_key("contextPreparation").instance(branch_instance))
+        .expect("contextPreparation HostDispatch");
+    let routed = host.routed_session(session.id()).expect("routed session");
+
+    let typed_unconfigured = typed_context
+        .usage()
+        .await
+        .expect_err("usage before model config fails");
+    assert!(matches!(
+        typed_unconfigured,
+        ContextUsageError::NotConfigured { .. }
+    ));
+    let wire_unconfigured = settle(
+        context_dispatch
+            .invoke("usage", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .expect_err("wire usage before model config fails");
+    assert_eq!(wire_unconfigured.code(), Some("not_configured"));
+
+    let model = ModelSelection {
+        provider_id: "test".into(),
+        model_id: "faces".into(),
+        capability_snapshot: None,
+        config: None,
+        metadata: None,
+    };
+    let wire_adopted = call(
+        &branch_ctx,
+        branch_instance,
+        "prompt",
+        "configure",
+        vec![
+            serde_json::to_value(PromptConfigure {
+                model: Some(model.clone()),
+                sources: vec![PromptSourceAdoption {
+                    target: target("given"),
+                    entry: Some(entry("given", "1", "given v1")),
+                    version: Some(1),
+                }],
+                reload: vec![target("loaded")],
+            })
+            .unwrap()
+            .into(),
+        ],
+    )
+    .await;
+    assert_eq!(wire_adopted, json!("adopted"));
+    assert_eq!(typed_prompt.adopted_version(target("given")), Some(1));
+    assert_eq!(
+        call(
+            &branch_ctx,
+            branch_instance,
+            "prompt",
+            "adoptedVersion",
+            vec![serde_json::to_value(target("given")).unwrap().into()],
+        )
+        .await,
+        json!(1)
+    );
+    let snap = session
+        .line("main")
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert_eq!(
+        snap.entries
+            .get(&("given".into(), scope.clone()))
+            .map(|e| e.body.as_str()),
+        Some("given v1")
+    );
+    assert_eq!(
+        snap.entries
+            .get(&("loaded".into(), scope.clone()))
+            .map(|e| e.body.as_str()),
+        Some("loaded v1")
+    );
+
+    prompt_host
+        .entries
+        .lock()
+        .unwrap()
+        .insert("loaded".into(), Ok(Some(entry("loaded", "2", "loaded v2"))));
+    let routed_reload = routed
+        .scope()
+        .line_call(LineCall::new(
+            "main",
+            "prompt",
+            "configure",
+            vec![
+                serde_json::to_value(PromptConfigure {
+                    reload: vec![target("loaded")],
+                    ..Default::default()
+                })
+                .unwrap(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(routed_reload, json!("adopted"));
+    assert_eq!(
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .get(&("loaded".into(), scope.clone()))
+            .map(|e| e.body.as_str()),
+        Some("loaded v2")
+    );
+
+    let wire_withdraw = call(
+        &branch_ctx,
+        branch_instance,
+        "prompt",
+        "configure",
+        vec![
+            serde_json::to_value(PromptConfigure {
+                sources: vec![PromptSourceAdoption {
+                    target: target("given"),
+                    entry: None,
+                    version: Some(2),
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ],
+    )
+    .await;
+    assert_eq!(wire_withdraw, json!("adopted"));
+    assert_eq!(typed_prompt.adopted_version(target("given")), Some(2));
+    assert!(
+        !session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .contains_key(&("given".into(), scope.clone()))
+    );
+
+    let stale = call(
+        &branch_ctx,
+        branch_instance,
+        "prompt",
+        "configure",
+        vec![
+            serde_json::to_value(PromptConfigure {
+                sources: vec![PromptSourceAdoption {
+                    target: target("given"),
+                    entry: Some(entry("given", "1", "stale")),
+                    version: Some(1),
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ],
+    )
+    .await;
+    assert_eq!(stale, json!("superseded"));
+
+    let dup_request = PromptConfigure {
+        sources: vec![PromptSourceAdoption {
+            target: target("loaded"),
+            entry: None,
+            version: None,
+        }],
+        reload: vec![target("loaded")],
+        model: None,
+    };
+    let wire_dup = settle(
+        prompt_dispatch
+            .invoke(
+                "configure",
+                BridgeValue::List(vec![serde_json::to_value(&dup_request).unwrap().into()]),
+            )
+            .unwrap(),
+    )
+    .await
+    .expect_err("duplicate target fails with invalid_input");
+    assert_eq!(wire_dup.code(), Some("invalid_input"));
+    assert!(matches!(
+        typed_prompt.configure(dup_request).await,
+        Err(PromptConfigureError::InvalidInput { .. })
+    ));
+
+    let broken_request = PromptConfigure {
+        reload: vec![target("broken")],
+        ..Default::default()
+    };
+    let wire_broken = settle(
+        prompt_dispatch
+            .invoke(
+                "configure",
+                BridgeValue::List(vec![serde_json::to_value(&broken_request).unwrap().into()]),
+            )
+            .unwrap(),
+    )
+    .await
+    .expect_err("failing source fails with source_failed");
+    assert_eq!(wire_broken.code(), Some("source_failed"));
+    assert!(matches!(
+        typed_prompt.configure(broken_request).await,
+        Err(PromptConfigureError::SourceFailed { .. })
+    ));
+
+    let wire_not_ready = settle(
+        context_dispatch
+            .invoke("usage", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .expect_err("usage before first model request returns not_ready");
+    assert_eq!(wire_not_ready.code(), Some("not_ready"));
+    assert!(matches!(
+        typed_context.usage().await,
+        Err(ContextUsageError::NotReady { .. })
+    ));
+
+    session
+        .submit("hello".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let _warm = typed_context.usage().await.unwrap();
+    let typed_usage = typed_context.usage().await.unwrap();
+    let wire_usage: ContextUsage = serde_json::from_value(
+        call(
+            &branch_ctx,
+            branch_instance,
+            "contextPreparation",
+            "usage",
+            vec![],
+        )
+        .await,
+    )
+    .unwrap();
+    let routed_usage: ContextUsage = serde_json::from_value(
+        routed
+            .scope()
+            .line_call(LineCall::new("main", "contextPreparation", "usage", vec![]))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wire_usage.through, typed_usage.through);
+    assert_eq!(wire_usage.context_window, typed_usage.context_window);
+    assert_eq!(
+        wire_usage.estimated_input_tokens,
+        typed_usage.estimated_input_tokens
+    );
+    assert_eq!(routed_usage.through, typed_usage.through);
+
+    resolver
+        .hold
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    resolver
+        .fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let model_v2 = ModelSelection {
+        model_id: "faces-v2".into(),
+        ..model
+    };
+    typed_prompt
+        .configure(PromptConfigure {
+            model: Some(model_v2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), resolver.entered.notified())
+        .await
+        .expect("context usage entered held resolver");
+    {
+        let pending_usage = settle(
+            context_dispatch
+                .invoke("usage", BridgeValue::List(vec![]))
+                .unwrap(),
+        );
+        tokio::pin!(pending_usage);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut pending_usage)
+                .await
+                .is_err(),
+            "usage waits while resolver is held"
+        );
+    }
+    resolver
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    resolver.release.notify_waiters();
+    let wire_model_err = settle(
+        context_dispatch
+            .invoke("usage", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .expect_err("failing context model reports wire model error");
+    assert_eq!(wire_model_err.code(), Some("model"));
+    assert!(matches!(
+        typed_context.usage().await,
+        Err(ContextUsageError::Model { .. })
+    ));
+
+    host.loader().restart("ContextPreparation").await.unwrap();
+
+    let reload_prompt = typed_prompt
+        .configure(PromptConfigure::default())
+        .await
+        .expect_err("pre-reload typed Prompt::configure fails");
+    assert!(
+        matches!(reload_prompt, PromptConfigureError::Reloading { .. }),
+        "{reload_prompt:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&reload_prompt).unwrap()["code"],
+        json!("reloading")
+    );
+    let reload_context = typed_context
+        .usage()
+        .await
+        .expect_err("pre-reload typed ContextPreparation::usage fails");
+    assert!(
+        matches!(reload_context, ContextUsageError::Reloading { .. }),
+        "{reload_context:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&reload_context).unwrap()["code"],
+        json!("reloading")
+    );
+    let unavailable_prompt = prompt_dispatch
+        .invoke(
+            "configure",
+            BridgeValue::List(vec![
+                serde_json::to_value(PromptConfigure::default())
+                    .unwrap()
+                    .into(),
+            ]),
+        )
+        .expect_err("unloaded prompt HostDispatch rejects with unavailable");
+    assert_eq!(
+        unavailable_prompt.code(),
+        Some(rutis_bridge::session::code::UNAVAILABLE)
+    );
+    let unavailable_context = context_dispatch
+        .invoke("usage", BridgeValue::List(vec![]))
+        .expect_err("unloaded contextPreparation HostDispatch rejects with unavailable");
+    assert_eq!(
+        unavailable_context.code(),
+        Some(rutis_bridge::session::code::UNAVAILABLE)
+    );
+
+    let current_prompt_dispatch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(dispatch) =
+                branch_ctx.get_at::<dyn HostDispatch>(&host_key("prompt").instance(branch_instance))
+            {
+                return dispatch;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reloaded prompt HostDispatch");
+    let current_context_dispatch = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(dispatch) = branch_ctx.get_at::<dyn HostDispatch>(
+                &host_key("contextPreparation").instance(branch_instance),
+            ) {
+                return dispatch;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("reloaded contextPreparation HostDispatch");
+    let current_prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .expect("reloaded prompt service");
+    let current_context = session
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
+        .expect("reloaded contextPreparation service");
+
+    close_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let closing = tokio::spawn(async move { host.close().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), close_entered.notified())
+        .await
+        .expect("branch entered closing before Prompt/ContextPreparation unloaded");
+
+    let closed_prompt_wire = settle(
+        current_prompt_dispatch
+            .invoke(
+                "configure",
+                BridgeValue::List(vec![
+                    serde_json::to_value(PromptConfigure::default())
+                        .unwrap()
+                        .into(),
+                ]),
+            )
+            .unwrap(),
+    )
+    .await
+    .expect_err("closing prompt.configure returns wire closed error");
+    assert_eq!(closed_prompt_wire.code(), Some("closed"));
+    let closed_context_wire = settle(
+        current_context_dispatch
+            .invoke("usage", BridgeValue::List(vec![]))
+            .unwrap(),
+    )
+    .await
+    .expect_err("closing contextPreparation.usage returns wire closed error");
+    assert_eq!(closed_context_wire.code(), Some("closed"));
+
+    close_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("host.close completes")
+        .unwrap();
+
+    assert!(matches!(
+        current_prompt.configure(PromptConfigure::default()).await,
+        Err(PromptConfigureError::Closed { .. })
+    ));
+    assert!(matches!(
+        current_context.usage().await,
+        Err(ContextUsageError::Closed { .. })
+    ));
+    assert_eq!(
+        current_prompt_dispatch
+            .invoke(
+                "configure",
+                BridgeValue::List(vec![
+                    serde_json::to_value(PromptConfigure::default())
+                        .unwrap()
+                        .into()
+                ]),
+            )
+            .expect_err("unloaded prompt HostDispatch after close returns unavailable")
+            .code(),
+        Some(rutis_bridge::session::code::UNAVAILABLE)
+    );
+    assert_eq!(
+        current_context_dispatch
+            .invoke("usage", BridgeValue::List(vec![]))
+            .expect_err("unloaded contextPreparation HostDispatch after close returns unavailable")
+            .code(),
         Some(rutis_bridge::session::code::UNAVAILABLE)
     );
 }

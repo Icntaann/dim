@@ -127,17 +127,17 @@ const SOURCES: [&str; 7] = [
     LANGUAGE,
 ];
 
-pub fn refresh_update() -> ConfigureUpdate {
-    ConfigureUpdate {
-        sources: targets(CHECKED),
-        model: None,
+pub fn refresh() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets(CHECKED),
+        ..Default::default()
     }
 }
 
-pub fn language_update() -> ConfigureUpdate {
-    ConfigureUpdate {
-        sources: targets([LANGUAGE]),
-        model: None,
+pub fn language_update() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets([LANGUAGE]),
+        ..Default::default()
     }
 }
 
@@ -1191,13 +1191,21 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                         }
                     }
                     if !changed.is_empty() {
+                        let request = crate::prompt::PromptConfigure {
+                            model: None,
+                            sources: changed
+                                .into_iter()
+                                .map(|(target, entry)| crate::prompt::PromptSourceAdoption {
+                                    target,
+                                    entry,
+                                    version: None,
+                                })
+                                .collect(),
+                            reload: Vec::new(),
+                        };
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = crate::prompt::configure_loaded(
-                                configure.clone(),
-                                None,
-                                changed,
-                            ) => {
+                            result = configure.configure(request) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }
@@ -1252,18 +1260,19 @@ async fn reconcile_language(
         if adopted.is_none() && current.version == 0 && desired == existing {
             return true;
         }
-        let adoption = crate::prompt::PromptAdoption {
+        let request = crate::prompt::PromptConfigure {
             model: None,
             sources: vec![crate::prompt::PromptSourceAdoption {
                 target: language_target.clone(),
                 entry: desired,
                 version: Some(current.version),
             }],
+            reload: Vec::new(),
         };
         let outcome = tokio::select! {
             _ = lifecycle.cancelled() => return false,
             _ = branch.closing() => return false,
-            result = configure.adopt_sources(adoption) => result,
+            result = configure.configure(request) => result,
         };
         match outcome {
             Ok(_) if language.get().version != current.version => continue,

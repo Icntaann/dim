@@ -2482,3 +2482,286 @@ async fn a_legacy_clone_keeps_its_unmarked_pins_through_the_first_edit() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_provider_overview_does_not_block_cold_session_open() {
+    struct DelayedStatusProvider {
+        inner: Provider,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl ManagedProvider for DelayedStatusProvider {
+        fn providers(&self) -> Vec<ProviderDescriptor> {
+            self.inner.providers()
+        }
+        fn status(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
+            let inner = self.inner.status(provider);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                inner.await
+            })
+        }
+        fn subscribe_account(&self) -> watch::Receiver<Option<bool>> {
+            self.inner.subscribe_account()
+        }
+        fn recover(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
+            self.inner.recover(provider)
+        }
+        fn begin_browser(&self, request: BrowserLoginBegin) -> ManagedFuture<BrowserLogin> {
+            self.inner.begin_browser(request)
+        }
+        fn complete_browser(
+            &self,
+            request: ManagedBrowserLoginComplete,
+        ) -> ManagedFuture<AccountSnapshot> {
+            self.inner.complete_browser(request)
+        }
+        fn begin_device(&self, request: LoginBegin) -> ManagedFuture<DeviceLogin> {
+            self.inner.begin_device(request)
+        }
+        fn attempt_status(
+            &self,
+            attempt: &ManagedLoginAttempt,
+        ) -> Result<LoginState, ManagedError> {
+            self.inner.attempt_status(attempt)
+        }
+        fn cancel_attempt(&self, attempt: ManagedLoginAttempt) -> ManagedFuture<()> {
+            self.inner.cancel_attempt(attempt)
+        }
+        fn logout(&self, provider: &str) -> ManagedFuture<AccountSnapshot> {
+            self.inner.logout(provider)
+        }
+        fn usage(&self, provider: &str) -> ManagedFuture<Usage> {
+            self.inner.usage(provider)
+        }
+        fn referral(&self, provider: &str) -> ManagedFuture<Referral> {
+            self.inner.referral(provider)
+        }
+        fn reset_batches(&self, provider: &str) -> ManagedFuture<ResetBatches> {
+            self.inner.reset_batches(provider)
+        }
+        fn apply_reset(&self, request: ApplyReset) -> ManagedFuture<ResetApplied> {
+            self.inner.apply_reset(request)
+        }
+        fn web_search(
+            &self,
+            request: WebSearchRequest,
+            cancel: CancellationToken,
+        ) -> ManagedFuture<WebSearchResponse> {
+            self.inner.web_search(request, cancel)
+        }
+        fn catalog(
+            &self,
+            provider: &str,
+            cancel: CancellationToken,
+        ) -> ManagedFuture<ManagedCatalog> {
+            self.inner.catalog(provider, cancel)
+        }
+        fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease> {
+            self.inner.credential(provider, model)
+        }
+        fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease> {
+            self.inner.recover_rejected(lease)
+        }
+        fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()> {
+            self.inner.finish_rejected(lease)
+        }
+        fn quiesce(&self) -> BoxFuture<'static, ()> {
+            self.inner.quiesce()
+        }
+    }
+    struct DelayedFixturePlugin {
+        fixture: Arc<Fixture>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl Plugin for DelayedFixturePlugin {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "ManagedFixture"
+        }
+        async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+            ctx.provide_as::<dyn ManagedProvider>(Arc::new(DelayedStatusProvider {
+                inner: Provider(self.fixture.clone()),
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))?;
+            Ok(())
+        }
+    }
+
+    let (server, fixture, home) = override_fixture().await;
+    let mut seed_client = Client::new_version(&server, false, 4).await;
+    assert_ok(
+        &seed_client
+            .rpc("provider.refresh", json!({"providerId": "managed-fixture"}))
+            .await,
+    );
+    let created = seed_client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home,
+                "model": {"provider": "managed-fixture", "modelId": "fixture-model"}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &seed_client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": "main",
+                    "text": "hello cold open",
+                    "mode": "queue"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &seed_client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert_ok(&seed_client.rpc("daemon.shutdown", json!({})).await);
+    drop(seed_client);
+    server.join().await.unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_plugin = entered.clone();
+    let release_plugin = release.clone();
+    let delayed_fixture = fixture.clone();
+    let restarted = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
+                let fixture = delayed_fixture.clone();
+                let entered = entered_plugin.clone();
+                let release = release_plugin.clone();
+                builtins
+                    .builtins
+                    .register::<Value, _, _>("ManagedFixture", move |_| {
+                        Ok(DelayedFixturePlugin {
+                            fixture: fixture.clone(),
+                            entered: entered.clone(),
+                            release: release.clone(),
+                        })
+                    });
+                "ManagedFixture".to_owned()
+            }))),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(["read"].map(String::from).to_vec()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let mut overview_client = Client::new_version(&restarted, false, 4).await;
+    let overview_task = tokio::spawn(async move {
+        let reply = overview_client
+            .rpc("provider.management.list", json!({"limit": 128}))
+            .await;
+        (overview_client, reply)
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("delayed provider overview entered status wait");
+
+    let mut open_client = Client::new_version(&restarted, false, 4).await;
+    let attach = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_client.rpc(
+            "session.attach",
+            json!({"sessionId": session_id, "display": true}),
+        ),
+    )
+    .await
+    .expect("cold session.attach must not wait behind a delayed provider overview");
+    assert_ok(&attach);
+    let branch_id = attach["result"]["defaultBranch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let through = attach["result"]["defaultBranch"]["sequence"]
+        .as_u64()
+        .unwrap();
+    let (branches, history, keys, methods) = tokio::time::timeout(Duration::from_secs(5), async {
+        let branches = open_client
+            .rpc("session.branches", json!({"sessionId": session_id}))
+            .await;
+        let history = open_client
+            .rpc(
+                "session.history.display",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": branch_id,
+                    "through": through,
+                    "latestTurn": true
+                }),
+            )
+            .await;
+        let keys = open_client
+            .rpc(
+                "session.keys",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": branch_id,
+                    "through": through
+                }),
+            )
+            .await;
+        let methods = open_client
+            .rpc("session.methods", json!({"sessionId": session_id}))
+            .await;
+        (branches, history, keys, methods)
+    })
+    .await
+    .expect("cold session open follow-up reads must not wait behind a delayed provider overview");
+    assert_ok(&branches);
+    assert_ok(&history);
+    assert!(
+        !history["result"]["items"].as_array().unwrap().is_empty(),
+        "cold session open loads persisted turn display items: {history}"
+    );
+    assert_ok(&keys);
+    assert_ok(&methods);
+    assert!(
+        !overview_task.is_finished(),
+        "cold session open must settle before the delayed provider overview finishes"
+    );
+
+    release.notify_waiters();
+    let (mut overview_client, overview_reply) =
+        tokio::time::timeout(Duration::from_secs(5), overview_task)
+            .await
+            .expect("released overview completes")
+            .unwrap();
+    assert_ok(&overview_reply);
+    assert!(
+        overview_reply["result"]["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|provider| provider["providerId"] == "managed-fixture"),
+        "released overview includes managed-fixture: {overview_reply}"
+    );
+    assert_ok(&overview_client.rpc("daemon.shutdown", json!({})).await);
+    drop(open_client);
+    drop(overview_client);
+    restarted.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

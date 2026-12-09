@@ -31,11 +31,6 @@
       "item": "ToolSourcesView"
     },
     {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::configure"
-    },
-    {
       "kind": "branch-type",
       "file": "crates/dim-agent-runtime/src/branch.rs",
       "item": "Branch"
@@ -278,6 +273,7 @@
     "collaborationConfig",
     "collaborationDirectory",
     "commandRules",
+    "configureControl",
     "executionSettingsHost",
     "initialPromptConfiguration",
     "loopState",

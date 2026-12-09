@@ -1744,13 +1744,17 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
             order: 0,
         };
         assert_eq!(
-            dim_agent_capabilities::prompt::configure_loaded(
-                prompt.clone(),
-                None,
-                vec![(target.clone(), Some(entry))]
-            )
-            .await
-            .unwrap(),
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: target.clone(),
+                        entry: Some(entry),
+                        version: None,
+                    }],
+                    ..Default::default()
+                })
+                .await
+                .unwrap(),
             ConfigureOutcome::Adopted
         );
     }
@@ -1833,19 +1837,19 @@ async fn a_fork_checks_its_expected_configuration_on_the_root() {
 
 async fn adopt(session: &Session, branch: &str, model: &str) {
     session
-        .configure(
-            dim_agent_runtime::ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }

@@ -431,30 +431,30 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "fixture".into(),
-            model_id: "counter".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "fixture".into(),
+                model_id: "counter".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert!(matches!(
         session
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
     ));
     session
         .submit("x".repeat(1_200), InputMode::Queue, "main")
@@ -466,9 +466,9 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
     ));
     let first = chain_events(&session, "main", ..).await.unwrap();
     assert_eq!(
@@ -488,7 +488,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert_eq!(
@@ -544,7 +544,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert!(
@@ -666,7 +666,7 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         let timeline = cell.get().unwrap();
@@ -703,7 +703,7 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         agent.close().await.unwrap();
@@ -717,7 +717,7 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         store.context_pages.lock().unwrap().clear();
@@ -731,7 +731,7 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         let mut last = None;
@@ -794,22 +794,22 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             .await
             .unwrap();
         let session_id = session.id().to_owned();
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                .unwrap(),
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(ModelSelection {
+                    provider_id: "test".into(),
+                    model_id: "test".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         for text in ["first".repeat(256), "second".into()] {
             session
                 .submit(text, InputMode::Queue, "main")
@@ -823,7 +823,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
                 line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
             })
             .unwrap();
-        let first = preparation.usage(CancellationToken::new()).await.unwrap();
+        let first = preparation.usage().await.unwrap();
         if threshold.is_some() {
             assert!(chain_events(&session, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind,
             EventKind::ContextCompaction(data) if matches!(data.outcome, ContextCompactionResult::Completed { .. }))));
@@ -855,7 +855,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         );
         store.context_pages.lock().unwrap().clear();
         for _ in 0..3 {
-            let next = preparation.usage(CancellationToken::new()).await.unwrap();
+            let next = preparation.usage().await.unwrap();
             assert_eq!(next.estimated_input_tokens, first.estimated_input_tokens);
         }
         assert!(
@@ -886,7 +886,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
                 owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
             })
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(usage.estimated_input_tokens, first.estimated_input_tokens);
@@ -945,11 +945,11 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
                 owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
             })
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await;
         assert!(matches!(
             usage,
-            Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+            Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
         ));
         assert!(
             store.context_pages.lock().unwrap().is_empty(),
@@ -1011,22 +1011,22 @@ async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                .unwrap(),
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(ModelSelection {
+                    provider_id: "test".into(),
+                    model_id: "test".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         session
             .submit("first".into(), InputMode::Queue, "main")
             .await
@@ -1104,22 +1104,22 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
         .await
         .unwrap();
     let id = session.id().to_owned();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "test".into(),
-            model_id: "test".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     session
         .submit("saved input".into(), InputMode::Queue, "main")
         .await
@@ -1131,7 +1131,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     agent.close().await.unwrap();
@@ -1149,11 +1149,11 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await;
     assert!(
-        matches!(unavailable, Err(dim_agent_capabilities::context_preparation::ContextOpError::Model(error))
-        if error.to_string() == "counter model unavailable")
+        matches!(unavailable, Err(dim_agent_capabilities::context_preparation::ContextUsageError::Model { message })
+        if message == "counter model unavailable")
     );
     assert!(
         store.context_pages.lock().unwrap().is_empty(),
@@ -1170,7 +1170,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert_eq!(
@@ -1184,7 +1184,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert!(
@@ -1204,22 +1204,22 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "test".into(),
-            model_id: "test".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     store.context_pages.lock().unwrap().clear();
     let result = session
         .line("main")
@@ -1227,11 +1227,11 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await;
     assert!(
-        matches!(result, Err(dim_agent_capabilities::context_preparation::ContextOpError::Model(error))
-        if error.to_string().contains("does not support persistent usage"))
+        matches!(result, Err(dim_agent_capabilities::context_preparation::ContextUsageError::Model { message })
+        if message.contains("does not support persistent usage"))
     );
     assert!(
         store.context_pages.lock().unwrap().is_empty(),
@@ -1358,11 +1358,13 @@ async fn unconfigured_usage_does_not_project_legacy_messages() {
         })
         .unwrap();
     store.context_pages.lock().unwrap().clear();
-    let reply = preparation.usage(CancellationToken::new()).await;
+    let reply = preparation.usage().await;
     assert!(
         matches!(
             reply,
-            Err(dim_agent_capabilities::context_preparation::ContextOpError::NotConfigured)
+            Err(
+                dim_agent_capabilities::context_preparation::ContextUsageError::NotConfigured { .. }
+            )
         ),
         "{reply:?}"
     );
@@ -1429,12 +1431,12 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
             line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
         })
         .unwrap();
-    let usage = preparation.usage(CancellationToken::new()).await;
+    let usage = preparation.usage().await;
     hold.store(false, Ordering::SeqCst);
     assert!(
         !matches!(
             usage,
-            Err(dim_agent_capabilities::context_preparation::ContextOpError::Read(_))
+            Err(dim_agent_capabilities::context_preparation::ContextUsageError::Read { .. })
         ),
         "an in-flight fact made the usage a refused read: {usage:?}"
     );
@@ -2191,8 +2193,8 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    let update = ConfigureUpdate {
-        sources: vec![PromptSourceTarget {
+    let request = dim_agent_capabilities::prompt::PromptConfigure {
+        reload: vec![PromptSourceTarget {
             source: "alpha".into(),
             scope: PromptScope::Branch {
                 timeline: "main".into(),
@@ -2205,10 +2207,17 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
             config: None,
             metadata: None,
         }),
+        sources: Vec::new(),
     };
     store.fail_configuration.store(true, Ordering::SeqCst);
     assert_eq!(
-        session.configure(update, "main").await.unwrap(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(request)
+            .await
+            .unwrap(),
         ConfigureOutcome::Adopted
     );
     assert!(
@@ -2291,37 +2300,38 @@ async fn concurrent_system_adoptions_include_previous_unpublished_updates() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(ModelSelection {
-                    provider_id: "provider".into(),
-                    model_id: "model".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-            },
-            "main",
-        )
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap();
+    prompt
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "provider".into(),
+                model_id: "model".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
     for version in [1, 2] {
         host.0.store(version, Ordering::SeqCst);
-        let update = |source: &str| ConfigureUpdate {
-            sources: vec![PromptSourceTarget {
+        let request = |source: &str| dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![PromptSourceTarget {
                 source: source.into(),
                 scope: PromptScope::Branch {
                     timeline: "main".into(),
                 },
             }],
-            model: None,
+            ..Default::default()
         };
         let (alpha, beta) = tokio::time::timeout(FLOW_GUARD, async {
             tokio::join!(
-                session.configure(update("alpha"), "main"),
-                session.configure(update("beta"), "main")
+                prompt.configure(request("alpha")),
+                prompt.configure(request("beta"))
             )
         })
         .await
@@ -3395,15 +3405,15 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap();
     assert!(matches!(
-        preparation.usage(CancellationToken::new()).await,
-        Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+        preparation.usage().await,
+        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
     ));
     session
         .submit("bootstrap request".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    let empty = preparation.usage(CancellationToken::new()).await.unwrap();
+    let empty = preparation.usage().await.unwrap();
     let initial_messages = counter.messages.load(Ordering::SeqCst);
     assert_eq!(
         counter.full.load(Ordering::SeqCst),
@@ -3443,7 +3453,7 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
             .into(),
         )
         .unwrap();
-    let value = preparation.usage(CancellationToken::new()).await.unwrap();
+    let value = preparation.usage().await.unwrap();
     assert!(value.estimated_input_tokens > empty.estimated_input_tokens);
     assert_eq!(
         counter.messages.load(Ordering::SeqCst),
@@ -3458,11 +3468,7 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
     let before = chain_events(&session, "main", ..).await.unwrap();
     for _ in 0..2 {
         assert_eq!(
-            preparation
-                .usage(CancellationToken::new())
-                .await
-                .unwrap()
-                .estimated_input_tokens,
+            preparation.usage().await.unwrap().estimated_input_tokens,
             value.estimated_input_tokens
         );
     }
@@ -3488,7 +3494,7 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     let context = HistoryRenderer::default()
@@ -3530,22 +3536,22 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         .await
         .unwrap();
     let id = session.id().to_owned();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "test".into(),
-            model_id: "test".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     agent.close().await.unwrap();
     let key = TimelineKey {
         session_id: id.clone(),
@@ -3613,9 +3619,9 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
     ));
     assert_eq!(
         counter.messages.load(Ordering::SeqCst),
@@ -3643,7 +3649,7 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     assert!(usage.estimated_input_tokens > serde_json::to_vec(&replacement).unwrap().len() as f64);
@@ -3664,22 +3670,22 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         .await
         .unwrap();
     let id = session.id().to_owned();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "test".into(),
-            model_id: "test".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     for text in ["first saved input", "second saved input"] {
         session
             .submit(text.into(), InputMode::Queue, "main")
@@ -3691,7 +3697,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     agent.close().await.unwrap();
@@ -3864,7 +3870,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await;
         if schema.is_none() {
             assert_eq!(
@@ -3874,7 +3880,9 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             );
             assert!(matches!(
                 value,
-                Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+                Err(
+                    dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. }
+                )
             ));
             assert_eq!(
                 counter.messages.load(Ordering::SeqCst),
@@ -3906,7 +3914,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .line("main")
                 .and_then(|owner| owner.service::<ContextPreparation>())
                 .unwrap()
-                .usage(CancellationToken::new())
+                .usage()
                 .await
                 .unwrap();
             assert!(value.estimated_input_tokens > expected.estimated_input_tokens);
@@ -3933,7 +3941,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .line("main")
                 .and_then(|owner| owner.service::<ContextPreparation>())
                 .unwrap()
-                .usage(CancellationToken::new())
+                .usage()
                 .await
                 .unwrap();
             assert_eq!(
@@ -3979,7 +3987,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(
@@ -4004,7 +4012,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert!(value.estimated_input_tokens > expected.estimated_input_tokens);
@@ -4018,7 +4026,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(
@@ -4068,9 +4076,11 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                     .line("main")
                     .and_then(|owner| owner.service::<ContextPreparation>())
                     .unwrap()
-                    .usage(CancellationToken::new())
+                    .usage()
                     .await,
-                Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+                Err(
+                    dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. }
+                )
             ));
             session
                 .submit("after offline compaction".into(), InputMode::Queue, "main")
@@ -4081,7 +4091,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .line("main")
                 .and_then(|owner| owner.service::<ContextPreparation>())
                 .unwrap()
-                .usage(CancellationToken::new())
+                .usage()
                 .await
                 .unwrap();
             let context = HistoryRenderer::default()
@@ -4129,22 +4139,22 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<Prompt>())
-            .unwrap(),
-        Some(ModelSelection {
-            provider_id: "test".into(),
-            model_id: "test".into(),
-            capability_snapshot: None,
-            config: None,
-            metadata: None,
-        }),
-        vec![],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await
@@ -4154,7 +4164,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap();
-    let before = preparation.usage(CancellationToken::new()).await.unwrap();
+    let before = preparation.usage().await.unwrap();
     let counts = counter.messages.load(Ordering::SeqCst);
     let timeline = cell.get().unwrap();
     let call = timeline
@@ -4187,7 +4197,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
             .with_parent_call_id("outer"),
         )
         .unwrap();
-    let live = preparation.usage(CancellationToken::new()).await.unwrap();
+    let live = preparation.usage().await.unwrap();
     assert_eq!(live.estimated_input_tokens, before.estimated_input_tokens);
     assert_eq!(
         counter.messages.load(Ordering::SeqCst),
@@ -4206,7 +4216,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap()
             .estimated_input_tokens,
@@ -4227,7 +4237,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     let cut = chain_events(&session, "main", ..)
@@ -4275,9 +4285,9 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await,
-        Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
+        Err(dim_agent_capabilities::context_preparation::ContextUsageError::NotReady { .. })
     ));
     session
         .submit("after offline compaction".into(), InputMode::Queue, "main")
@@ -4288,7 +4298,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .line("main")
         .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
-        .usage(CancellationToken::new())
+        .usage()
         .await
         .unwrap();
     let context = HistoryRenderer::default()
@@ -4494,35 +4504,37 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
         let scope = PromptScope::Branch {
             timeline: "main".into(),
         };
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<Prompt>())
-                .unwrap(),
-            Some(ModelSelection {
-                provider_id: "fixture".into(),
-                model_id: "counter".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![(
-                PromptSourceTarget {
-                    source: "rules".into(),
-                    scope: scope.clone(),
-                },
-                Some(PromptEntry {
-                    source: "rules".into(),
-                    version: "1".into(),
-                    body: "inherited".into(),
-                    scope,
-                    delivery,
-                    order: 0,
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(ModelSelection {
+                    provider_id: "fixture".into(),
+                    model_id: "counter".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
                 }),
-            )],
-        )
-        .await
-        .unwrap();
+                sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target: PromptSourceTarget {
+                        source: "rules".into(),
+                        scope: scope.clone(),
+                    },
+                    entry: Some(PromptEntry {
+                        source: "rules".into(),
+                        version: "1".into(),
+                        body: "inherited".into(),
+                        scope,
+                        delivery,
+                        order: 0,
+                    }),
+                    version: None,
+                }],
+                reload: Vec::new(),
+            })
+            .await
+            .unwrap();
         let change = chain_events(&session, "main", ..)
             .await
             .unwrap()
@@ -4694,37 +4706,40 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             delivery: PromptDelivery::Context,
             order: 0,
         };
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<Prompt>())
-                .unwrap(),
-            Some(ModelSelection {
-                provider_id: "fixture".into(),
-                model_id: "counter".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![
-                (
-                    PromptSourceTarget {
-                        source: "rules-a".into(),
-                        scope: scope.clone(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(ModelSelection {
+                    provider_id: "fixture".into(),
+                    model_id: "counter".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                sources: vec![
+                    dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: PromptSourceTarget {
+                            source: "rules-a".into(),
+                            scope: scope.clone(),
+                        },
+                        entry: Some(entry("rules-a", "A")),
+                        version: None,
                     },
-                    Some(entry("rules-a", "A")),
-                ),
-                (
-                    PromptSourceTarget {
-                        source: "rules-b".into(),
-                        scope: scope.clone(),
+                    dim_agent_capabilities::prompt::PromptSourceAdoption {
+                        target: PromptSourceTarget {
+                            source: "rules-b".into(),
+                            scope: scope.clone(),
+                        },
+                        entry: Some(entry("rules-b", "B")),
+                        version: None,
                     },
-                    Some(entry("rules-b", "B")),
-                ),
-            ],
-        )
-        .await
-        .unwrap();
+                ],
+                reload: Vec::new(),
+            })
+            .await
+            .unwrap();
         let change = chain_events(&session, "main", ..)
             .await
             .unwrap()
@@ -4831,29 +4846,31 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<Prompt>())
-            .unwrap(),
-        None,
-        vec![(
-            PromptSourceTarget {
-                source: "rules".into(),
-                scope: scope.clone(),
-            },
-            Some(PromptEntry {
-                source: "rules".into(),
-                version: "1".into(),
-                body: "kept".into(),
-                scope: scope.clone(),
-                delivery: PromptDelivery::Context,
-                order: 0,
-            }),
-        )],
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: None,
+            sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                target: PromptSourceTarget {
+                    source: "rules".into(),
+                    scope: scope.clone(),
+                },
+                entry: Some(PromptEntry {
+                    source: "rules".into(),
+                    version: "1".into(),
+                    body: "kept".into(),
+                    scope: scope.clone(),
+                    delivery: PromptDelivery::Context,
+                    order: 0,
+                }),
+                version: None,
+            }],
+            reload: Vec::new(),
+        })
+        .await
+        .unwrap();
     agent.close().await.unwrap();
     drop(session);
 
@@ -5778,7 +5795,7 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    let first = preparation.usage(CancellationToken::new()).await.unwrap();
+    let first = preparation.usage().await.unwrap();
     let counted = counter.fixed.load(Ordering::SeqCst);
     let bytes = counter.fixed_value.lock().unwrap().0;
     assert!(
@@ -5793,11 +5810,7 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
     );
     for _ in 0..2 {
         assert_eq!(
-            preparation
-                .usage(CancellationToken::new())
-                .await
-                .unwrap()
-                .estimated_input_tokens,
+            preparation.usage().await.unwrap().estimated_input_tokens,
             first.estimated_input_tokens
         );
     }
@@ -5839,7 +5852,7 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    let after = preparation.usage(CancellationToken::new()).await.unwrap();
+    let after = preparation.usage().await.unwrap();
     assert!(
         after.estimated_input_tokens > first.estimated_input_tokens,
         "the schema change is priced by the next request"
@@ -5851,7 +5864,7 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
     );
     let priced = counter.fixed.load(Ordering::SeqCst);
     assert!(priced > counted, "the changed schema is counted again");
-    let settled = preparation.usage(CancellationToken::new()).await.unwrap();
+    let settled = preparation.usage().await.unwrap();
     assert_eq!(settled.estimated_input_tokens, after.estimated_input_tokens);
     assert_eq!(counter.fixed.load(Ordering::SeqCst), priced);
     agent.close().await.unwrap();

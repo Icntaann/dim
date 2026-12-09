@@ -198,11 +198,12 @@ async fn adopt_language(
     version: u64,
     line: &str,
 ) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
-    let update = prompt_sources::language_update();
-    let adoption = dim_agent_capabilities::prompt::PromptAdoption {
-        model: update.model,
-        sources: update
-            .sources
+    let request = prompt_sources::language_update();
+    let request = dim_agent_capabilities::prompt::PromptConfigure {
+        model: request.model,
+        reload: Vec::new(),
+        sources: request
+            .reload
             .into_iter()
             .map(|target| {
                 let entry = prompt_sources::language_entry(value, target.scope.clone());
@@ -218,8 +219,8 @@ async fn adopt_language(
         .line_call(LineCall::new(
             line,
             "prompt",
-            "adoptSources",
-            vec![serde_json::to_value(&adoption).expect("an adoption is data")],
+            "configure",
+            vec![serde_json::to_value(&request).expect("a configure request is data")],
         ))
         .await?;
     serde_json::from_value(reply.unwrap_or_default())

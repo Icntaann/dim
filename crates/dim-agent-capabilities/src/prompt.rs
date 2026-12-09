@@ -75,12 +75,13 @@ enum Adoption {
 
 struct Pending {
     update: ConfigureUpdate,
+    given: BTreeMap<Key, Option<PromptEntry>>,
     versions: BTreeMap<Key, u64>,
     cancel: CancellationToken,
     started: bool,
-    loaded: Option<Result<LoadedPrompts>>,
+    loaded: Option<std::result::Result<LoadedPrompts, PromptConfigureError>>,
     waiting_through: Option<u64>,
-    reply: Vec<oneshot::Sender<Result<ConfigureOutcome>>>,
+    reply: Vec<oneshot::Sender<std::result::Result<ConfigureOutcome, PromptConfigureError>>>,
 }
 
 #[derive(Default)]
@@ -142,19 +143,46 @@ impl Prompt {
         }
     }
 
+    fn ensure_open(&self) -> std::result::Result<(), PromptConfigureError> {
+        let state = self.state.lock().unwrap();
+        self.ensure_open_locked(&state)
+    }
+
+    fn check_open_locked(&self, state: &PromptState) -> Result<()> {
+        if let Some(fault) = self.scope.failure() {
+            return Err(AgentError::from(fault));
+        }
+        if self.branch_phase.phase() >= BranchPhase::Closing {
+            return Err(AgentError::Closed("Prompt".into()));
+        }
+        if self.lifecycle.is_cancelled() {
+            return Err(AgentError::Reloading(CAPABILITY_RELOADING.into()));
+        }
+        if state.closed {
+            return Err(AgentError::Closed("Prompt".into()));
+        }
+        Ok(())
+    }
+
+    fn ensure_open_locked(
+        &self,
+        state: &PromptState,
+    ) -> std::result::Result<(), PromptConfigureError> {
+        self.check_open_locked(state)
+            .map_err(PromptConfigureError::from)
+    }
+
     fn register(
         &self,
         id: String,
         update: ConfigureUpdate,
+        given: BTreeMap<Key, Option<PromptEntry>>,
         versions: BTreeMap<Key, u64>,
-        loaded: Option<LoadedPrompts>,
-        reply: Option<oneshot::Sender<Result<ConfigureOutcome>>>,
+        reply: Option<oneshot::Sender<std::result::Result<ConfigureOutcome, PromptConfigureError>>>,
     ) -> Result<()> {
         Self::validate_update(&update)?;
         let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err(AgentError::Closed("Prompt".into()));
-        }
+        self.check_open_locked(&state)?;
         if state.pending.contains_key(&id) {
             return Err(AgentError::InvalidInput(
                 "prompt operation is already registered".into(),
@@ -164,10 +192,11 @@ impl Prompt {
             id,
             Pending {
                 update,
+                given,
                 versions,
                 cancel: self.lifecycle.child_token(),
                 started: false,
-                loaded: loaded.map(Ok),
+                loaded: None,
                 waiting_through: None,
                 reply: reply.into_iter().collect(),
             },
@@ -175,7 +204,11 @@ impl Prompt {
         Ok(())
     }
 
-    fn finish(&self, id: &str, result: Result<ConfigureOutcome>) {
+    fn finish(
+        &self,
+        id: &str,
+        result: std::result::Result<ConfigureOutcome, PromptConfigureError>,
+    ) {
         let mut state = self.state.lock().unwrap();
         if let Some(pending) = state.pending.remove(id) {
             if matches!(
@@ -205,12 +238,17 @@ impl Prompt {
     async fn load(
         &self,
         update: &ConfigureUpdate,
+        mut given: BTreeMap<Key, Option<PromptEntry>>,
         cancel: CancellationToken,
-    ) -> Result<LoadedPrompts> {
+    ) -> std::result::Result<LoadedPrompts, PromptConfigureError> {
         let mut loaded = Vec::with_capacity(update.sources.len());
         for target in &update.sources {
             if cancel.is_cancelled() {
                 return Ok(loaded);
+            }
+            if let Some(entry) = given.remove(&(target.source.clone(), target.scope.clone())) {
+                loaded.push((target.clone(), entry));
+                continue;
             }
             let span = tracing::info_span!(
                 "prompt.load",
@@ -227,7 +265,7 @@ impl Prompt {
             );
             let defect = |panic| {
                 span.record("outcome", "defect");
-                self.report_panic(panic)
+                PromptConfigureError::from(self.report_panic(panic))
             };
             let future = catch_unwind(AssertUnwindSafe(|| {
                 self.sources
@@ -259,18 +297,17 @@ impl Prompt {
                     return Ok(loaded);
                 }
                 Err(PromptLoadError::Closed { message }) => {
-                    return Err(AgentError::Closed(message));
+                    return Err(PromptConfigureError::Closed { message });
                 }
                 Err(other) => {
-                    return Err(AgentError::InvalidInput(format!(
-                        "prompt source {} failed: {other}",
-                        target.source
-                    )));
+                    return Err(PromptConfigureError::SourceFailed {
+                        message: format!("prompt source {} failed: {other}", target.source),
+                    });
                 }
                 Ok(value) => value,
             };
             if let Some(entry) = &value {
-                validate_entry(target, entry)?;
+                validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
             loaded.push((target.clone(), value));
         }
@@ -284,7 +321,7 @@ impl Prompt {
     }
 
     fn start(self: &Arc<Self>, id: &str) -> Result<()> {
-        let (update, cancel, loaded) = {
+        let (update, cancel, given) = {
             let mut state = self.state.lock().unwrap();
             let Some(pending) = state.pending.get(id) else {
                 return Ok(());
@@ -311,12 +348,16 @@ impl Prompt {
             if stale {
                 cancel.cancel();
             } else {
-                let coalesced = (update.model.is_none() && !versions.is_empty()).then(|| {
+                let coalesced = (update.model.is_none()
+                    && !versions.is_empty()
+                    && update.sources.len() == versions.len())
+                .then(|| {
                     state.owners.values().find_map(|owner| {
                         (owner != id
                             && state.pending.get(owner).is_some_and(|current| {
                                 !current.cancel.is_cancelled()
                                     && current.update.model.is_none()
+                                    && current.update.sources.len() == current.versions.len()
                                     && current.versions == versions
                             }))
                         .then(|| owner.clone())
@@ -363,17 +404,17 @@ impl Prompt {
                     "configure request consumed twice",
                 ));
             }
-            (update, cancel, pending.loaded.take())
+            (update, cancel, std::mem::take(&mut pending.given))
         };
         let owner = self.clone();
         let id = id.to_owned();
         self.tasks.spawn(async move {
             let result = if cancel.is_cancelled() {
-                Err(AgentError::Cancelled("prompt load".into()))
-            } else if let Some(loaded) = loaded {
-                loaded
+                Err(PromptConfigureError::Cancelled {
+                    message: "prompt load".into(),
+                })
             } else {
-                owner.load(&update, cancel.clone()).await
+                owner.load(&update, given, cancel.clone()).await
             };
             {
                 let mut state = owner.state.lock().unwrap();
@@ -412,7 +453,7 @@ impl Prompt {
                     Ok(())
                 },
             ) {
-                owner.finish(&id, Err(error));
+                owner.finish(&id, Err(PromptConfigureError::from(error)));
             }
         });
         Ok(())
@@ -579,7 +620,7 @@ impl Prompt {
             return Ok(());
         }
         if let Err(error) = self.advance(self.timeline.sequence()).await {
-            self.finish(id, Err(error.clone()));
+            self.finish(id, Err(PromptConfigureError::from(error.clone())));
             return Err(error);
         }
         let scopes: Vec<_> = update
@@ -651,7 +692,7 @@ impl Prompt {
             Ok(None) => self.finish(id, Ok(ConfigureOutcome::Unchanged)),
             Err(AgentError::Cancelled(_)) => self.finish(id, Ok(ConfigureOutcome::Superseded)),
             Err(error) => {
-                self.finish(id, Err(error.clone()));
+                self.finish(id, Err(PromptConfigureError::from(error.clone())));
                 return Err(error);
             }
         }
@@ -684,37 +725,37 @@ impl Prompt {
         Ok(sequence)
     }
 
-    async fn configure_loaded_inner(
+    async fn configure_inner(
         self: Arc<Self>,
-        model: Option<ModelSelection>,
-        sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
-    ) -> Result<ConfigureOutcome> {
-        self.configure_loaded_versioned(model, sources, BTreeMap::new())
-            .await
-    }
-
-    async fn configure_loaded_versioned(
-        self: Arc<Self>,
-        model: Option<ModelSelection>,
-        sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
-        versions: BTreeMap<Key, u64>,
-    ) -> Result<ConfigureOutcome> {
-        for (target, entry) in &sources {
-            if let Some(entry) = entry {
-                validate_entry(target, entry)?;
+        request: PromptConfigure,
+    ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
+        self.ensure_open()?;
+        let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
+        for source in &request.sources {
+            if let Some(entry) = &source.entry {
+                validate_entry(&source.target, entry).map_err(PromptConfigureError::from)?;
             }
+            targets.push(source.target.clone());
         }
+        targets.extend(request.reload);
         let update = ConfigureUpdate {
-            sources: sources.iter().map(|(target, _)| target.clone()).collect(),
-            model,
+            sources: targets,
+            model: request.model,
         };
+        Self::validate_update(&update).map_err(PromptConfigureError::from)?;
+        let mut given = BTreeMap::new();
+        let mut versions = BTreeMap::new();
+        for source in request.sources {
+            let key = (source.target.source, source.target.scope);
+            if let Some(version) = source.version {
+                versions.insert(key.clone(), version);
+            }
+            given.insert(key, source.entry);
+        }
         if !versions.is_empty() {
-            Self::validate_update(&update)?;
             let coalesced = {
                 let mut state = self.state.lock().unwrap();
-                if state.closed {
-                    return Err(AgentError::Closed("Prompt".into()));
-                }
+                self.ensure_open_locked(&state)?;
                 let stale = versions.iter().any(|(key, version)| {
                     state
                         .adopted_versions
@@ -731,13 +772,14 @@ impl Prompt {
                 if stale {
                     return Ok(ConfigureOutcome::Superseded);
                 }
-                if update.model.is_none() {
+                if update.model.is_none() && update.sources.len() == versions.len() {
                     state
                         .pending
                         .values_mut()
                         .find(|pending| {
                             !pending.cancel.is_cancelled()
                                 && pending.update.model.is_none()
+                                && pending.update.sources.len() == pending.versions.len()
                                 && pending.versions == versions
                         })
                         .map(|pending| {
@@ -750,50 +792,43 @@ impl Prompt {
                 }
             };
             if let Some(receive) = coalesced {
-                return receive.await.map_err(|_| {
-                    AgentError::fault("Prompt", "configure operation ended without result")
+                return receive.await.map_err(|_| PromptConfigureError::Commit {
+                    message: "configure operation ended without result".into(),
                 })?;
             }
         }
-        self.submit(update, versions, Some(sources)).await
+        self.submit(update, given, versions).await
     }
 
     async fn submit(
         &self,
         update: ConfigureUpdate,
+        given: BTreeMap<Key, Option<PromptEntry>>,
         versions: BTreeMap<Key, u64>,
-        loaded: Option<LoadedPrompts>,
-    ) -> Result<ConfigureOutcome> {
+    ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         let id = Uuid::new_v4().to_string();
         let (send, receive) = oneshot::channel();
-        self.timeline.append_registered(
-            EventKind::PromptConfigureRequest(PromptConfigureControlData { operation_id: id })
-                .into(),
-            |event| {
-                let EventKind::PromptConfigureRequest(data) = &event.kind else {
-                    unreachable!("before preserves event kind")
-                };
-                self.register(
-                    data.operation_id.clone(),
-                    update,
-                    versions,
-                    loaded,
-                    Some(send),
-                )
-            },
-        )?;
-        receive
-            .await
-            .map_err(|_| AgentError::fault("Prompt", "configure operation ended without result"))?
-    }
-}
-
-impl ConfigureControl for Prompt {
-    fn configure(
-        self: Arc<Self>,
-        update: ConfigureUpdate,
-    ) -> BoxFuture<'static, Result<ConfigureOutcome>> {
-        Box::pin(async move { self.submit(update, BTreeMap::new(), None).await })
+        self.timeline
+            .append_registered(
+                EventKind::PromptConfigureRequest(PromptConfigureControlData { operation_id: id })
+                    .into(),
+                |event| {
+                    let EventKind::PromptConfigureRequest(data) = &event.kind else {
+                        unreachable!("before preserves event kind")
+                    };
+                    self.register(
+                        data.operation_id.clone(),
+                        update,
+                        given,
+                        versions,
+                        Some(send),
+                    )
+                },
+            )
+            .map_err(PromptConfigureError::from)?;
+        receive.await.map_err(|_| PromptConfigureError::Commit {
+            message: "configure operation ended without result".into(),
+        })?
     }
 }
 
@@ -809,7 +844,6 @@ pub struct PromptPlugin {
     guide: rutis::host::Key<GuideEntries>,
     state: rutis::host::Key<StateCell<PromptSnapshot>>,
     prompt: rutis::host::Key<Prompt>,
-    configure: rutis::host::Key<dyn ConfigureControl>,
 }
 impl PromptPlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -825,7 +859,6 @@ impl PromptPlugin {
             guide: names.key()?,
             state: names.state_cell()?,
             prompt: names.key()?,
-            configure: names.key()?,
         })
     }
 }
@@ -884,6 +917,7 @@ impl DynPlugin for PromptPlugin {
             let _ = service.this.set(std::sync::Arc::downgrade(&service));
             let owner = service.clone();
             ctx.effect(move || async move {
+                owner.lifecycle.cancel();
                 {
                     let mut state = owner.state.lock().unwrap();
                     state.closed = true;
@@ -901,8 +935,17 @@ impl DynPlugin for PromptPlugin {
                     .keys()
                     .cloned()
                     .collect::<Vec<_>>();
+                let error = if owner.branch_phase.phase() >= BranchPhase::Closing {
+                    PromptConfigureError::Closed {
+                        message: "Prompt is closed".into(),
+                    }
+                } else {
+                    PromptConfigureError::Reloading {
+                        message: CAPABILITY_RELOADING.into(),
+                    }
+                };
                 for id in ids {
-                    owner.finish(&id, Err(AgentError::Closed("Prompt".into())));
+                    owner.finish(&id, Err(error.clone()));
                 }
                 Ok(())
             })?;
@@ -1146,22 +1189,24 @@ impl DynPlugin for PromptPlugin {
                 rutis::host::Key::<Prompt>::of().instance(rutis::host::CtxHost::instance(ctx)),
                 service.clone(),
             )?;
-            ctx.provide_at::<Prompt>(self.prompt.clone(), service.clone())?;
-            ctx.provide_at::<dyn ConfigureControl>(self.configure.clone(), service)?;
+            ctx.provide_at::<Prompt>(self.prompt.clone(), service)?;
             Ok(Effect::Done)
         })
     }
 }
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PromptAdoption {
-    #[serde(default)]
+pub struct PromptConfigure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<PromptSourceAdoption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reload: Vec<PromptSourceTarget>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PromptSourceAdoption {
     pub target: PromptSourceTarget,
@@ -1169,6 +1214,36 @@ pub struct PromptSourceAdoption {
     pub entry: Option<PromptEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PromptConfigureError {
+    #[error("{message}")]
+    InvalidInput { message: String },
+    #[error("{message}")]
+    SourceFailed { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+    #[error("{message}")]
+    Reloading { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+    #[error("{message}")]
+    Commit { message: String },
+}
+
+impl From<AgentError> for PromptConfigureError {
+    fn from(error: AgentError) -> Self {
+        let message = error.to_string();
+        match error {
+            AgentError::InvalidInput(_) => Self::InvalidInput { message },
+            AgentError::Closed(_) | AgentError::BranchEnded(_) => Self::Closed { message },
+            AgentError::Reloading(_) => Self::Reloading { message },
+            AgentError::Cancelled(_) => Self::Cancelled { message },
+            _ => Self::Commit { message },
+        }
+    }
 }
 
 #[rutis::service]
@@ -1182,28 +1257,18 @@ impl Prompt {
             .copied()
     }
 
-    pub async fn adopt_sources(
+    pub async fn configure(
         &self,
-        adoption: PromptAdoption,
-    ) -> std::result::Result<ConfigureOutcome, AgentError> {
+        request: PromptConfigure,
+    ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         let this = self
             .this
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| AgentError::Closed("Prompt".into()))?;
-        let mut sources = Vec::with_capacity(adoption.sources.len());
-        let mut versions = BTreeMap::new();
-        for source in adoption.sources {
-            if let Some(version) = source.version {
-                versions.insert(
-                    (source.target.source.clone(), source.target.scope.clone()),
-                    version,
-                );
-            }
-            sources.push((source.target, source.entry));
-        }
-        this.configure_loaded_versioned(adoption.model, sources, versions)
-            .await
+            .ok_or_else(|| PromptConfigureError::Closed {
+                message: "Prompt is closed".into(),
+            })?;
+        this.configure_inner(request).await
     }
 }
 
@@ -1279,10 +1344,19 @@ impl Prompt {
         self.opening_scopes(&mut current, &scopes, event.sequence)
             .await?;
         let cancel = self.lifecycle.child_token();
-        let load = self.load(&update, cancel.clone());
+        let load = self.load(&update, BTreeMap::new(), cancel.clone());
         tokio::pin!(load);
         let loaded = tokio::select! {
-            result = &mut load => result?,
+            result = &mut load => result.map_err(|error| match error {
+                PromptConfigureError::InvalidInput { message }
+                | PromptConfigureError::SourceFailed { message } => {
+                    AgentError::InvalidInput(message)
+                }
+                PromptConfigureError::Closed { message } => AgentError::Closed(message),
+                PromptConfigureError::Reloading { message } => AgentError::Reloading(message),
+                PromptConfigureError::Cancelled { message } => AgentError::Cancelled(message),
+                PromptConfigureError::Commit { message } => AgentError::fault("Prompt", message),
+            })?,
             _ = self.branch_phase.closing() => {
                 cancel.cancel();
                 let _ = load.await;
@@ -1473,14 +1547,6 @@ pub(crate) fn adopt_tools<'a>(
     cancel: CancellationToken,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
     Box::pin(prompt.adopt_tools_inner(tools, cancel))
-}
-
-pub async fn configure_loaded(
-    prompt: std::sync::Arc<Prompt>,
-    model: Option<ModelSelection>,
-    sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
-) -> Result<ConfigureOutcome> {
-    prompt.configure_loaded_inner(model, sources).await
 }
 
 pub async fn initial_completion(prompt: &Prompt) -> Result<()> {

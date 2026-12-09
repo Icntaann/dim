@@ -1546,16 +1546,16 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             )
             .unwrap(),
         });
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<Prompt>())
-                .unwrap(),
-            Some(selected.clone()),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selected.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         session
             .submit("initialize actual request".into(), InputMode::Queue, "main")
             .await
@@ -1565,7 +1565,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             .line("main")
             .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
-            .usage(CancellationToken::new())
+            .usage()
             .await
             .unwrap();
         assert_eq!(usage.context_window, WINDOW as f64);
@@ -1971,19 +1971,19 @@ async fn a_startup_window_at_a_fifth_of_the_window_compacts_instead_of_drifting(
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(startup_selection(
-            adopted_selection(&session),
-            STARTUP_WINDOW,
-        )),
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(startup_selection(
+                adopted_selection(&session),
+                STARTUP_WINDOW,
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     for _ in 0..40 {
         session
             .submit(cjk(1_500), InputMode::Queue, "main")
@@ -2046,19 +2046,19 @@ async fn a_startup_window_scales_the_retained_tail_and_the_next_attempt() {
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(startup_selection(
-            adopted_selection(&session),
-            STARTUP_WINDOW,
-        )),
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(startup_selection(
+                adopted_selection(&session),
+                STARTUP_WINDOW,
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     for _ in 0..24 {
         session
             .submit(cjk(4_000), InputMode::Queue, "main")
@@ -2121,19 +2121,19 @@ async fn the_regrowth_share_debounces_compactions_at_a_narrow_window() {
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(startup_selection(
-            adopted_selection(&session),
-            STARTUP_WINDOW,
-        )),
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(startup_selection(
+                adopted_selection(&session),
+                STARTUP_WINDOW,
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     for _ in 0..20 {
         session
             .submit(cjk(1_500), InputMode::Queue, "main")
@@ -2184,16 +2184,16 @@ async fn the_summary_target_scales_with_the_compaction_budget() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(startup_selection(adopted_selection(&session), 2_000)),
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(startup_selection(adopted_selection(&session), 2_000)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     session
         .submit(cjk(300), InputMode::Queue, "main")
         .await
@@ -2266,19 +2266,19 @@ async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
         None,
     )
     .await;
-    dim_agent_capabilities::prompt::configure_loaded(
-        session
-            .line("main")
-            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-            .unwrap(),
-        Some(startup_selection(
-            adopted_selection(&session),
-            STARTUP_WINDOW,
-        )),
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(startup_selection(
+                adopted_selection(&session),
+                STARTUP_WINDOW,
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     for _ in 0..40 {
         session
             .submit(cjk(4_000), InputMode::Queue, "main")
@@ -2362,16 +2362,16 @@ async fn invariance_session(
         session.idle("main").await.unwrap();
     }
     if let Some(window) = window {
-        dim_agent_capabilities::prompt::configure_loaded(
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-                .unwrap(),
-            Some(startup_selection(adopted_selection(&session), window)),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(startup_selection(adopted_selection(&session), window)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
     }
     (agent, session)
 }

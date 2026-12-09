@@ -4159,13 +4159,13 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         };
 
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selection("chat").await),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection("chat").await),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -4198,13 +4198,13 @@ async fn native_model_switch_keeps_stored_thinking_for_its_protocol() {
         assert!(sent.contains("after the switch"), "{sent}");
 
         session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selection("local").await),
-                    ..Default::default()
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection("local").await),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session

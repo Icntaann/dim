@@ -316,6 +316,7 @@ struct Setup {
     dispatch_gate: Option<Arc<PendingDispatchGate>>,
     close_gate: Option<Arc<PendingCloseGate>>,
     host_policy: Option<PermissionPolicy>,
+    assembly_probe: Option<Arc<dim_app_server::AssemblyProbe>>,
     impostors: Vec<(String, String)>,
     forged: Vec<(String, String, ForgedReport)>,
 }
@@ -584,6 +585,7 @@ async fn serve_with(setup: Setup) -> Served {
         product_home: setup.home,
         target_home: setup.target_home,
         session_typescript: setup.typescript,
+        assembly_probe: setup.assembly_probe,
         unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };

@@ -1885,6 +1885,7 @@ impl Connection {
                     let outcome_slot =
                         Arc::new(Mutex::new(None::<(dim_agent_types::ModelId, &'static str)>));
                     let adopt_error_slot = Arc::new(Mutex::new(None::<RpcError>));
+                    let adopt_index = rpc.index.clone();
                     let adopt_session = session.clone();
                     let adopt_branch = branch.clone();
                     let adopt_previous = previous_model;
@@ -1895,6 +1896,7 @@ impl Connection {
                         'static,
                         Result<AdoptStartupAdopted, ModelPortError>,
                     > {
+                        let index = adopt_index.clone();
                         let session = adopt_session.clone();
                         let branch = adopt_branch.clone();
                         let previous = adopt_previous.clone();
@@ -1925,17 +1927,18 @@ impl Connection {
                                 provider_id: model.provider_id.clone(),
                                 model_id: model.model_id.clone(),
                             };
-                            let outcome = match session
-                                .configure(
-                                    dim_agent_runtime::ConfigureUpdate {
-                                        model: Some(model),
-                                        ..Default::default()
-                                    },
-                                    &branch,
-                                )
-                                .await
-                                .map_err(RpcError::from)
-                                .and_then(configuration_outcome)
+                            let outcome = match crate::agents::configure_prompt(
+                                index.as_ref(),
+                                session.id(),
+                                &branch,
+                                dim_agent_capabilities::prompt::PromptConfigure {
+                                    model: Some(model),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map_err(RpcError::from)
+                            .and_then(configuration_outcome)
                             {
                                 Ok(outcome) => outcome,
                                 Err(rpc_error) => {
@@ -1944,8 +1947,12 @@ impl Connection {
                                     return Err(ModelPortError::Failed { message });
                                 }
                             };
-                            *rollback_slot.lock().unwrap() =
-                                Some(ModelRollback::armed(session.clone(), branch, previous));
+                            *rollback_slot.lock().unwrap() = Some(ModelRollback::armed(
+                                index.clone(),
+                                session.id().to_owned(),
+                                branch,
+                                previous,
+                            ));
                             *outcome_slot.lock().unwrap() = Some((id, outcome));
                             Ok(AdoptStartupAdopted {
                                 session_id: session.id().to_owned(),
@@ -2080,19 +2087,24 @@ impl Connection {
                     provider_id: model.provider_id.clone(),
                     model_id: model.model_id.clone(),
                 };
-                let outcome = session
-                    .configure(
-                        dim_agent_runtime::ConfigureUpdate {
-                            model: Some(model.clone()),
-                            ..Default::default()
-                        },
-                        &branch,
-                    )
-                    .await?;
+                let outcome = crate::agents::configure_prompt(
+                    rpc.index.as_ref(),
+                    session.id(),
+                    &branch,
+                    dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(model.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await?;
                 let outcome = configuration_outcome(outcome)?;
                 if startup_admission.is_some() {
-                    let mut rollback =
-                        ModelRollback::armed(session.clone(), branch.clone(), previous_model);
+                    let mut rollback = ModelRollback::armed(
+                        rpc.index.clone(),
+                        session.id().to_owned(),
+                        branch.clone(),
+                        previous_model,
+                    );
                     let retained = if scoped_admission.is_some() && self.closed.is_cancelled() {
                         Err(RpcError::closed())
                     } else {
@@ -2126,12 +2138,23 @@ impl Connection {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
-                let outcome = session
-                    .configure(
-                        dim_agent_capabilities::prompt_sources::refresh_update(),
-                        &branch,
-                    )
-                    .await?;
+                let outcome = crate::agents::configure_prompt(
+                    rpc.index.as_ref(),
+                    session.id(),
+                    &branch,
+                    dim_agent_capabilities::prompt_sources::refresh(),
+                )
+                .await
+                .map_err(|error| match error {
+                    dim_agent_runtime::RouteError::Owner {
+                        code: Some(code),
+                        message,
+                        ..
+                    } if code == "source_failed" => {
+                        RpcError::app(-32000, "session_invalid_input", message)
+                    }
+                    other => other.into(),
+                })?;
                 Reply::Configuration(ConfigurationResult {
                     outcome: configuration_outcome(outcome)?,
                 })
@@ -2537,16 +2560,23 @@ fn integration_pending() -> RpcError {
 }
 
 struct ModelRollback {
-    session: Session,
+    index: Arc<AgentIndex>,
+    session_id: String,
     branch: String,
     previous: dim_agent_types::ModelSelection,
     armed: bool,
 }
 
 impl ModelRollback {
-    fn armed(session: Session, branch: String, previous: dim_agent_types::ModelSelection) -> Self {
+    fn armed(
+        index: Arc<AgentIndex>,
+        session_id: String,
+        branch: String,
+        previous: dim_agent_types::ModelSelection,
+    ) -> Self {
         Self {
-            session,
+            index,
+            session_id,
             branch,
             previous,
             armed: true,
@@ -2559,16 +2589,17 @@ impl ModelRollback {
 
     async fn rollback(mut self) -> Result<(), RpcError> {
         self.armed = false;
-        match self
-            .session
-            .configure(
-                dim_agent_runtime::ConfigureUpdate {
-                    model: Some(self.previous.clone()),
-                    ..Default::default()
-                },
-                &self.branch,
-            )
-            .await
+        match crate::agents::configure_prompt(
+            self.index.as_ref(),
+            &self.session_id,
+            &self.branch,
+            dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(self.previous.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(AgentError::from)
         {
             Ok(outcome) => {
                 configuration_outcome(outcome)?;
@@ -2585,20 +2616,22 @@ impl Drop for ModelRollback {
         if !self.armed {
             return;
         }
-        let session = self.session.clone();
+        let index = self.index.clone();
+        let session_id = self.session_id.clone();
         let branch = self.branch.clone();
         let previous = self.previous.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = session
-                    .configure(
-                        dim_agent_runtime::ConfigureUpdate {
-                            model: Some(previous),
-                            ..Default::default()
-                        },
-                        &branch,
-                    )
-                    .await;
+                let _ = crate::agents::configure_prompt(
+                    index.as_ref(),
+                    &session_id,
+                    &branch,
+                    dim_agent_capabilities::prompt::PromptConfigure {
+                        model: Some(previous),
+                        ..Default::default()
+                    },
+                )
+                .await;
             });
         }
     }

@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     summary_strategy::ProductSummaryStrategyConfig,
 };
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, ConfigureUpdate, Feature, SessionConfig, SessionLines,
+    AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines,
     testing::{MinimalHost, chain_events},
 };
 use dim_agent_types::{
@@ -2597,13 +2597,13 @@ async fn a_drifted_static_route_stops_before_budgeting_and_replays_after_reselec
         .await
         .unwrap();
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(official),
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(official),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -2632,13 +2632,13 @@ async fn a_drifted_static_route_stops_before_budgeting_and_replays_after_reselec
     let drifted = selection(&provider, DRIFTED, &cancel).await;
     assert_eq!(route_fact(&drifted), Some(false));
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(drifted),
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(drifted),
+            ..Default::default()
+        })
         .await
         .unwrap();
     edit_endpoint(&provider, DRIFTED, "https://api.deepseek.com", &cancel).await;
@@ -2698,13 +2698,13 @@ async fn a_drifted_static_route_stops_before_budgeting_and_replays_after_reselec
     let official = selection(&provider, OFFICIAL, &cancel).await;
     assert_eq!(route_fact(&official), Some(true));
     session
-        .configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(official),
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(official),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session

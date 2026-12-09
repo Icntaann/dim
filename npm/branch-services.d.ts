@@ -87,16 +87,17 @@ export type ContextUsage = {
   baselineSource: BaselineSource
 }
 
-export type ContextUsageErrorKind = "notConfigured" | "notReady" | "model" | "read"
-
-export type ContextUsageError = {
-  kind: ContextUsageErrorKind
-  message: string
-}
+export type ContextUsageError =
+  | { code: "not_configured"; message: string }
+  | { code: "not_ready"; message: string }
+  | { code: "model"; message: string }
+  | { code: "read"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "reloading"; message: string }
 
 export interface ContextPreparation {
   /** @throws {ContextUsageErrorThrown} */
-  usageNow(): Promise<ContextUsage>
+  usage(): Promise<ContextUsage>
 }
 
 export type SessionPresenceRequest = {
@@ -1038,17 +1039,26 @@ export type PromptSourceAdoption = {
   version?: number | bigint | null
 }
 
-export type PromptAdoption = {
+export type PromptConfigure = {
   model?: ModelSelection | null
   sources?: PromptSourceAdoption[]
+  reload?: PromptSourceTarget[]
 }
 
 export type ConfigureOutcome = "unchanged" | "adopted" | "superseded"
 
+export type PromptConfigureError =
+  | { code: "invalid_input"; message: string }
+  | { code: "source_failed"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "commit"; message: string }
+
 export interface Prompt {
   adoptedVersion(target: PromptSourceTarget): Promise<number | bigint | null>
-  /** @throws {AgentErrorThrown} */
-  adoptSources(adoption: PromptAdoption): Promise<ConfigureOutcome>
+  /** @throws {PromptConfigureErrorThrown} */
+  configure(request: PromptConfigure): Promise<ConfigureOutcome>
 }
 
 export type PromptText = {
@@ -1926,6 +1936,7 @@ export interface SessionScope {
   sessionId(): Promise<string>
   phase(): Promise<SessionPhase>
   reportFault(fault: SessionFault): Promise<void>
+  failure(): Promise<SessionFault | null>
   /** @throws {AgentErrorThrown} */
   keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
   /** @throws {RouteErrorThrown} */
@@ -2943,7 +2954,7 @@ export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", A
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ContextUsageError)` throws. */
-export type ContextUsageErrorThrown = RustError<"ContextUsageError", string, ContextUsageError>
+export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
 export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed", DecideError>
@@ -3004,6 +3015,9 @@ export type PermissionUpdateErrorThrown = RustError<"PermissionUpdateError", "co
 
 /** What a method returning `Err(PluginFileError)` throws. */
 export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
+
+/** What a method returning `Err(PromptConfigureError)` throws. */
+export type PromptConfigureErrorThrown = RustError<"PromptConfigureError", "invalid_input" | "source_failed" | "closed" | "reloading" | "cancelled" | "commit", PromptConfigureError>
 
 /** What a method returning `Err(PromptLoadError)` throws. */
 export type PromptLoadErrorThrown = RustError<"PromptLoadError", "unknown" | "cancelled" | "closed" | "failed", PromptLoadError>

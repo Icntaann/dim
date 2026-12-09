@@ -1227,14 +1227,15 @@ async fn a_model_update_and_a_tool_adoption_both_take_effect() {
     let env = env(source.clone(), None).await;
     let session = env.session().await;
     let source = session.session_service::<TestSource>().unwrap();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap();
     let (configured, _) = tokio::join!(
-        session.configure(
-            ConfigureUpdate {
-                sources: Vec::new(),
-                model: Some(selection("second")),
-            },
-            "main",
-        ),
+        prompt.configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection("second")),
+            ..Default::default()
+        }),
         async { source.offer(vec![set("mcp:a", "v1", &["lookup"], &log, None)]) },
     );
     assert_eq!(configured.unwrap(), ConfigureOutcome::Adopted);
