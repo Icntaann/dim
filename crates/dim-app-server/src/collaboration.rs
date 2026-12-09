@@ -2654,15 +2654,24 @@ impl CollaborationSession {
         Ok(())
     }
 
-    async fn line_closed(&self, branch_id: &str) -> bool {
-        let Some((_, session)) = self.collaboration.index.session(&self.session_id) else {
-            return true;
-        };
+    async fn line_closed(&self, branch_id: &str) -> Option<bool> {
+        if self
+            .tree
+            .line(branch_id.to_owned())
+            .is_ok_and(|line| line.end_event.is_some())
+        {
+            return Some(true);
+        }
+        let (_, session) = self.collaboration.index.session(&self.session_id)?;
         let line = match session.line(branch_id) {
-            Ok(line) => line,
-            Err(_) => return true,
+            Ok(line) => Some(line),
+            Err(AgentError::BranchEnded(_) | AgentError::Closed(_)) => return Some(true),
+            Err(_) => None,
         };
-        match self
+        if line.as_ref().is_some_and(|line| line.ended()) {
+            return Some(true);
+        }
+        let reply = self
             .scope
             .line_call(LineCall::new(
                 branch_id.to_owned(),
@@ -2671,14 +2680,9 @@ impl CollaborationSession {
                 vec![],
             ))
             .await
-        {
-            Ok(reply) => {
-                serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
-                    .map(|status| status.closed || line.ended())
-                    .unwrap_or(true)
-            }
-            Err(_) => true,
-        }
+            .ok()??;
+        let status = serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply).ok()?;
+        Some(status.closed || line.is_some_and(|line| line.ended()))
     }
 
     async fn adopt(
@@ -2700,8 +2704,7 @@ impl CollaborationSession {
         if suppressed {
             return Ok(());
         }
-        let closing = self.line_closed(branch_id).await;
-        if closing {
+        if self.line_closed(branch_id).await == Some(true) {
             return Ok(());
         }
         let status = match &data.outcome {
@@ -2750,12 +2753,15 @@ impl CollaborationSession {
         match written {
             Ok(_) => Ok(()),
             Err(RouteError::SessionClosing(_)) => Ok(()),
-            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. }) if closing => Ok(()),
-            Err(RouteError::Owner { .. }) if closing => Ok(()),
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
+                if self.line_closed(branch_id).await == Some(true) =>
+            {
+                Ok(())
+            }
             Err(RouteError::Owner {
                 code: Some(code), ..
             }) if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded")
-                && self.line_closed(branch_id).await =>
+                && self.line_closed(branch_id).await == Some(true) =>
             {
                 Ok(())
             }
@@ -2811,7 +2817,7 @@ impl CollaborationSession {
         }
     }
 
-    async fn unload(self: &Arc<Self>, branch_id: &str) {
+    async fn unload(self: &Arc<Self>, branch_id: &str, branch_closing: bool) {
         let tasks = {
             let mut state = self.state.lock().unwrap();
             let Some(branch) = state.branches.get_mut(branch_id) else {
@@ -2824,8 +2830,7 @@ impl CollaborationSession {
         self.retire_branch_approvals(branch_id).await;
         tasks.close();
         tasks.wait().await;
-        let closing = self.tree.line(branch_id.to_owned()).is_err_and(|_| true)
-            || self.line_closed(branch_id).await;
+        let closing = branch_closing || self.line_closed(branch_id).await == Some(true);
         let (ops, members): (Vec<String>, Vec<String>) = {
             let state = self.state.lock().unwrap();
             let ops = state
@@ -3716,8 +3721,11 @@ impl DynPlugin for CollaborationTimelinePlugin {
             let branch_id = phase.identity().branch_id;
             let owner = service.clone();
             let unloading = branch_id.clone();
+            let unloading_phase = phase.clone();
             ctx.effect(move || async move {
-                owner.unload(&unloading).await;
+                let branch_closing =
+                    unloading_phase.phase() >= dim_agent_runtime::BranchPhase::Closing;
+                owner.unload(&unloading, branch_closing).await;
                 Ok(())
             })?;
             let consumer = service.clone();
