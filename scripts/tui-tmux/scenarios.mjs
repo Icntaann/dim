@@ -2575,6 +2575,57 @@ const scenarios = [
     },
   },
   ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_ctrl_p_opens_commands_and_ctrl_o_toggles_details`,
+    area: 'keys',
+    title: 'Ctrl+P opens the palette and Ctrl+O expands and collapses tool and thinking details',
+    async run(tui) {
+      await tui.setup({
+        config: {permission: 'full-access'},
+        respond: (request) => {
+          if ((request.tools ?? []).length === 0) {
+            return {
+              thinking: 'Check the fixture before running both commands.',
+              toolCalls: [
+                {name: 'exec', arguments: {command: 'echo first-command', title: 'First command'}},
+                {name: 'exec', arguments: {command: 'echo second-command', title: 'Second command'}},
+              ],
+            };
+          }
+          return {text: ANSWER};
+        },
+      });
+      const terminal = await tui.launch(mode === 'fullscreen' ? ['--fullscreen'] : [], {
+        waitForComposer: true,
+      });
+
+      terminal.send('run both');
+      terminal.key('Enter');
+      await terminal.waitFor('Ran 2 commands (First command · Second command)', {history: true});
+      assert(
+        !terminal.capture({history: true}).includes('echo first-command'),
+        'the collapsed batch hides its commands',
+      );
+      await terminal.untilComposer();
+
+      terminal.key('C-o');
+      await terminal.waitFor('$ echo first-command', {history: true});
+      await terminal.waitFor('$ echo second-command', {history: true});
+      terminal.key('C-o');
+      await terminal.waitForAbsent('$ echo first-command');
+
+      terminal.key('C-p');
+      await terminal.waitFor(/Commands|Command Palette/);
+      terminal.key('C-o');
+      assert(
+        !terminal.capture().includes('$ echo first-command'),
+        'Ctrl+O does nothing while the palette is open',
+      );
+      terminal.key('Escape');
+      await terminal.untilComposer();
+      await exitWith(terminal);
+    },
+  })),
+  ...['scrollback', 'fullscreen'].map((mode) => ({
     name: `${mode}_dollar_opens_the_skill_picker`,
     area: 'skills',
     title: '$ opens a Skills-only picker without replacing the draft',
