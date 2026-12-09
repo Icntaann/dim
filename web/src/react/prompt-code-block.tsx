@@ -6,7 +6,7 @@ import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewP
 import { Check, ChevronDown, FileCode } from "lucide-react"
 import { useEffect, useState } from "react"
 import { translate } from "./i18n"
-import { appearance, useStoreValue } from "./stores"
+import { readTheme, useStoreValue } from "./stores"
 
 const highlight = new PluginKey<DecorationSet>("promptCodeHighlight")
 
@@ -15,7 +15,7 @@ function CodeBlockView({ node, editor, getPos, updateAttributes }: NodeViewProps
   const [, leading, token, suffix] = /^(\s*)(\S*)([\s\S]*)$/.exec(info)!
   const language = token === "text" ? "" : token!
   const code = node.textContent
-  const theme = useStoreValue(() => appearance.resolvedTheme)
+  const theme = useStoreValue(readTheme)
   const [languages, setLanguages] = useState<string[]>([])
   useEffect(() => {
     let active = true

@@ -158,3 +158,12 @@ test("a quoted Mermaid fence waits for its real closer, not the end of the respo
   expect(host.querySelector(".rw-code-header")?.textContent).toContain("Deployment flow")
   expect(host.textContent).toContain("Still streaming")
 })
+
+test("markdown file images only resolve within the active session", async () => {
+  const host = await render({
+    text: "![Own](/api/sessions/own/files/img-1) ![Foreign](/api/sessions/other/files/img-2)",
+    sessionId: "own",
+  })
+  expect([...host.querySelectorAll("img")].map(img => img.getAttribute("src"))).toEqual(["/api/sessions/own/files/img-1"])
+  expect(host.textContent).toContain("Foreign")
+})

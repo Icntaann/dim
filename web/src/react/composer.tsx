@@ -21,16 +21,27 @@ import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
 import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
-import { chat, connection, useStoreValue } from "./stores"
+import { chat, connection, errorMessage, useStoreValue } from "./stores"
+import { randomId } from "../uuid"
 
 const composerSettings = useComposerStore()
 const readSendMode = () => composerSettings.sendMode
 const inlinePasteBytes = 16 * 1024
 const maximumPasteBytes = 10 * 1024 * 1024
 const maximumImages = 20
+const fileKeys = new WeakMap<File, number>()
+let nextFileKey = 1
+function fileKey(file: File): number {
+  let id = fileKeys.get(file)
+  if (id === undefined) {
+    id = nextFileKey++
+    fileKeys.set(file, id)
+  }
+  return id
+}
 
 function reportComposerError(cause: unknown) {
-  useToastStore().push({ tone: "danger", title: cause instanceof Error ? cause.message : String(cause), persistent: true })
+  useToastStore().push({ tone: "danger", title: errorMessage(cause), persistent: true })
 }
 
 export type ComposerHandle = { quote: (text: string, origin?: CitationOrigin) => void }
@@ -85,7 +96,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const branch = branchId === session.defaultBranchId ? session : session.branches[branchId]
   const enabled = connected && session.status === "ready" && branch?.status === "ready"
   const sendMode = useStoreValue(readSendMode)
-  const alternate = sendMode === "steer" ? "queue" : "steer"
+  const alternate = composerSettings.alternate()
   const approval = session.approvals.find((request) => request.branchId === branchId)
   const questions = session.questions.filter((ask) => ask.branchId === branchId)
   const hasAttachment = session.methods.includes("attachment.put")
@@ -206,16 +217,19 @@ export function Composer({ session, connected, branchId, active = true, readOnly
 
   const onStashShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.key.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
-    event.preventDefault()
-    event.stopPropagation()
     if (!canStash || event.repeat || event.isComposing || event.keyCode === 229 || menuOpen || mentions.open) return
     if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return
     if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]') &&
       !form.current?.contains(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
     if (hasDraft) void updateStash("save")
     else if (stash.length === 1) void updateStash("restore", stash[0]!.id)
     else setStashOpen((open) => !open)
   })
+  useEffect(() => {
+    if (!enabled || !active || prompt || readOnly) setComposing(false)
+  }, [enabled, active, prompt, readOnly])
   useEffect(() => {
     if (!active || readOnly) return
     const keydown = (event: KeyboardEvent) => onStashShortcut(event)
@@ -365,31 +379,40 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     let cursor = 0
     let body = ""
     const citations: CitationRange[] = []
+    const validQuotes = (draftQuotes ?? []).flatMap((quote) => {
+      if (typeof quote === "string" || quote.at === undefined) return []
+      const payload = citationText(quote)
+      return text.startsWith(payload, quote.at) ? [{ quote, start: quote.at, end: quote.at + payload.length, payload }] : []
+    }).sort((a, b) => a.start - b.start)
     function append(until: number) {
-      for (const quote of draftQuotes ?? []) {
-        if (typeof quote === "string" || quote.at === undefined || quote.at < cursor) continue
-        const payload = citationText(quote)
-        if (quote.at + payload.length > until || !text.startsWith(payload, quote.at)) continue
-        body += linkMentions(text.slice(cursor, quote.at), fileMentions)
+      for (const { quote, start: quoteStart, end: quoteEnd, payload } of validQuotes) {
+        if (quoteStart < cursor) continue
+        if (quoteEnd > until) break
+        body += linkMentions(text.slice(cursor, quoteStart), fileMentions)
         const start = body.length
         body += payload
         if (quote.origin && citations.length < 100) {
           const { id, sourceOffset } = quote.origin
           citations.push({ sourceId: id, ...(sourceOffset === undefined ? {} : { sourceOffset }), start, quoteEnd: start + quote.block.length, end: body.length })
         }
-        cursor = quote.at + payload.length
+        cursor = quoteEnd
       }
       body += linkMentions(text.slice(cursor, until), fileMentions)
       cursor = until
     }
     const placements = [...images].sort((a, b) => a.at - b.at || b.batch - a.batch).map((image) => {
-      append(Math.max(cursor, Math.min(image.at, text.length)))
+      let target = Math.max(cursor, Math.min(image.at, text.length))
+      const enclosing = validQuotes.find(({ start, end }) => target > start && target < end)
+      if (enclosing) target = enclosing.end
+      append(target)
       return { ...image, at: body.length }
     })
     append(text.length)
+    const submissionId = store.read().submissionId ?? randomId()
+    store.write({ submissionId })
     await chat.submit(session.sessionId, branchId, body, { images: files, pastes, restored: placements,
       ...(citations.length ? { citations } : {}),
-      onProgress: (uploadProgress) => store.write({ uploadProgress }) }, mode)
+      onProgress: (uploadProgress) => store.write({ uploadProgress }) }, mode, submissionId)
     store.write({ ...emptyDraft, busy: true })
     mentions.blur()
   }
@@ -525,17 +548,22 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           updateDraft(text, mention, quotes)
         }}
         onPaste={(event) => {
-          if (!hasAttachment || store.read().busy || !event.clipboardData) return false
-          const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"))
-          if (images.length > 0) {
-            addImages(images)
-            return true
+          if (store.read().busy || !event.clipboardData) return false
+          if (hasAttachment) {
+            const images = Array.from(event.clipboardData.files).filter((file) => file.type.startsWith("image/"))
+            if (images.length > 0) {
+              addImages(images)
+              return true
+            }
           }
           const text = event.clipboardData.getData("text/plain")
           const bytes = new TextEncoder().encode(text).length
-          if (bytes <= inlinePasteBytes) return false
-          if (bytes > maximumPasteBytes) reportComposerError(translate("composer.pasteTooLarge"))
-          else store.write({ pastes: [...pastes, text] })
+          if (bytes > maximumPasteBytes) {
+            reportComposerError(translate("composer.pasteTooLarge"))
+            return true
+          }
+          if (!hasAttachment || bytes <= inlinePasteBytes) return false
+          store.write({ pastes: [...pastes, text] })
           return true
         }}
         onKeyDown={(event) => {
@@ -559,7 +587,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       />
       </div>
       <FileMentions state={mentions} />
-      {(files.length > 0 || pastes.length > 0 || restored.length > 0) && <ul className="rw-files">{files.map((file, index) => <li key={`${file.name}:${index}`}>
+      {(files.length > 0 || pastes.length > 0 || restored.length > 0) && <ul className="rw-files">{files.map((file, index) => <li key={fileKey(file)}>
         <DraftImage source={file} label={file.name} />
         <Button size="sm" variant="tertiary" isIconOnly isDisabled={busy}
           aria-label={`Remove ${file.name}`} onPress={() => store.write({ files: files.filter((_, i) => i !== index) })}><X size={13} /></Button>
@@ -759,7 +787,7 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
     }
   }
 
-  return <section className="rw-prompt" aria-label="Questions" onSubmit={(event) => {
+  return <form className="rw-prompt" aria-label="Questions" onSubmit={(event) => {
     event.preventDefault()
     if (complete) void send(false)
   }}>
@@ -792,5 +820,5 @@ function Question({ question, sessionId, enabled }: { question: PendingQuestion;
         {submitted === "answered" ? "Sent" : "Send answers"}
       </Button>
     </div>
-  </section>
+  </form>
 }

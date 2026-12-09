@@ -187,32 +187,6 @@ export function readAck(value: unknown): void {
   obj(value, "reply")
 }
 
-function reportFiles(value: unknown) {
-  const source = obj(value, "report.files")
-  return { "report.md": str(source, "report.md", "report.files"), "diagnostics.json": str(source, "diagnostics.json", "report.files") }
-}
-
-export function readLocalReportPlan(value: unknown) {
-  const plan = obj(value, "report.plan")
-  if (obj(plan.generation, "report.plan.generation").kind !== "local") fail("report.plan.generation.kind", "local")
-  return { planId: str(plan, "planId", "report.plan"), files: reportFiles(plan.files) }
-}
-
-export function readPreparedReport(value: unknown) {
-  const source = obj(value, "session.report.prepare")
-  return { reportId: str(source, "reportId", "report"), plan: readLocalReportPlan(source.plan) }
-}
-
-export function readGeneratedReport(value: unknown) {
-  const source = obj(value, "session.report.generate")
-  const archive = obj(source.archive, "report.archive")
-  const bytes = Uint8Array.from(atob(str(archive, "base64", "report.archive")), ch => ch.charCodeAt(0))
-  return {
-    body: str(source, "body", "report"), files: reportFiles(source.files),
-    filename: str(archive, "filename", "report.archive"), zip: new Blob([bytes], { type: "application/zip" }),
-  }
-}
-
 /** `session.methods` of one Session: the method names it serves. */
 /** `session.skills`: the Skills the palettes offer, with the operator-invocable flag. */
 export function readSessionSkills(value: unknown): Array<{ name: string; description: string; userInvocable: boolean }> {
@@ -444,20 +418,6 @@ export function readUploadedFile(value: unknown): { path: string; fileId: string
 /** The `outcome` of a `session.model.update` that only changes preferences. */
 export function readConfigurationOutcome(value: unknown): string {
   return str(obj(value, "session.model.update"), "outcome", "session.model.update")
-}
-
-export function readProviderList(value: unknown): ProviderSummary[] {
-  const source = obj(value, "provider.list")
-  return arr(source.providers, "provider.list.providers").map((item, index) => {
-    const at = `provider.list.providers[${index}]`
-    const provider = obj(item, at)
-    return {
-      providerId: str(provider, "providerId", at),
-      displayName: str(provider, "displayName", at),
-      enabled: bool(provider, "enabled", at),
-      credentialConfigured: bool(provider, "credentialConfigured", at),
-    }
-  })
 }
 
 export function readAccountProviders(value: unknown): Pick<ProviderSummary, "providerId" | "displayName">[] {

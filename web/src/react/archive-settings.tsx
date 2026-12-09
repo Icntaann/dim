@@ -5,22 +5,18 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { RpcError } from "../rpc/client"
 import type { SessionSummary } from "../rpc/protocol"
 import { readAck, readSummaries } from "../rpc/read"
-import { useArchiveStore } from "../stores/archive"
 import { workspaceName } from "../stores/sessions"
-import { appLocale } from "./i18n"
+import { forgetSessionDrafts } from "./composer-draft"
+import { clearSessionStash } from "./composer-stash"
 import { titleFor } from "./sidebar"
-import { connection, sessions, useStoreValue } from "./stores"
+import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readOnline, sessions, useStoreValue } from "./stores"
 
-const archive = useArchiveStore()
 const readHidden = () => archive.hidden
-const readHiddenBranches = () => archive.hiddenBranches
-const readConnected = () => connection.phase === "connected"
-const readLocale = () => appLocale.value
 
 export function ArchiveSettings({ openSession }: { openSession: (id: string) => void }) {
   const hidden = useStoreValue(readHidden)
   const hiddenBranches = useStoreValue(readHiddenBranches)
-  const connected = useStoreValue(readConnected)
+  const connected = useStoreValue(readOnline)
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const storageError = text("This browser cannot store the archive list.", "此浏览器无法保存归档列表。")
@@ -28,6 +24,8 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
   const [listingValid, setListingValid] = useState(false)
   const [busy, setBusy] = useState(false)
   const working = useRef(false)
+  const request = useRef(0)
+  useEffect(() => () => { request.current++ }, [])
   const [query, setQuery] = useState("")
   const [cwd, setCwd] = useState("")
   const [error, setError] = useState("")
@@ -46,6 +44,7 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
 
   const refresh = useCallback(async () => {
     if (working.current) return
+    const id = ++request.current
     working.current = true
     setBusy(true)
     setError("")
@@ -58,13 +57,14 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
         if (!(cause instanceof RpcError) || cause.appError !== "invalid_params") throw cause
         result = await connection.client.call("session.summaries", {}, readSummaries)
       }
+      if (id !== request.current) return
       setRows(result)
       setListingValid(true)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (id === request.current) setError(errorMessage(cause))
     } finally {
       working.current = false
-      setBusy(false)
+      if (id === request.current) setBusy(false)
     }
   }, [])
 
@@ -95,23 +95,30 @@ export function ArchiveSettings({ openSession }: { openSession: (id: string) => 
     setReport("")
     const deleted = new Set<string>()
     const failures: Record<string, string> = {}
-    for (const row of targets) {
-      try {
-        await connection.client.call("session.delete", { sessionId: row.sessionId, requireInactive: true }, readAck)
-        if (!archive.restore(row.sessionId)) setError(storageError)
-        sessions.forget(row.sessionId)
-        deleted.add(row.sessionId)
-      } catch (cause) {
-        failures[row.sessionId] = cause instanceof RpcError && cause.appError === "session_active"
-          ? text("This session is in use and was not deleted.", "此会话正在使用中，未删除。")
-          : cause instanceof Error ? cause.message : String(cause)
+    try {
+      for (const row of targets) {
+        try {
+          await connection.client.call("session.delete", { sessionId: row.sessionId, requireInactive: true }, readAck)
+          if (!archive.restore(row.sessionId)) setError(storageError)
+          archive.dropBranches(row.sessionId)
+          sessions.forget(row.sessionId)
+          chat.forget(row.sessionId)
+          forgetSessionDrafts(row.sessionId)
+          void clearSessionStash(row.sessionId)
+          deleted.add(row.sessionId)
+        } catch (cause) {
+          failures[row.sessionId] = cause instanceof RpcError && cause.appError === "session_active"
+            ? text("This session is in use and was not deleted.", "此会话正在使用中，未删除。")
+            : errorMessage(cause)
+        }
       }
+      setRows((previous) => previous.filter((row) => !deleted.has(row.sessionId)))
+      setRowErrors(failures)
+      setReport(text(`Deleted ${deleted.size} of ${targets.length} archived sessions.`, `已删除 ${deleted.size}/${targets.length} 个已归档会话。`))
+    } finally {
+      working.current = false
+      setBusy(false)
     }
-    setRows((previous) => previous.filter((row) => !deleted.has(row.sessionId)))
-    setRowErrors(failures)
-    setReport(text(`Deleted ${deleted.size} of ${targets.length} archived sessions.`, `已删除 ${deleted.size}/${targets.length} 个已归档会话。`))
-    working.current = false
-    setBusy(false)
   }
 
   return <section className="rw-settings rw-archive">

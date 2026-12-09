@@ -1,16 +1,13 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useEffect, useLayoutEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import {
   readDefaultSelection, readExecShell, readModelPolicy, readRevision, readSelectedModel,
   type DefaultSelection, type ExecShellView, type ModelPolicy, type ModelPolicyView,
 } from "../rpc/general-settings"
 import type { ModelId } from "../rpc/protocol"
 import { ModelPicker } from "./composer-controls"
-import { connection, sessions, useStoreValue } from "./stores"
-
-const readPhase = () => connection.phase
-const readWorkspaces = () => sessions.workspaces
+import { connection, errorMessage, readPhase, readWorkspaces, useDirtyGuard, useStoreValue } from "./stores"
 
 type Defaults = { cwd: string; selection?: DefaultSelection; policy?: ModelPolicyView; shell?: ExecShellView }
 
@@ -31,6 +28,9 @@ export function AgentSettings({ text, onDirty }: {
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState("")
+  const request = useRef(0)
+  const working = useRef(false)
+  useEffect(() => () => { request.current++ }, [])
   const connected = phase === "connected"
   const cwd = defaults?.cwd ?? ""
   const configuredPolicy = defaults?.policy?.policy
@@ -42,14 +42,13 @@ export function AgentSettings({ text, onDirty }: {
   const shellChanged = defaults?.shell !== undefined && shellPath !== (defaults.shell.executablePath ?? "")
   const dirty = defaults !== undefined && (modelChanged || policyChanged || shellChanged)
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   async function load(path = cwd) {
-    if (busy || !connected) return
+    if (working.current || !connected) return
     if (dirty && !window.confirm(text("Discard unsaved defaults?", "放弃未保存的默认设置？"))) return
+    const id = ++request.current
+    working.current = true
     setBusy(true)
     setError("")
     setSaved(false)
@@ -60,14 +59,16 @@ export function AgentSettings({ text, onDirty }: {
         connection.supports("collaboration.model_policy") ? connection.client.call("collaboration.model_policy", {}, readModelPolicy) : undefined,
         connection.supports("host.exec_shell.get") ? connection.client.call("host.exec_shell.get", {}, readExecShell) : undefined,
       ])
+      if (id !== request.current) return
       setDefaults({ cwd: path, selection, policy: modelPolicy, shell })
       setModel(selection)
       setPolicy(modelPolicy?.policy ?? { mode: "agent" })
       setShellPath(shell?.executablePath ?? "")
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (id === request.current) setError(errorMessage(cause))
     } finally {
-      setBusy(false)
+      working.current = false
+      if (id === request.current) setBusy(false)
     }
   }
 

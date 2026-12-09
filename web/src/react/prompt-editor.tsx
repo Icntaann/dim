@@ -143,7 +143,7 @@ function readSelection(editor: Editor) {
 export function PromptEditor(props: Props) {
   const latest = useRef(props)
   latest.current = props
-  const source = useRef<string>(undefined)
+  const source = useRef<{ value: string; mentions: readonly FileMention[]; quotes?: readonly (DraftCitation | string)[] }>(undefined)
   const editor = useEditor({
     extensions,
     injectCSS: false,
@@ -160,12 +160,12 @@ export function PromptEditor(props: Props) {
       handleDOMEvents: {
         compositionstart: () => { latest.current.onComposition(true); return false },
         compositionend: () => { latest.current.onComposition(false); return false },
+        compositioncancel: () => { latest.current.onComposition(false); return false },
       },
     },
     onUpdate({ editor, transaction }) {
       const doc = editor.state.doc
       const text = serializer.serialize(doc)
-      source.current = text
       const quotes: DraftCitation[] = []
       doc.descendants((node) => {
         if (node.type.name === "promptChip" && node.attrs.citation) quotes.push(node.attrs.citation)
@@ -188,14 +188,21 @@ export function PromptEditor(props: Props) {
           }
         }
       }
-      latest.current.onChange(text, transaction.getMeta("dimFileMention"), placed.length ? placed : undefined)
+      const nextQuotes = placed.length ? placed : undefined
+      const mention: FileMention | undefined = transaction.getMeta("dimFileMention")
+      source.current = {
+        value: text,
+        mentions: mention ? [...latest.current.mentions.filter(({ label }) => label !== mention.label), mention] : latest.current.mentions,
+        quotes: nextQuotes,
+      }
+      latest.current.onChange(text, mention, nextQuotes)
       if (editor.isFocused && !editor.view.composing) latest.current.onSelection(readSelection(editor))
     },
     onSelectionUpdate({ editor }) {
       if (editor.isFocused && !editor.view.composing) latest.current.onSelection(readSelection(editor))
     },
     onFocus({ editor }) { latest.current.onFocus(true); latest.current.onSelection(readSelection(editor)) },
-    onBlur() { latest.current.onFocus(false); latest.current.onSelection() },
+    onBlur() { latest.current.onComposition(false); latest.current.onFocus(false); latest.current.onSelection() },
   }, [extensions])
 
   useImperativeHandle(props.ref, () => ({
@@ -216,7 +223,8 @@ export function PromptEditor(props: Props) {
       const text = $from.parent.textBetween(direction === "up" ? 0 : $from.parentOffset,
         direction === "up" ? $from.parentOffset : $from.parent.content.size, "\n", (node) => node.type.name === "hardBreak" ? "\n" : " ")
       if (text.includes("\n")) return false
-      const block = editor.view.nodeDOM($from.before()) as HTMLElement
+      const block = editor.view.nodeDOM($from.before())
+      if (!(block instanceof HTMLElement)) return false
       const rect = block.getBoundingClientRect()
       const caret = editor.view.coordsAtPos($from.pos, direction === "up" ? -1 : 1)
       const gap = direction === "up" ? caret.top - rect.top : rect.bottom - caret.bottom
@@ -254,8 +262,14 @@ export function PromptEditor(props: Props) {
   }), [editor])
 
   useLayoutEffect(() => {
-    if (!editor || source.current === props.value) return
-    source.current = props.value
+    if (!editor) return
+    const previous = source.current
+    const sameQuotes = previous?.quotes === props.quotes
+      || (previous?.quotes?.length === props.quotes?.length && JSON.stringify(previous?.quotes) === JSON.stringify(props.quotes))
+    const sameMentions = previous?.mentions === props.mentions
+      || (previous?.mentions.length === props.mentions.length && JSON.stringify(previous?.mentions) === JSON.stringify(props.mentions))
+    if (previous?.value === props.value && sameMentions && sameQuotes) return
+    source.current = { value: props.value, mentions: props.mentions, quotes: props.quotes }
     const next = content(editor, props.value, props.mentions, props.quotes)
     if (!editor.state.doc.eq(next)) {
       editor.view.dispatch(editor.state.tr.replaceWith(0, editor.state.doc.content.size, next.content)
@@ -263,6 +277,7 @@ export function PromptEditor(props: Props) {
     }
   }, [editor, props.value, props.mentions, props.quotes])
   useLayoutEffect(() => {
+    if (!props.enabled) latest.current.onComposition(false)
     if (!editor) return
     editor.setEditable(props.enabled, false)
     editor.setOptions({ editorProps: { ...editor.options.editorProps,

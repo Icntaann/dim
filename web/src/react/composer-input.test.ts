@@ -81,7 +81,7 @@ test("a fenced block edits without sending and submits Markdown after returning 
     expect(send).not.toHaveBeenCalled()
     await page.type("Use this.")
     await page.enter()
-    expect(send).toHaveBeenCalledExactlyOnceWith("editable-code", "main", "~~~rust\n  let n = 3;\nn + 1\n~~~\n\nUse this.", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("editable-code", "main", "~~~rust\n  let n = 3;\nn + 1\n~~~\n\nUse this.", expect.anything(), "queue", expect.any(String))
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -215,7 +215,7 @@ test("the Enter that confirms a composition does not send the message", async ()
     await page.enter(229)
     expect(send).not.toHaveBeenCalled()
     await page.enter()
-    expect(send).toHaveBeenCalledExactlyOnceWith("composing", "main", "你好", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("composing", "main", "你好", expect.anything(), "queue", expect.any(String))
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -307,7 +307,7 @@ test("the stash shortcut restores a saved rich draft after reopening and consume
     }
     await act(async () => { await vi.waitFor(() => expect(second.field.querySelector("strong")?.textContent).toBe("Check")) })
     await second.enter()
-    expect(send).toHaveBeenCalledExactlyOnceWith("stash", "main", "**Check** the example", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("stash", "main", "**Check** the example", expect.anything(), "queue", expect.any(String))
     await second.stash()
     expect(second.host.querySelector('[aria-label="Stashed drafts"]')?.textContent).toBe("Nothing stashed yet.")
   } finally {
@@ -364,7 +364,7 @@ test("quoted messages and selected files restore as chips without changing the s
     expect(chips("skill")).toEqual(["dim-release"])
     await page.enter()
     expect(send).toHaveBeenCalledExactlyOnceWith("chip-stash", "main",
-      "**Check**\n\n> First line\n>\n> Last line\n\n> Second quote\n\nSee /skill:dim-release [@src/a.ts](/work/src/a.ts) ", expect.anything(), "queue")
+      "**Check**\n\n> First line\n>\n> Last line\n\n> Second quote\n\nSee /skill:dim-release [@src/a.ts](/work/src/a.ts) ", expect.anything(), "queue", expect.any(String))
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -404,7 +404,7 @@ test("a citation keeps its comment and exact source when stashed and sends the c
     const citation = `${excerpt}\n\nComment: Keep the limit.\nExplain why.`
     expect(send).toHaveBeenCalledExactlyOnceWith("citation-stash", "main",
       `${prefix}${citation}\n\n`, expect.objectContaining({ citations: [{ sourceId: origin.id, sourceOffset: 29, start: prefix.length,
-        quoteEnd: prefix.length + excerpt.length, end: prefix.length + citation.length }] }), "queue")
+        quoteEnd: prefix.length + excerpt.length, end: prefix.length + citation.length }] }), "queue", expect.any(String))
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -484,7 +484,7 @@ test("stash keys cycle the highlight, restore focus and never send or edit on a 
     await waitFor(() => expect(promptText(page.field)).toBe("Older draft"))
     expect(panel()).toBeNull()
     await page.enter()
-    expect(send).toHaveBeenCalledExactlyOnceWith("stash-keys", "main", "Older draft", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("stash-keys", "main", "Older draft", expect.anything(), "queue", expect.any(String))
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()

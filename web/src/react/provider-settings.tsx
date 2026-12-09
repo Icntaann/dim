@@ -1,14 +1,13 @@
 import { Button } from "@heroui/react"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { readManagementPage, type ManagementInfo, type ManagementPage } from "../rpc/management"
 import { readAck } from "../rpc/read"
 import { ProviderAuth } from "./provider-auth"
 import { ProviderConnection } from "./provider-connection"
 import { ProviderModels } from "./provider-models"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readOnline, useDirtyGuard, useStoreValue } from "./stores"
 
 const base = "/settings/providers"
-const readOnline = () => connection.phase === "connected"
 type Text = (en: string, zh: string) => string
 
 function configured(provider: ManagementInfo) {
@@ -43,10 +42,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
   const providerId = add ? undefined : detail
   const supported = online && connection.supports("provider.management.list")
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   async function load(more = false) {
     if (!supported) return
@@ -70,7 +66,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
       } : result)
       return true
     } catch (cause) {
-      if (read === request.current) setError(cause instanceof Error ? cause.message : String(cause))
+      if (read === request.current) setError(errorMessage(cause))
     } finally {
       if (read === request.current) setLoading(false)
     }
@@ -127,7 +123,7 @@ export function ProviderSettings({ detail, onDirty, open, text }: {
         }
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }

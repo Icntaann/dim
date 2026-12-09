@@ -5,9 +5,9 @@ import { translate } from "./i18n"
 export type PreviewImage = { src: string; label: string; filename?: string }
 
 function Thumbnail({ src }: { src: string }) {
-  const [failed, setFailed] = useState(false)
-  return failed ? <ImageIcon size={17} aria-hidden="true" />
-    : <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />
+  const [failedSrc, setFailedSrc] = useState("")
+  return failedSrc === src ? <ImageIcon size={17} aria-hidden="true" />
+    : <img src={src} alt="" loading="lazy" decoding="async" onError={() => setFailedSrc(src)} />
 }
 
 export function ImagePreview({ src, label, openLabel = label, className, lazy = false, gallery, start = 0, summary = false }: {
@@ -42,7 +42,7 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
   }
   return <>
     {summary && gallery ? <div className="rw-gallery-strip rw-gallery-inline" role="group" aria-label={openLabel}>
-      {gallery.map((item, position) => <button key={item.src} type="button" aria-label={item.label} title={item.label}
+      {gallery.map((item, position) => <button key={`${item.src}:${position}`} type="button" aria-label={item.label} title={item.label}
         onClick={(event) => show(position, event.currentTarget)}><Thumbnail src={item.src} /></button>)}
     </div> : <button type="button" className={`rw-image-opener ${className ?? ""}`} aria-label={openLabel}
       onClick={(event) => show(start, event.currentTarget)}>
@@ -87,7 +87,7 @@ export function ImagePreview({ src, label, openLabel = label, className, lazy = 
             style={zoom === 1 ? undefined : { width: `${zoom * 100}%`, height: `${zoom * 100}%` }} />}
         </div>
         {summary && canStep && <div className="rw-gallery-strip">
-          {gallery?.map((item, position) => <button key={item.src} type="button" aria-label={item.label}
+          {gallery?.map((item, position) => <button key={`${item.src}:${position}`} type="button" aria-label={item.label}
             aria-pressed={position === index} title={item.label} onClick={() => select(position)}>
             <Thumbnail src={item.src} />
             <small>{position + 1}</small>

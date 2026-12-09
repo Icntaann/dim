@@ -3,7 +3,7 @@ import { defaultSchema, sanitize } from "hast-util-sanitize"
 import { toJsxRuntime, type Components, type ExtraProps } from "hast-util-to-jsx-runtime"
 import type { Element, ElementContent, Nodes } from "hast"
 import { ChevronRight, Copy, WrapText } from "lucide-react"
-import { createContext, Fragment, lazy, memo, Suspense, use, useEffect, useId, useMemo, useState, type ReactNode } from "react"
+import { createContext, Fragment, lazy, memo, Suspense, use, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { jsx, jsxs } from "react/jsx-runtime"
 import { copyText } from "../clipboard"
 import { markdownLinkPath } from "../features/chat/markdown-links"
@@ -11,12 +11,13 @@ import { skillSegments } from "../skill-token"
 import type { TaskReference } from "./delegations"
 import { ImagePreview, type PreviewImage } from "./image-preview"
 import { translate } from "./i18n"
-import { appearance, useStoreValue } from "./stores"
+import { readLocale, readTheme, useStoreValue } from "./stores"
 
 const words = import("@pierre/words").catch(() => null)
 type Words = NonNullable<Awaited<typeof words>>
 const Mermaid = lazy(() => import("./mermaid-diagram"))
 const streamingBlock = createContext(false)
+const markdownSession = createContext<string | undefined>(undefined)
 const closedFences = new WeakSet<Element>()
 const citationCards = new WeakMap<Element, ReactNode>()
 const taskLinks = new WeakMap<Element, NonNullable<ReturnType<TaskReference>>>()
@@ -77,7 +78,7 @@ function ClipboardButton({ text, label }: { text: string; label: string }) {
 }
 
 function CodeSource({ code, language, streaming, wrap }: { code: string; language: string; streaming: boolean; wrap: boolean }) {
-  const theme = useStoreValue(() => appearance.resolvedTheme)
+  const theme = useStoreValue(readTheme)
   const [highlight, setHighlight] = useState<{ code: string; language: string; theme: string; content: ReactNode }>()
   useEffect(() => {
     if (!language || streaming || code.length > 80_000) return
@@ -119,7 +120,11 @@ const components = {
     return <a {...props} href={href} target={external ? "_blank" : undefined} rel={external ? "noopener noreferrer" : undefined}>{children}</a>
   },
   img: function MarkdownImage({ node: _node, src, alt }) {
-    return src && /^\/api\/sessions\/[\w%-]+\/files\/[\w%-]+$/.test(src)
+    const sessionId = use(markdownSession)
+    const allowed = src !== undefined && (sessionId !== undefined
+      ? src.startsWith(`/api/sessions/${encodeURIComponent(sessionId)}/files/`) && /^[\w%-]+$/.test(src.slice(`/api/sessions/${encodeURIComponent(sessionId)}/files/`.length))
+      : /^\/api\/sessions\/[\w%-]+\/files\/[\w%-]+$/.test(src))
+    return allowed
       ? <img className="rw-attachment" src={src} alt={alt ?? ""} loading="lazy" />
       : <span>{alt}</span>
   },
@@ -158,7 +163,7 @@ const components = {
 } satisfies Partial<Components> & Record<"dim-citation" | "dim-task", (props: ExtraProps) => ReactNode>
 
 function renderMarkdown(original: string, streaming: boolean, id: string, user: boolean, engine: Words,
-  session: ReturnType<Words["createHtmlSession"]>, embeds?: readonly MarkdownEmbed[], taskReference?: TaskReference, replyImages?: ReplyImages) {
+  session: ReturnType<Words["createHtmlSession"]> | undefined, embeds?: readonly MarkdownEmbed[], taskReference?: TaskReference, replyImages?: ReplyImages) {
   let text = original
   let slots: Map<string, ReactNode> | undefined
   if (embeds?.length) {
@@ -182,7 +187,7 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
   let html = streaming ? undefined : cache.get(key)
   if (html === undefined) {
     const options = markdownOptions(user)
-    html = streaming ? session.render(text, { ...options, incomplete: true }).html : decoder.decode(engine.renderToHtml(text, options))
+    html = streaming && session ? session.render(text, { ...options, incomplete: true }).html : decoder.decode(engine.renderToHtml(text, options))
     const size = key.length + html.length + 200
     if (!streaming && size <= cacheLimit / 4) {
       cache.set(key, html)
@@ -210,13 +215,13 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
   const fragments = new Set<string>()
   const links: Element[] = []
   const headings: Element[] = []
-  const images = new Map<string, PreviewImage>()
+  const images = new Map<string, PreviewImage & { untitled?: boolean }>()
   const filesPrefix = replyImages && `/api/sessions/${encodeURIComponent(replyImages.sessionId)}/files/`
   const inlineImagePaths = new Set<string>()
   function collectImage(href: string, alt?: string) {
     if (!replyImages || !filesPrefix || /^(?:https?:)?\/\//i.test(href)) return
     if (href.startsWith(filesPrefix) && /^[\w%-]+$/.test(href.slice(filesPrefix.length))) {
-      if (!images.has(href)) images.set(href, { src: href, label: alt || translate("chat.imageNumber", { number: images.size + 1, total: images.size + 1 }) })
+      if (!images.has(href)) images.set(href, { src: href, label: alt || "", untitled: !alt })
       return
     }
     const path = markdownLinkPath(href)?.replace(/^(?:\.\/)+/, "")
@@ -308,8 +313,11 @@ function renderMarkdown(original: string, streaming: boolean, id: string, user: 
     const filenames = new Set([...images.values()].map(image => image.filename))
     for (const path of inlineImagePaths) if (!path.includes("/") && !filenames.has(path)) collectImage(path)
   }
+  const collectedImages = images.size ? [...images.values()].map((image, index) => image.untitled
+    ? { src: image.src, filename: image.filename, label: translate("chat.imageNumber", { number: index + 1, total: images.size }) }
+    : { src: image.src, filename: image.filename, label: image.label }) : undefined
   return <>{toJsxRuntime(tree, { Fragment, jsx, jsxs, components, passNode: true, passKeys: true })}
-    <ReplyGallery images={images.size ? [...images.values()] : replyImages?.images} />
+    <ReplyGallery images={collectedImages ?? replyImages?.images} />
   </>
 }
 
@@ -322,25 +330,30 @@ function ReplyGallery({ images }: { images?: readonly PreviewImage[] }) {
   </div>
 }
 
-type Props = { text: string; streaming?: boolean; user?: boolean; embeds?: readonly MarkdownEmbed[]; taskReference?: TaskReference; replyImages?: ReplyImages }
+type Props = { text: string; sessionId?: string; streaming?: boolean; user?: boolean; embeds?: readonly MarkdownEmbed[]; taskReference?: TaskReference; replyImages?: ReplyImages }
 
-function MarkdownContent({ text, streaming = false, user = false, embeds, taskReference, replyImages }: Props) {
+function MarkdownContent({ text, sessionId, streaming = false, user = false, embeds, taskReference, replyImages }: Props) {
   const engine = use(words)
-  const [session] = useState(() => engine?.createHtmlSession())
+  const locale = useStoreValue(readLocale)
+  const htmlSession = useRef<ReturnType<Words["createHtmlSession"]>>(undefined)
+  if (streaming && engine && !htmlSession.current) htmlSession.current = engine.createHtmlSession()
   const id = useId()
   const content = useMemo(() => {
-    if (engine && session) {
-      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, session, embeds, taskReference, replyImages) } catch {}
+    void locale
+    if (engine) {
+      try { return renderMarkdown(text, streaming, `message-${id}-`, user, engine, htmlSession.current, embeds, taskReference, replyImages) } catch {}
     }
     return <><div className="rw-markdown-source">{text}</div><ReplyGallery images={replyImages?.images} /></>
-  }, [text, streaming, user, id, engine, session, embeds, taskReference, replyImages])
-  return <streamingBlock.Provider value={streaming}>{content}</streamingBlock.Provider>
+  }, [text, streaming, user, id, engine, embeds, taskReference, replyImages, locale])
+  return <markdownSession.Provider value={sessionId ?? replyImages?.sessionId}>
+    <streamingBlock.Provider value={streaming}>{content}</streamingBlock.Provider>
+  </markdownSession.Provider>
 }
 
-export const Markdown = memo(function Markdown({ text, streaming, user, embeds, taskReference, replyImages }: Props) {
+export const Markdown = memo(function Markdown({ text, sessionId, streaming, user, embeds, taskReference, replyImages }: Props) {
   return <div className="rw-markdown" data-streaming={streaming || undefined} dir="auto">
     <Suspense fallback={<div className="rw-markdown-source">{text}</div>}>
-      <MarkdownContent text={text} streaming={streaming} user={user} embeds={embeds} taskReference={taskReference} replyImages={replyImages} />
+      <MarkdownContent text={text} sessionId={sessionId} streaming={streaming} user={user} embeds={embeds} taskReference={taskReference} replyImages={replyImages} />
     </Suspense>
   </div>
 })

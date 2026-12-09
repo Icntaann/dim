@@ -1,10 +1,10 @@
 import { parsePatchFiles } from "@pierre/diffs"
 import { FileDiff } from "@pierre/diffs/react"
 import { useMemo } from "react"
-import { appearance, useStoreValue } from "./stores"
+import { readTheme, useStoreValue } from "./stores"
 
 export default function ToolDiff({ patch }: { patch: string }) {
-  const themeType = useStoreValue(() => appearance.resolvedTheme)
+  const themeType = useStoreValue(readTheme)
   const files = useMemo(() => {
     try { return parsePatchFiles(patch).flatMap((entry) => entry.files) }
     catch { return [] }

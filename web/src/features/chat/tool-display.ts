@@ -1,4 +1,4 @@
-import type { TranslationKey } from "../../i18n"
+import type { TranslationKey } from "../../i18n/en"
 
 /**
  * Which input panel a tool call shows (in an approval prompt or an expanded

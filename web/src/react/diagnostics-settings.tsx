@@ -1,10 +1,9 @@
 import { Button } from "@heroui/react"
 import { RefreshCw } from "lucide-react"
-import { useEffect, useLayoutEffect, useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { readModelRecording, readPing, type ModelRecording } from "../rpc/general-settings"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
 
-const readPhase = () => connection.phase
 const readHello = () => connection.hello
 
 export function DiagnosticsSettings({ text, onDirty }: {
@@ -25,10 +24,7 @@ export function DiagnosticsSettings({ text, onDirty }: {
   const canSave = phase === "connected" && connection.supports("settings.update")
   const features = hello?.features.filter((method) => method.toLowerCase().includes(search.trim().toLowerCase())).sort() ?? []
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   async function refresh() {
     if (busy || phase !== "connected") return
@@ -48,7 +44,7 @@ export function DiagnosticsSettings({ text, onDirty }: {
         setRecording(undefined)
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -79,7 +75,7 @@ export function DiagnosticsSettings({ text, onDirty }: {
       setEnabled(next.enabled)
       setSaved(true)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }

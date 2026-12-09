@@ -8,11 +8,10 @@ import { messages } from "../features/extensions/messages"
 import { appLocale } from "./i18n"
 import { readSessionMethods } from "../rpc/read"
 import { useExtensionsStore } from "../stores/extensions"
-import { appearance, chat, connection, useStoreValue } from "./stores"
+import { appearance, chat, connection, readLocale, useMediaQuery, useStoreValue } from "./stores"
 
 const extensions = useExtensionsStore()
 const readExtensions = () => ({ directory: extensions.directory, error: extensions.error })
-const readLocale = () => appLocale.value
 type Extension = ExtensionDirectory["extensions"][number]
 type Selection = { pluginName: string; panelId: string }
 const compactQuery = "(max-width: 719px)"
@@ -90,15 +89,9 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
 }
 
 function PanelSurface({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
-  const [compact, setCompact] = useState(() => matchMedia(compactQuery).matches)
+  const compact = useMediaQuery(compactQuery)
   const dialog = useRef<HTMLDialogElement>(null)
   const section = useRef<HTMLElement>(null)
-  useEffect(() => {
-    const media = matchMedia(compactQuery)
-    const change = () => setCompact(media.matches)
-    media.addEventListener("change", change)
-    return () => media.removeEventListener("change", change)
-  }, [])
   useLayoutEffect(() => {
     const element = dialog.current
     if (element) {
@@ -107,9 +100,20 @@ function PanelSurface({ title, children, close }: { title: string; children: Rea
     }
     section.current?.focus()
   }, [compact])
+  useEffect(() => {
+    const element = section.current
+    if (!element || compact) return
+    function intercept(event: globalThis.KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+        event.stopPropagation()
+      }
+    }
+    element.addEventListener("keydown", intercept)
+    return () => element.removeEventListener("keydown", intercept)
+  }, [compact])
   const stop = (event: KeyboardEvent) => {
     event.stopPropagation()
-    if (event.key !== "Escape") return
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
     event.preventDefault()
     close()
   }

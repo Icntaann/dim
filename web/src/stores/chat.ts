@@ -14,6 +14,7 @@ import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, rea
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
 import { useUiStore } from "./ui"
+import { randomId } from "../uuid"
 
 /** What a permission change did: written, already in place, or refused because the line changed first. */
 export type PermissionOutcome = "updated" | "unchanged" | "conflict"
@@ -544,6 +545,11 @@ export const useChatStore = defineStore("chat", () => {
         break
       }
       case "session.closed":
+        clearTimeout(channel.publishTimer)
+        channel.publishTimer = undefined
+        channel.states.clear()
+        channel.queued = []
+        dropUploadedPastes(notification.sessionId)
         setStatus(channel, "closed")
         view.running = false
         view.stopping = false
@@ -584,7 +590,7 @@ export const useChatStore = defineStore("chat", () => {
       if (projection.rows.some(row => row.kind === "tool" && row.callId === result.callId)) continue
       const call = await client().call("session.tool.get", { sessionId: channel.view.sessionId, branchId, requestId: content.requestId, callId: result.callId, through: event.sequence }, readTool)
       if (stream !== undefined && (stream.syncing || stream.projection !== projection)) return
-      if (call !== undefined) projection.rows.push({ kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result })
+      if (call !== undefined) projection.rows.push({ kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result, ...(call.mcp === undefined ? {} : { mcp: call.mcp }) })
     }
   }
 
@@ -1081,6 +1087,25 @@ export const useChatStore = defineStore("chat", () => {
 
   const uploadedImages = new WeakMap<File, Map<string, ReturnType<typeof readUploadedImage>>>()
   const uploadedFiles = new WeakMap<File, { sessionId: string; file: ReturnType<typeof readUploadedFile> }>()
+  const uploadedPastes = new Map<string, { submissionId: string; files: Map<number, ReturnType<typeof readUploadedFile>> }>()
+
+  function dropUploadedPastes(sessionId: string): void {
+    const prefix = `${sessionId}\0`
+    for (const key of uploadedPastes.keys()) {
+      if (key.startsWith(prefix)) uploadedPastes.delete(key)
+    }
+  }
+
+  function forget(sessionId: string): void {
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) {
+      clearTimeout(channel.publishTimer)
+      channel.publishTimer = undefined
+      channels.delete(sessionId)
+    }
+    delete views[sessionId]
+    dropUploadedPastes(sessionId)
+  }
 
 
 /** The server's own reason for a refused upload, when the reply carries one. */
@@ -1121,15 +1146,31 @@ function uploadReason(body: string): string {
     })
   }
 
-  async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue", submissionId: string = crypto.randomUUID()): Promise<string> {
+  async function submit(sessionId: string, branchId: string, text: string, attachments: DraftAttachments = { images: [], pastes: [] }, mode: SubmitMode = "queue", submissionId: string = randomId()): Promise<string> {
     let body = text
     const total = attachments.pastes.length + attachments.images.length + (attachments.files?.length ?? 0)
     let completed = 0
     const progress = (percent: number) => attachments.onProgress?.(Math.floor((completed * 100 + percent) / total))
     const supportsSources = views[sessionId]?.methods.includes("session.sources") === true
+    const pasteScope = `${sessionId}\0${branchId}`
+    let pasteRetry: { submissionId: string; files: Map<number, ReturnType<typeof readUploadedFile>> } | undefined
+    if (attachments.pastes.length === 0) {
+      uploadedPastes.delete(pasteScope)
+    } else {
+      pasteRetry = uploadedPastes.get(pasteScope)
+      if (pasteRetry?.submissionId !== submissionId) {
+        pasteRetry = { submissionId, files: new Map() }
+        uploadedPastes.set(pasteScope, pasteRetry)
+      }
+    }
     const pastes: AttachmentBlock[] = []
-    for (const paste of attachments.pastes) {
-      const file = readUploadedFile(await upload(sessionId, new Blob([paste], { type: "text/plain" }), "paste.txt", false, progress))
+    for (const [index, paste] of attachments.pastes.entries()) {
+      let file = pasteRetry?.files.get(index)
+      if (file === undefined) {
+        file = readUploadedFile(await upload(sessionId, new Blob([paste], { type: "text/plain" }), "paste.txt", false, progress))
+        pasteRetry?.files.set(index, file)
+      }
+      progress(100)
       completed++
       const label = `[Pasted text: ${file.path} (${paste.split("\n").length} lines)]`
       if (supportsSources) {
@@ -1193,6 +1234,7 @@ function uploadReason(body: string): string {
     else if (content.every((block) => block.type === "text")) params.text = content.map((block) => block.text).join("\n")
     else params.user = { content }
     const { event } = await client().call("session.submit", params, readSubmit)
+    if (uploadedPastes.get(pasteScope)?.submissionId === submissionId) uploadedPastes.delete(pasteScope)
     return event.id
   }
 
@@ -1241,7 +1283,7 @@ function uploadReason(body: string): string {
       await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, rule] }, readRevision)
         .catch((cause: unknown) => {
           if (cause instanceof RpcError && cause.appError === "permission_rules_conflict") {
-            throw new Error("Command rules changed elsewhere. Allowing once instead; the rule was not saved.")
+            throw new Error("Command rules changed elsewhere. The rule was not saved; retry or allow once.")
           }
           throw cause
         })
@@ -1438,7 +1480,6 @@ function uploadReason(body: string): string {
     return client().call("session.skills", { sessionId, branchId }, readSessionSkills)
   }
 
-  /** Writes the default branch's reasoning effort through `session.model.update`'s preferences; returns the server's outcome. */
   /** Withdraws a queued message of `branchId` and optionally steers its replacement into the running turn. */
   async function withdrawInput(sessionId: string, branchId: string, inputId: string, replacement?: WithdrawSteer): Promise<WithdrawResult> {
     return client().call("session.input.withdraw", { sessionId, branchId, inputId, ...replacement }, readWithdrawResult)
@@ -1537,5 +1578,5 @@ function uploadReason(body: string): string {
     publish(channel)
   }
 
-  return { views, open, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
+  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
 })

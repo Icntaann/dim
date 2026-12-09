@@ -111,6 +111,7 @@ export function CitationSelection({ viewportRef, quote }: {
       setSelection(undefined)
     }
     function up() { dragging = false; update() }
+    function resetDrag() { dragging = false }
     function key(event: KeyboardEvent) {
       if (!button.current || event.defaultPrevented || event.isComposing ||
         (event.target instanceof Element && event.target.closest('dialog, [role="dialog"]'))) return
@@ -120,7 +121,8 @@ export function CitationSelection({ viewportRef, quote }: {
         window.getSelection()?.removeAllRanges()
         setSelection(undefined)
       } else if (event.key === "Tab" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey &&
-        !button.current.disabled && document.activeElement !== button.current) {
+        !button.current.disabled && document.activeElement !== button.current &&
+        !(document.activeElement instanceof Element && document.activeElement.closest('a, button, input, select, textarea, [contenteditable="true"]'))) {
         event.preventDefault()
         button.current.focus({ preventScroll: true })
       }
@@ -129,18 +131,22 @@ export function CitationSelection({ viewportRef, quote }: {
     document.addEventListener("pointerdown", down, true)
     document.addEventListener("pointerup", up, true)
     document.addEventListener("pointercancel", up, true)
+    document.addEventListener("contextmenu", resetDrag, true)
     document.addEventListener("keydown", key, true)
     viewport.addEventListener("scroll", update, true)
     window.addEventListener("resize", update)
+    window.addEventListener("blur", resetDrag)
     return () => {
       cancelAnimationFrame(frame)
       document.removeEventListener("selectionchange", update)
       document.removeEventListener("pointerdown", down, true)
       document.removeEventListener("pointerup", up, true)
       document.removeEventListener("pointercancel", up, true)
+      document.removeEventListener("contextmenu", resetDrag, true)
       document.removeEventListener("keydown", key, true)
       viewport.removeEventListener("scroll", update, true)
       window.removeEventListener("resize", update)
+      window.removeEventListener("blur", resetDrag)
     }
   }, [viewportRef])
 

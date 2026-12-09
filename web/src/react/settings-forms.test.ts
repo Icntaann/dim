@@ -17,6 +17,7 @@ const text = (en: string) => en
 async function mount(element: React.ReactElement) {
   vi.stubGlobal("React", React)
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true)
+  vi.stubGlobal("CSS", { escape: (value: string) => value })
   HTMLElement.prototype.scrollIntoView = () => {}
   const host = document.body.appendChild(document.createElement("div"))
   const root = createRoot(host)
@@ -118,6 +119,39 @@ test("Run now warns about requested full access before dispatching a scheduled t
     await run("Backup")
     expect(call.mock.calls.filter(([method]) => method === "schedule.run_now").map(([, params]) => params))
       .toEqual([{ job_id: "backup" }])
+  } finally {
+    await page.unmount()
+  }
+})
+
+test("switching process isolation from network-allowed to off clears the network flag", async () => {
+  connection.phase = "connected"
+  vi.spyOn(connection, "supports").mockImplementation((method) =>
+    ["permission.rules", "settings.read", "settings.update", "host.execution.backend"].includes(method))
+  const updates: unknown[] = []
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+    if (method === "permission.rules") return read({ revision: "1", commandRules: [] })
+    if (method === "settings.read") return read({ revision: "7", document: { sandbox: true, network: true } })
+    if (method === "host.execution.backend") return read({ available: true })
+    expect(method).toBe("settings.update")
+    updates.push(params)
+    return read({ revision: "8", document: { sandbox: false, network: false } })
+  })
+  vi.spyOn(window, "confirm").mockReturnValue(true)
+  const page = await mount(createElement(PermissionsSettings, { text, onDirty: vi.fn() }))
+  try {
+    const trigger = page.host.querySelector<HTMLButtonElement>('button[aria-label="Isolation mode"]')!
+    await act(async () => trigger.click())
+    const offOption = [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((item) => item.textContent?.includes("Off"))!
+    await act(async () => offOption.click())
+    await act(async () => button(page.host, "Save isolation settings").click())
+    expect(updates).toEqual([{
+      source: "execution",
+      scope: "user",
+      expectedRevision: "7",
+      document: { sandbox: false, network: false },
+    }])
   } finally {
     await page.unmount()
   }

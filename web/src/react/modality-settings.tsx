@@ -1,14 +1,13 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
 import { RefreshCw } from "lucide-react"
-import { useCallback, useEffect, useLayoutEffect, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import { readModalitySnapshot, type ModalitySnapshot } from "../rpc/general-settings"
 import type { ModelId } from "../rpc/protocol"
 import { useModels } from "../stores/models"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
 
-const readPhase = () => connection.phase
 const operationTitles: Record<string, readonly [string, string]> = {
   generate: ["Image generation", "图像生成"],
   edit: ["Image editing", "图像编辑"],
@@ -35,10 +34,7 @@ export function ModalitySettings({ text, onDirty }: {
   const category = snapshot?.categories.find((item) => item.category === "image")
   const disabled = busy || conflict || !connected || !connection.supports("modality.configure")
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   useEffect(() => () => models.clear(), [models])
 
@@ -57,7 +53,10 @@ export function ModalitySettings({ text, onDirty }: {
       if (!connection.supports("modality.capabilities")) throw new Error(text("Modality settings are unavailable on this server.", "当前服务器不支持多模态设置。"))
       const [next] = await Promise.all([
         connection.client.call("modality.capabilities", {}, readModalitySnapshot),
-        models.available ? models.load() : undefined,
+        models.available ? (async () => {
+          await models.load()
+          while (models.next && !models.error) await models.loadMore()
+        })() : undefined,
       ])
       if (!next.categories.some(({ category }) => category === "image")) {
         throw new Error(text("The server reports no image category for Modality.", "服务器未返回多模态的图像类别。"))
@@ -67,7 +66,7 @@ export function ModalitySettings({ text, onDirty }: {
       setConflict(false)
       if (models.error) setError(models.error)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -118,7 +117,7 @@ export function ModalitySettings({ text, onDirty }: {
       setConflict(stale)
       setError(stale
         ? text("Modality defaults changed. Reload before saving again. Your draft is still here.", "多模态默认设置已变更。请重新加载后再保存，当前草稿已保留。")
-        : cause instanceof Error ? cause.message : String(cause))
+        : errorMessage(cause))
     } finally {
       setBusy(false)
     }

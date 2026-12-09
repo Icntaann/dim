@@ -1224,7 +1224,7 @@ test("Escape returns one level through slash commands and their panels", async (
     await key("Escape")
     expect(promptText(field)).toBe("/unknown draft")
     await key("Enter")
-    expect(submit).toHaveBeenCalledWith(view.sessionId, "main", "/unknown draft", expect.anything(), "queue")
+    expect(submit).toHaveBeenCalledWith(view.sessionId, "main", "/unknown draft", expect.anything(), "queue", expect.any(String))
   } finally {
     await act(async () => root.unmount())
     delete chat.views[view.sessionId]

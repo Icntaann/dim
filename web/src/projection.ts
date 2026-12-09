@@ -326,6 +326,10 @@ export class Projection {
           if (this.showedThinking.delete(content.requestId)) this.showedOutput.delete(content.requestId)
         }
         this.endedRequests.add(content.requestId)
+        if (this.endedRequests.size > 512) {
+          const oldest = this.endedRequests.values().next().value
+          if (oldest !== undefined) this.endedRequests.delete(oldest)
+        }
         const incomplete = this.showedOutput.delete(content.requestId)
         this.showedThinking.delete(content.requestId)
         this.closeThinking(content.requestId, event.createAt)
@@ -371,6 +375,13 @@ export class Projection {
         // The marker belongs to this turn only, whatever the outcome.
         const shown = this.shownFailure
         this.shownFailure = undefined
+        if (content.outcome === "failed" || content.outcome === "cancelled") {
+          for (const index of this.tools.values()) {
+            const row = this.rows[index]
+            if (row?.kind === "tool" && row.pending) this.update(index, { pending: false })
+          }
+          this.tools.clear()
+        }
         if (content.outcome === "failed") {
           const error = content.error ?? ""
           if (shown !== error) this.push({ kind: "error", key: `error-${event.sequence}`, text: error })

@@ -3,10 +3,11 @@ import { Check, CircleAlert, Info, X } from "lucide-react"
 import { useCallback, useState } from "react"
 import { useToastStore } from "../stores/toast"
 import { translate } from "./i18n"
-import { useStoreValue } from "./stores"
+import { readLocale, useStoreValue } from "./stores"
 
 /** The tab's transient feedback, drawn above the workspace at its bottom-right corner. */
 export function ToastRegion() {
+  useStoreValue(readLocale)
   const [toasts] = useState(useToastStore)
   const visible = useStoreValue(useCallback(() => toasts.toasts.slice(), [toasts]))
   if (visible.length === 0) return null

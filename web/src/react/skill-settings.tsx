@@ -1,13 +1,10 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
 import { ChevronRight, RefreshCw } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { readSkills, type SkillEntry, type SkillsView } from "../rpc/general-settings"
 import { readAck } from "../rpc/read"
-import { connection, sessions, useStoreValue } from "./stores"
-
-const readPhase = () => connection.phase
-const readWorkspaces = () => sessions.workspaces
+import { connection, errorMessage, readPhase, readWorkspaces, useStoreValue } from "./stores"
 
 export function SkillSettings({ text, detail }: {
   text: (en: string, zh: string) => string
@@ -18,8 +15,11 @@ export function SkillSettings({ text, detail }: {
   const [loaded, setLoaded] = useState<{ cwd: string; catalog: SkillsView }>()
   const [search, setSearch] = useState("")
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<{ message: string; path: string; refresh: boolean }>()
+  const [error, setError] = useState<{ message: string; path: string; action?: "refresh" | SkillEntry }>()
   const [status, setStatus] = useState("")
+  const request = useRef(0)
+  const working = useRef(false)
+  useEffect(() => () => { request.current++ }, [])
   const cwd = loaded?.cwd ?? ""
   const catalog = loaded?.catalog
   const query = search.trim().toLowerCase()
@@ -31,7 +31,9 @@ export function SkillSettings({ text, detail }: {
   const canToggle = connection.supports("skills.set_enabled")
 
   async function load(path = cwd, action?: "refresh" | SkillEntry) {
-    if (disabled) return
+    if (working.current || !connected) return
+    const id = ++request.current
+    working.current = true
     setBusy(true)
     setError(undefined)
     setStatus("")
@@ -43,12 +45,14 @@ export function SkillSettings({ text, detail }: {
         await connection.client.call("skills.set_enabled", { ...scope, id: action.id, enabled: !action.enabled }, readAck)
       }
       const result = await connection.client.call("skills.catalog", scope, readSkills)
+      if (id !== request.current) return
       setLoaded({ cwd: path, catalog: result })
       if (action === "refresh") setStatus(text("Skills reloaded.", "技能已重新加载。"))
     } catch (cause) {
-      setError({ message: cause instanceof Error ? cause.message : String(cause), path, refresh: action === "refresh" })
+      if (id === request.current) setError({ message: errorMessage(cause), path, action })
     } finally {
-      setBusy(false)
+      working.current = false
+      if (id === request.current) setBusy(false)
     }
   }
 
@@ -79,7 +83,7 @@ export function SkillSettings({ text, detail }: {
     {busy && <p role="status" className="rw-muted">{text("Loading skills…", "正在加载技能…")}</p>}
     {error && <div className="rw-settings-card">
       <p className="rw-error" role="alert">{error.message}</p>
-      <Button size="sm" variant="secondary" isDisabled={disabled} onPress={() => void load(error.path, error.refresh ? "refresh" : undefined)}>{text("Retry", "重试")}</Button>
+      <Button size="sm" variant="secondary" isDisabled={disabled} onPress={() => void load(error.path, error.action)}>{text("Retry", "重试")}</Button>
     </div>}
     {status && <p role="status">{status}</p>}
     {catalog?.issues.map(({ path, message }) => <p key={JSON.stringify([path, message])} className="rw-skills-issue">

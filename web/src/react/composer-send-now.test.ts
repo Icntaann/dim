@@ -127,7 +127,7 @@ test("interrupt and send now sends a slash draft as a message and keeps recalled
     expect(withdraw).toHaveBeenCalledExactlyOnceWith("slashes", "main", "held", undefined)
     expect(stop).toHaveBeenCalledExactlyOnceWith("slashes", "main")
     expect(run).not.toHaveBeenCalled()
-    expect(send).toHaveBeenCalledWith("slashes", "main", `${text}\n/usage`, expect.objectContaining({ citations: [citation] }), "queue")
+    expect(send).toHaveBeenCalledWith("slashes", "main", `${text}\n/usage`, expect.objectContaining({ citations: [citation] }), "queue", expect.any(String))
   } finally {
     await act(async () => page.root.unmount())
     page.host.remove()
@@ -175,10 +175,10 @@ test("the send menu dismisses without sending and queues a draft without a dupli
     expect(stop).not.toHaveBeenCalled()
     await act(async () => trigger.click())
     await page.chooseSendAction("Queue")
-    expect(send).toHaveBeenCalledExactlyOnceWith("notices", "main", "follow up", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("notices", "main", "follow up", expect.anything(), "queue", expect.any(String))
     await page.type("another follow up")
     await act(async () => sendButton.click())
-    expect(send).toHaveBeenNthCalledWith(2, "notices", "main", "another follow up", expect.anything(), "steer")
+    expect(send).toHaveBeenNthCalledWith(2, "notices", "main", "another follow up", expect.anything(), "steer", expect.any(String))
     await page.render(sessionOf(view({ running: true, queued: [
       { id: "held", sequence: 1, text: "follow up", user: { content: [] }, content: [{ type: "text", text: "follow up" }] },
     ] }), [], "notices"))

@@ -100,5 +100,12 @@ export const useArchiveStore = defineStore("archive", () => {
     return changeBranches((current) => current.filter((entry) => entry.sessionId !== sessionId || entry.branchId !== branchId))
   }
 
-  return { hidden, hiddenBranches, has, archive, restore, drop, archiveBranch, restoreBranch }
+  function dropBranches(sessionId: string): boolean {
+    return changeBranches((current) => {
+      const next = current.filter((entry) => entry.sessionId !== sessionId)
+      return next.length === current.length ? undefined : next
+    })
+  }
+
+  return { hidden, hiddenBranches, has, archive, restore, drop, archiveBranch, restoreBranch, dropBranches }
 })

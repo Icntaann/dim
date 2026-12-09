@@ -1,7 +1,6 @@
-import { appLocale } from "./i18n"
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { blankMcpDraft, configuration, draftFromEntry, patch, type Draft } from "../features/settings/mcp-form"
 import { RpcError } from "../rpc/client"
 import {
@@ -11,10 +10,8 @@ import {
 import { readAck } from "../rpc/read"
 import { McpEditor } from "./mcp-editor"
 import { McpImport } from "./mcp-import"
-import { connection, sessions, useStoreValue } from "./stores"
+import { connection, errorMessage, readLocale, readOnline, readWorkspaces, useDirtyGuard, useStoreValue } from "./stores"
 
-const readOnline = () => connection.phase === "connected"
-const readWorkspaces = () => sessions.workspaces
 type Entry = Pick<McpEntry, "id" | "source">
 type Editable = { id: string; source: Draft["source"] }
 type Editor = { draft: Draft; baseline: Draft; revision?: string }
@@ -28,6 +25,7 @@ export function McpSettings({ text, detail, onDirty }: {
   onDirty: (dirty: boolean) => void
 }) {
   const online = useStoreValue(readOnline)
+  const locale = useStoreValue(readLocale)
   const workspaces = useStoreValue(readWorkspaces)
   const [loaded, setLoaded] = useState<{ cwd: string; catalog: McpView }>()
   const [editor, setEditor] = useState<Editor>()
@@ -57,10 +55,7 @@ export function McpSettings({ text, detail, onDirty }: {
   const invalid = catalog?.invalid.filter(({ id }) => id.toLowerCase().includes(queryKey)) ?? []
   const target = ({ id, source }: Entry) => ({ ...scope, id, source })
 
-  useLayoutEffect(() => {
-    onDirty(dirty || authDirty || importDirty)
-    return () => onDirty(false)
-  }, [dirty, authDirty, importDirty, onDirty])
+  useDirtyGuard(dirty || authDirty || importDirty, onDirty)
 
   useEffect(() => {
     mounted.current = true
@@ -86,7 +81,7 @@ export function McpSettings({ text, detail, onDirty }: {
       if (code === "mcp_credentials_are_user_scoped") setWithheld(true)
       if (stale) setConflict(true)
       if (stale || code === "mcp_move_partial") await loadCatalog().catch(() => {})
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -126,7 +121,7 @@ export function McpSettings({ text, detail, onDirty }: {
   }
 
   useEffect(() => {
-    if (online && !editor && !authDirty) void load()
+    if (online && !editor && !authDirty && !importDirty) void load()
   }, [online])
 
   function create() {
@@ -285,13 +280,14 @@ export function McpSettings({ text, detail, onDirty }: {
 
   function finishAuth(cancel: boolean) {
     if (!authorization || (!cancel && !callback.trim())) return
+    const trimmed = callback.trim()
+    setCallback("")
     void operate(async () => {
       await connection.client.call(cancel ? "mcp.auth.cancel" : "mcp.auth.complete", {
-        attemptId: authorization.attemptId, ...(!cancel ? { callbackUrl: callback } : {}),
+        attemptId: authorization.attemptId, ...(!cancel ? { callbackUrl: trimmed } : {}),
       }, readAck)
       authRef.current = undefined
       setAuthorization(undefined)
-      setCallback("")
       await loadCatalog()
     })
   }
@@ -381,7 +377,7 @@ export function McpSettings({ text, detail, onDirty }: {
     {authorization && <form className="rw-settings-card rw-settings-fields" autoComplete="off" onSubmit={(event) => { event.preventDefault(); finishAuth(false) }}>
       <h2>{text("Authorize MCP", "授权 MCP")} · {authorization.server}</h2>
       <p>{text("Callback", "回调")} · <code>{authorization.redirectUri}</code></p>
-      <p>{text("Expires", "过期时间")} · {new Date(authorization.expiresAt).toLocaleString(appLocale.value)}</p>
+      <p>{text("Expires", "过期时间")} · {new Date(authorization.expiresAt).toLocaleString(locale)}</p>
       <a className="rw-settings-link" href={authorization.authorizationUrl} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</a>
       <label>{text("Full callback URL", "完整回调 URL")}
         <input type="password" autoComplete="new-password" required value={callback} disabled={busy} onChange={(event) => setCallback(event.target.value)} />

@@ -65,12 +65,19 @@ export class RpcClient {
 
   start(): void {
     this.stopped = false
+    clearTimeout(this.retry)
+    this.retry = undefined
+    if (this.socket !== undefined) return
     this.open()
   }
 
   stop(): void {
     this.stopped = true
+    this.reopenRequested = false
     clearTimeout(this.retry)
+    this.retry = undefined
+    clearInterval(this.heartbeat)
+    this.heartbeat = undefined
     this.socket?.close()
   }
 
@@ -95,7 +102,13 @@ export class RpcClient {
         reject(new Error(`${method} timed out; the outcome is unknown`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
-      socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      try {
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      } catch (error) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(error instanceof Error ? error : new ConnectionLost("Failed to send frame"))
+      }
     }).then(read)
   }
 
@@ -132,13 +145,13 @@ export class RpcClient {
       hello = await this.call("hello", helloParams(true), readHello)
     } catch (error) {
       if (!isHelloInvalidParams(error)) {
-        this.failHandshake(error)
+        this.failHandshake(error, socket)
         return
       }
       try {
         hello = await this.call("hello", helloParams(false), readHello)
       } catch (retry) {
-        this.failHandshake(retry)
+        this.failHandshake(retry, socket)
         return
       }
     }
@@ -155,18 +168,20 @@ export class RpcClient {
     this.connectedOnce = true
     this.attempt = 0
     this.heartbeat = setInterval(() => {
-      this.call("daemon.ping", {}, () => undefined, HEARTBEAT_TIMEOUT_MS).catch(() => this.socket?.close())
+      this.call("daemon.ping", {}, () => undefined, HEARTBEAT_TIMEOUT_MS).catch(() => {
+        if (this.socket === socket) socket?.close()
+      })
     }, HEARTBEAT_INTERVAL_MS)
     this.handlers.phase("connected")
     this.handlers.ready(hello, reconnected)
   }
 
-  private failHandshake(error: unknown): void {
+  private failHandshake(error: unknown, socket?: WebSocket): void {
     if (error instanceof RpcError && error.appError === "protocol_version") {
       this.stopped = true
       this.handlers.phase("version-mismatch")
     }
-    this.socket?.close()
+    if (socket === undefined || this.socket === socket) (socket ?? this.socket)?.close()
   }
 
   /**

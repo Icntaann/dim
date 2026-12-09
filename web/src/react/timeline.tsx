@@ -14,9 +14,9 @@ import { captureCitation, CitationSelection, citationRange } from "./citation-se
 import { Markdown, MarkdownPreview } from "./chat-markdown"
 import type { TaskReference } from "./delegations"
 import { ImagePreview } from "./image-preview"
-import { appLocale, translate } from "./i18n"
+import { translate } from "./i18n"
 import { PlanFailure, usePlanRecoveryUsage } from "./plan-recovery"
-import { useStoreValue } from "./stores"
+import { readLocale, useStoreValue } from "./stores"
 
 const ToolDiff = lazy(() => import("./tool-diff"))
 
@@ -586,18 +586,21 @@ function TurnMinimap({ markers, items, firstVisible, lastVisible, following, jum
     return Math.max(0, Math.min(markers.length - 1, Math.floor((y - top) / height * markers.length)))
   }
 
-  return <nav className="rw-minimap" aria-label={translate("chat.turnNavigation")}
-    ref={(node) => {
-      if (!node) return
-      function wheel(event: WheelEvent) {
-        if (event.ctrlKey || event.deltaY === 0 || !viewport.current) return
-        event.preventDefault()
-        const pixels = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.current.clientHeight : 1
-        viewport.current.scrollTop += event.deltaY * pixels
-      }
-      node.addEventListener("wheel", wheel, { passive: false })
-      return () => node.removeEventListener("wheel", wheel)
-    }}>
+  const nav = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const node = nav.current
+    if (!node) return
+    function wheel(event: WheelEvent) {
+      if (event.ctrlKey || event.deltaY === 0 || !viewport.current) return
+      event.preventDefault()
+      const pixels = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.current.clientHeight : 1
+      viewport.current.scrollTop += event.deltaY * pixels
+    }
+    node.addEventListener("wheel", wheel, { passive: false })
+    return () => node.removeEventListener("wheel", wheel)
+  }, [viewport])
+
+  return <nav className="rw-minimap" aria-label={translate("chat.turnNavigation")} ref={nav}>
     <Button size="sm" variant="ghost" isIconOnly aria-label={translate("chat.previousTurn")} isDisabled={currentTurn === 0}
       onPress={() => jumpTo(currentTurn - 1)}><ChevronUp size={15} /></Button>
     <button type="button" className="rw-minimap-rail" aria-label={target ? label.slice(0, 160) : translate("chat.turnNavigation")}
@@ -818,7 +821,7 @@ function Attachments({ sessionId, images }: { sessionId: string; images: readonl
 }
 
 function MessageTime({ at }: { at: number }) {
-  const locale = useStoreValue(() => appLocale.value)
+  const locale = useStoreValue(readLocale)
   const date = new Date(at)
   const time: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" }
   const day: Intl.DateTimeFormatOptions = date.toDateString() === new Date().toDateString() ? {} : { month: "short", day: "numeric" }
@@ -827,25 +830,29 @@ function MessageTime({ at }: { at: number }) {
   </time>
 }
 
-function UserMessageBody({ row, expanded, toggle, sources, revealCitation }: {
-  row: UserMessage; expanded: boolean; toggle: (open: boolean) => void
+function UserMessageBody({ row, sessionId, expanded, toggle, sources, revealCitation }: {
+  row: UserMessage; sessionId: string; expanded: boolean; toggle: (open: boolean) => void
   sources: ReadonlyMap<string, string>; revealCitation: TimelineHandle["revealCitation"]
 }) {
   const { text, citations } = row
-  const cards = citations?.map(({ sourceId, sourceOffset, start, quoteEnd, end }) => {
-    const selected = citationExcerpt(text.slice(start, quoteEnd))
-    const excerpt = selected.trim().replace(/\s+/g, " ")
-    const comment = text.slice(quoteEnd + citationCommentPrefix.length, end)
-    const card = <div className="rw-sent-citation">
-      {sources.has(sourceId)
-        ? <button type="button" className="rw-sent-citation-card" title={excerpt} dir="auto"
-          aria-label={translate("composer.citationSource", { quote: excerpt })}
-          onClick={() => revealCitation({ id: sourceId, sourceOffset, excerpt: selected })}><span>{excerpt}</span></button>
-        : <div className="rw-sent-citation-card" dir="auto" title={translate("composer.citationUnavailable")}><span>{excerpt}</span></div>}
-      {comment && <div className="rw-sent-citation-comment" dir="auto">{comment}</div>}
-    </div>
-    return { start, end, content: card }
-  })
+  const locale = useStoreValue(readLocale)
+  const cards = useMemo(() => {
+    void locale
+    return citations?.map(({ sourceId, sourceOffset, start, quoteEnd, end }) => {
+      const selected = citationExcerpt(text.slice(start, quoteEnd))
+      const excerpt = selected.trim().replace(/\s+/g, " ")
+      const comment = text.slice(quoteEnd + citationCommentPrefix.length, end)
+      const card = <div className="rw-sent-citation">
+        {sources.has(sourceId)
+          ? <button type="button" className="rw-sent-citation-card" title={excerpt} dir="auto"
+            aria-label={translate("composer.citationSource", { quote: excerpt })}
+            onClick={() => revealCitation({ id: sourceId, sourceOffset, excerpt: selected })}><span>{excerpt}</span></button>
+          : <div className="rw-sent-citation-card" dir="auto" title={translate("composer.citationUnavailable")}><span>{excerpt}</span></div>}
+        {comment && <div className="rw-sent-citation-comment" dir="auto">{comment}</div>}
+      </div>
+      return { start, end, content: card }
+    })
+  }, [text, citations, sources, revealCitation, locale])
   const content = useRef<HTMLDivElement>(null)
   const id = useId()
   const [foldable, setFoldable] = useState(false)
@@ -863,7 +870,7 @@ function UserMessageBody({ row, expanded, toggle, sources, revealCitation }: {
     <div id={id} className="rw-user-body" data-folded={foldable && !expanded || undefined}
       style={expanded ? undefined : { maxHeight: `${collapsedHeight}rem` }}
       onFocusCapture={() => { if (foldable && !expanded) toggle(true) }}>
-      <div ref={content}><Markdown text={text} user embeds={cards} /></div>
+      <div ref={content}><Markdown text={text} sessionId={sessionId} user embeds={cards} /></div>
     </div>
     {foldable && <button className="rw-user-fold" type="button" aria-controls={id} aria-expanded={expanded}
       onClick={() => toggle(!expanded)}>{translate(expanded ? "chat.showLess" : "chat.showFullMessage")}</button>}
@@ -934,17 +941,20 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, rev
   sources: ReadonlyMap<string, string>; revealCitation: TimelineHandle["revealCitation"]
   planUsage?: AccountUsage; readOnly: boolean; replyImages?: readonly ImageBlock[]
 }) {
+  const assistantImages = useMemo(() => row.kind === "assistant" && row.turnEnd !== undefined
+    ? { sessionId, images: replyImages && sessionImages(sessionId, replyImages) }
+    : undefined, [row, sessionId, replyImages])
   switch (row.kind) {
     case "user":
       return <article className="rw-user" aria-label="Your message">
         {row.images && <Attachments sessionId={sessionId} images={row.images} />}
-        {row.text && <UserMessageBody row={row} expanded={expanded} toggle={toggle} sources={sources} revealCitation={revealCitation} />}
+        {row.text && <UserMessageBody row={row} sessionId={sessionId} expanded={expanded} toggle={toggle} sources={sources} revealCitation={revealCitation} />}
         {row.pending === "applied" && <small className="rw-muted">{translate("chat.inputPending")}</small>}
         <MessageControls text={row.text} actions={actions} user={row} origin={{ id: row.inputId }} />
       </article>
     case "assistant": return <article className="rw-assistant" aria-label="Assistant" data-quote-origin={row.streaming ? undefined : row.sourceId}>
-      <Markdown text={row.text} streaming={row.streaming} taskReference={row.streaming ? undefined : actions?.taskReference}
-        replyImages={row.turnEnd === undefined ? undefined : { sessionId, images: replyImages && sessionImages(sessionId, replyImages) }} />
+      <Markdown text={row.text} sessionId={sessionId} streaming={row.streaming} taskReference={row.streaming ? undefined : actions?.taskReference}
+        replyImages={assistantImages} />
       {row.turnEnd !== undefined && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
         origin={row.sourceId ? { id: row.sourceId } : undefined} />}
     </article>
@@ -964,9 +974,9 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, rev
         : name}</p>
     }
     case "line-ended": return <p className="rw-notice">Line ended</p>
-    case "source-message": return <article><small>{row.from}</small><Markdown text={row.body} /></article>
+    case "source-message": return <article><small>{row.from}</small><Markdown text={row.body} sessionId={sessionId} /></article>
     case "source-idle": return <p className="rw-notice">{row.branch} · {row.status}</p>
     case "source-ended": return <p className="rw-notice">{row.branch} ended</p>
-    case "hook-follow-up": return <Markdown text={row.body} />
+    case "hook-follow-up": return <Markdown text={row.body} sessionId={sessionId} />
   }
 }

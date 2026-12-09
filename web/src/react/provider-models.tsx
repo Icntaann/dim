@@ -1,9 +1,9 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import { readManagement, readModelWrite, type ManagementModel, type ManagementProvider, type ModelEntry } from "../rpc/management"
-import { connection } from "./stores"
+import { connection, errorMessage, useDirtyGuard } from "./stores"
 
 type Text = (en: string, zh: string) => string
 type Selection = { provider: ManagementProvider; next: string | null }
@@ -86,10 +86,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   const unavailable = busy || !online
   const can = (method: string) => !unavailable && connection.supports(method)
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   async function load(more = false) {
     if (!online || !connection.supports("provider.management")) return false
@@ -116,7 +113,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
       } else setCatalog({ next: response.next, provider: row })
       return true
     } catch (cause) {
-      if (id === request.current) setError(cause instanceof Error ? cause.message : String(cause))
+      if (id === request.current) setError(errorMessage(cause))
       return false
     } finally {
       if (id === request.current) setIsLoading(false)
@@ -124,16 +121,17 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
   }
 
   useEffect(() => {
-    if (!online || dirty) return
+    if (!online || dirty || editor) return
     const timer = window.setTimeout(() => void load(), query ? 150 : 0)
     return () => {
       clearTimeout(timer)
       request.current++
     }
-  }, [online, query, refreshCount])
+  }, [online, query, refreshCount, editor])
 
   async function openEditor(model?: ManagementModel) {
     if (!provider || provider.version === null || unavailable) return
+    const id = ++request.current
     setBusy(true)
     setError("")
     setSaved("")
@@ -144,6 +142,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
       let original = model
       if (model) {
         const result = await connection.client.call("provider.management", { providerId, modelId: model.model.modelId }, readManagement)
+        if (id !== request.current) return
         const detail = result.providers.find((row) => row.providerId === providerId)
         original = detail?.models?.find((entry) => entry.model.modelId === model.model.modelId)
         if (!detail || !original || detail.version === null) throw new Error(result.errors[0]?.message
@@ -154,9 +153,9 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
       const initial = modelDraft(original, source)
       setEditor({ initial, draft: initial, original, version })
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      if (id === request.current) setError(errorMessage(cause))
     } finally {
-      setBusy(false)
+      if (id === request.current) setBusy(false)
     }
   }
 
@@ -203,7 +202,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
       })
       return true
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
       return false
     }
   }
@@ -212,7 +211,7 @@ export function ProviderModels({ providerId, online, refreshCount, text, onDirty
     const stale = cause instanceof RpcError && cause.appError === "provider_conflict"
     setConflict(stale)
     setError(stale ? text("The provider changed. Reload before saving again. Your draft is still here.", "供应商已更改。请重新加载后再保存，草稿仍在。")
-      : cause instanceof Error ? cause.message : String(cause))
+      : errorMessage(cause))
   }
 
   async function save(event: FormEvent<HTMLFormElement>) {

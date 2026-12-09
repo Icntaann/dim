@@ -12,7 +12,6 @@ import { translate } from "#workspace-i18n"
 export const useConnectionStore = defineStore("connection", () => {
   const phase = ref<ConnectionPhase>("connecting")
   const hello = shallowRef<HelloResult>()
-  const everConnected = ref(false)
 
   const client = new RpcClient({
     phase(next) {
@@ -21,7 +20,6 @@ export const useConnectionStore = defineStore("connection", () => {
     },
     async ready(result, reconnected) {
       hello.value = result
-      everConnected.value = true
       void useExtensionsStore().refresh()
       if (reconnected) await useChatStore().resync()
       void useSessionsStore().refresh()
@@ -42,5 +40,5 @@ export const useConnectionStore = defineStore("connection", () => {
     return hello.value?.features.includes(method) ?? false
   }
 
-  return { phase, hello, everConnected, client, supports }
+  return { phase, hello, client, supports }
 })

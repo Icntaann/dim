@@ -7,17 +7,14 @@ import { readScheduledDelete, readScheduledHistory, readScheduledJob, readSchedu
   type InputMode, type JobInput, type Schedule, type ScheduledJob, type ScheduledRun, type Target } from "../rpc/scheduler"
 import { useUiStore } from "../stores/ui"
 import { browserTimeZone, SchedulePlan, ScheduleSelect, type ScheduleText } from "./schedule-plan"
-import { connection, sessions, useStoreValue } from "./stores"
+import { connection, errorMessage, readOnline, readWorkspaces, sessions, useDirtyGuard, useStoreValue } from "./stores"
 
 export type SchedulePage = { kind: "list" } | { kind: "new" } | { kind: "job"; id: string; edit: boolean }
 const routeBase = "/settings/scheduled"
-const readOnline = () => connection.phase === "connected"
-const readWorkspaces = () => sessions.workspaces
 const readLastCwd = () => sessions.byId.get(useUiStore().lastSessionId ?? "")?.cwd
 const rejectedWrites = ["schedule_conflict", "schedule_invalid", "schedule_not_found", "unknown_method", "service_reloading", "service_unavailable", "invalid_params"]
 const timestamp = (value?: string) => value ? new Date(value).toLocaleString(appLocale.value, { dateStyle: "medium", timeStyle: "short" }) : "—"
 const workspaceOf = (target: Target) => target.kind === "launch" ? target.cwd : ""
-const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
 
 function scheduleLabel(schedule: Schedule, text: ScheduleText) {
   if ("every_minutes" in schedule) return text(schedule.every_minutes === 1 ? "Every minute" : `Every ${schedule.every_minutes} minutes`, `每隔 ${schedule.every_minutes} 分钟`)
@@ -107,14 +104,16 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
     setError("")
     try {
       setJobs(await connection.client.call("schedule.list", {}, readScheduledJobs))
-      if (version === routeVersion.current && runs !== undefined && id) await history(id, 20)
-      if (editing && page.kind !== "new") setEditorVersion((version) => version + 1)
-      setConflict(false)
-      if (manual) setUncertain(false)
+      if (version === routeVersion.current) {
+        if (runs !== undefined && id) await history(id, 20)
+        if (editing && page.kind !== "new") setEditorVersion((current) => current + 1)
+        setConflict(false)
+        if (manual) setUncertain(false)
+      }
     } catch (cause) {
-      setError(errorMessage(cause))
+      if (version === routeVersion.current) setError(errorMessage(cause))
     } finally {
-      setLoading(false)
+      if (version === routeVersion.current) setLoading(false)
     }
   }
 
@@ -252,7 +251,11 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
               { id: "paused", label: text("Paused", "已暂停") }, { id: "invalid", label: text("Invalid schedule", "计划无效") },
             ]} />
           <ScheduleSelect label={text("Workspace", "工作区")} value={filters.workspace || "all"} onChange={(workspace) => setFilters({ ...filters, workspace: workspace === "all" ? "" : workspace })}
-            options={[{ id: "all", label: text("All workspaces", "全部工作区") }, ...targetWorkspaces.map((cwd) => ({ id: cwd, label: cwd }))]} />
+            options={[
+              { id: "all", label: text("All workspaces", "全部工作区") },
+              ...(filters.workspace && !targetWorkspaces.includes(filters.workspace) ? [{ id: filters.workspace, label: filters.workspace }] : []),
+              ...targetWorkspaces.map((cwd) => ({ id: cwd, label: cwd })),
+            ]} />
         </div>
         {filtered?.map((job) => <section className="rw-settings-card" key={job.id}>
           <Button size="sm" variant="tertiary" onPress={() => open(path(jobPath(job.id)))}>{job.name}</Button>
@@ -334,10 +337,7 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
   const promptBytes = new TextEncoder().encode(prompt).length
   const validTarget = target.kind === "launch" ? target.cwd.trim() !== "" && Number.isInteger(target.max_run_minutes)
     && target.max_run_minutes >= 1 && target.max_run_minutes <= 4_294_967_295 : target.session_id.trim() !== ""
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty])
+  useDirtyGuard(dirty, onDirty)
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

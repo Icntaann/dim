@@ -1,11 +1,10 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useEffect, useLayoutEffect, useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { readPlugins, type PluginEntry } from "../rpc/general-settings"
 import { readAck } from "../rpc/read"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readOnline, useDirtyGuard, useStoreValue } from "./stores"
 
-const readOnline = () => connection.phase === "connected"
 const installTimeout = 180_000
 const optionalInstallTimeout = 15 * 60_000
 
@@ -36,10 +35,7 @@ export function PluginSettings({ text, detail, onDirty }: {
   const entries = plugins?.filter(({ name }) => name.toLowerCase().includes(query.trim().toLowerCase()))
   const permitted = (method: string) => online && !busy && connection.supports(method)
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   useEffect(() => setQuery(detail ?? ""), [detail])
 
@@ -58,7 +54,7 @@ export function PluginSettings({ text, detail, onDirty }: {
     try {
       await read()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -93,7 +89,7 @@ export function PluginSettings({ text, detail, onDirty }: {
       setStatus(text("Plugin operation accepted.", "插件操作已接受。"))
       await read()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
+      setError(errorMessage(cause))
     } finally {
       setBusy(false)
     }

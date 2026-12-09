@@ -26,12 +26,16 @@ function localMinute(date: Date) {
 }
 
 function readPlan(initial: Schedule): Plan {
-  const simple = "cron" in initial ? /^(\d{1,2}) (\d{1,2}) \* \* (\*|[0-6](?:,[0-6])*)$/.exec(initial.cron) : null
+  const match = "cron" in initial ? /^(\d{1,2}) (\d{1,2}) \* \* (\*|[0-6](?:,[0-6])*)$/.exec(initial.cron) : null
+  const minute = match ? Number(match[1]) : -1
+  const hour = match ? Number(match[2]) : -1
+  const simple = match && minute >= 0 && minute <= 59 && hour >= 0 && hour <= 23 ? match : null
   const days = simple?.[3] === "*" ? undefined : simple?.[3]?.split(",").map(Number)
+  const atDate = "at" in initial ? new Date(initial.at) : undefined
   return {
     kind: "at" in initial ? "once" : "every_minutes" in initial ? "interval" : days ? "weekly" : simple ? "daily" : "cron",
     time: simple ? `${simple[2]!.padStart(2, "0")}:${simple[1]!.padStart(2, "0")}` : "09:00",
-    once: "at" in initial ? localMinute(new Date(initial.at)) : "",
+    once: atDate && Number.isFinite(atDate.getTime()) ? localMinute(atDate) : "",
     instant: "",
     days: days ?? [1, 2, 3, 4, 5],
     minutes: "every_minutes" in initial ? String(initial.every_minutes) : "60",

@@ -48,5 +48,5 @@ engine under the Web entry's CSP. Test the packaged entry by pointing
 | `src/projection.ts` | Folds history pages, `session.event` and `session.model.progress` into timeline rows (as `crates/dim-cli/src/projection.rs`) |
 | `src/lines.ts` | Folds branch facts into the Session's line tree, line states and cut message counts |
 | `src/stores/` | Connection, session directory, attached sessions and their per-line streams, models, layout, toasts and line tabs |
-| `src/features/` | Shared view helpers and the previous Vue implementation used by compatibility tests |
+| `src/features/` | Shared domain helpers (tool display, quote/recall, MCP form, UI extension context) |
 | `packages/chat-ui/` | Vue chat timeline package (`@dimcode/chat-ui`) with its own desktop contract and publication |

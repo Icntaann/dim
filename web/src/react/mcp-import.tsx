@@ -1,12 +1,12 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useLayoutEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { RpcError } from "../rpc/client"
 import {
   readMcpImportApplied, readMcpImportPreview, readMcpImportSources,
   type McpImportAction, type McpImportPreview, type McpImportResolution, type McpImportSource,
 } from "../rpc/general-settings"
-import { connection } from "./stores"
+import { connection, useDirtyGuard } from "./stores"
 
 type ImportInput = { document: string } | { from: string }
 type ImportSelection = { input: ImportInput; report: McpImportPreview; resolutions: McpImportResolution[]; repair?: { renamed: string[] } }
@@ -31,10 +31,7 @@ export function McpImport({ cwd, text, disabled, permitted, operate, refresh, on
   const dirty = preview !== undefined
   const needsPreview = failure?.kind === "stale" || failure?.kind === "partial"
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   async function readPreview(input: ImportInput, repair?: ImportSelection["repair"]) {
     const report = await connection.client.call("mcp.import.preview", { ...target, ...input }, readMcpImportPreview)
@@ -105,6 +102,9 @@ export function McpImport({ cwd, text, disabled, permitted, operate, refresh, on
         if (!file || !allowed("mcp.import.preview")) return
         void operate(async () => {
           setNotice("")
+          if (file.size > 2 * 1024 * 1024) {
+            throw new Error(text("MCP configuration file exceeds the 2 MiB limit.", "MCP 配置文件超过 2 MiB 大小限制。"))
+          }
           await readPreview({ document: await file.text() })
         })
       }} />

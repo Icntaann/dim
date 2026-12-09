@@ -2,14 +2,14 @@ import { Code, Workflow } from "lucide-react"
 import { renderAsync } from "pele/lazy"
 import { type ReactNode, useEffect, useState } from "react"
 import { ImagePreview } from "./image-preview"
-import { appLocale, translate } from "./i18n"
-import { appearance, useStoreValue } from "./stores"
+import { translate } from "./i18n"
+import { readLocale, readTheme, useStoreValue } from "./stores"
 
 export default function MermaidDiagram({ code, source, title, wrap, copy }: {
   code: string; source: ReactNode; title?: string; wrap: ReactNode; copy: ReactNode
 }) {
-  const theme = useStoreValue(() => appearance.resolvedTheme)
-  useStoreValue(() => appLocale.value)
+  const theme = useStoreValue(readTheme)
+  useStoreValue(readLocale)
   const [showCode, setShowCode] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<{ code: string; theme: string; src: string | null }>()

@@ -1,9 +1,10 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useLayoutEffect, useState, type FormEvent } from "react"
+import { useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import { readManagementProvider, readManagementUpdateSummary, readProbe, type ManagementInfo, type ManagementPage, type ModelEntry } from "../rpc/management"
-import { connection } from "./stores"
+import { connection, errorMessage, useDirtyGuard } from "./stores"
+import { randomId } from "../uuid"
 
 type Header = { name: string; value: string; stored: boolean; remove: boolean }
 type Draft = {
@@ -26,7 +27,7 @@ function fromProvider(provider: ManagementInfo | undefined, drivers: ManagementP
   const driver = current?.driverKind ?? drivers.find(({ driverKind }) => driverKind === "openai-compatible")?.driverKind ?? drivers[0]?.driverKind ?? ""
   const authTypes = drivers.find(({ driverKind }) => driverKind === driver)?.authTypes ?? []
   return {
-    id: provider?.providerId ?? crypto.randomUUID(),
+    id: provider?.providerId ?? randomId(),
     name: provider?.displayName ?? "",
     driver,
     auth: current?.auth.type ?? (authTypes.includes("bearer") ? "bearer" : authTypes[0] ?? ""),
@@ -98,10 +99,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
   const canSave = online && !busy && !conflict && connection.supports(provider ? "provider.update" : "provider.create")
     && (provider ? provider.actions.includes("update") && dirty : !!draft.auth && !!draft.driver)
   const usesStoredKeyAtNewUrl = provider?.connection?.credentialConfigured && draft.baseUrl !== initial.baseUrl && !credential(draft)
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   function edit(changes: Partial<Draft>) {
     setDraft((current) => ({ ...current, ...changes }))
@@ -117,7 +115,18 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canSave || !confirmEndpoint()) return
+    if (!canSave) return
+    const activeHeaders = draft.headers.filter(({ remove, stored, value }) => !remove && (stored || value !== "" || !provider))
+    const headerNames = activeHeaders.map(({ name }) => name.trim())
+    if (headerNames.some((name) => name === "") || new Set(headerNames).size !== headerNames.length) {
+      setError(text("Custom header names must be nonempty and unique.", "自定义请求头名称不能为空且必须唯一。"))
+      return
+    }
+    if (draft.auth === "aws_bedrock" && !draft.clearKey && (draft.accessKey || draft.key || draft.sessionToken) && (!draft.accessKey.trim() || !draft.key.trim())) {
+      setError(text("AWS credentials require both an access key ID and a secret access key.", "AWS 凭据必须同时填写访问密钥 ID 和密钥。"))
+      return
+    }
+    if (!confirmEndpoint()) return
     setBusy(true)
     setError("")
     try {
@@ -135,7 +144,7 @@ export function ProviderConnection({ provider, drivers, online, text, onDirty, o
       const stale = cause instanceof RpcError && cause.appError === "provider_conflict"
       setConflict(stale)
       setError(stale ? text("Provider changed. Reload before saving again. Your draft is still here.", "供应商已更改。请重新加载后再保存，当前草稿已保留。")
-        : cause instanceof Error ? cause.message : String(cause))
+        : errorMessage(cause))
     } finally {
       setBusy(false)
     }

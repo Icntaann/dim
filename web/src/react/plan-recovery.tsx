@@ -4,8 +4,8 @@ import { failureDetails } from "../failures"
 import type { TimelineRow } from "../projection"
 import { readManagementPage, readUsage, type AccountUsage } from "../rpc/management"
 import type { ProviderPresentation } from "../rpc/protocol"
-import { appLocale, translate } from "./i18n"
-import { connection, useStoreValue } from "./stores"
+import { translate } from "./i18n"
+import { connection, readLocale, useStoreValue } from "./stores"
 
 const copy = {
   quota_exhausted: ["Plan credits used up", "额度已用完", "Buy a top-up or upgrade your plan to continue.", "购买加油包或升级套餐后重试。"],
@@ -17,8 +17,6 @@ const copy = {
   feature_exhausted: ["Feature quota used up", "功能额度已用完", "Wait for the next reset or buy more quota.", "等待下次重置或购买增量包后重试。"],
   feature_quota_exhausted: ["Feature quota used up", "功能额度已用完", "Wait for the next reset or buy more quota.", "等待下次重置或购买增量包后重试。"],
 } as const
-
-const readLanguage = () => appLocale.value
 
 export function usePlanRecoveryUsage(rows: readonly TimelineRow[], enabled: boolean) {
   const [usage, setUsage] = useState<AccountUsage>()
@@ -50,7 +48,7 @@ export function usePlanRecoveryUsage(rows: readonly TimelineRow[], enabled: bool
 export function PlanFailure({ row, presentation, usage, readOnly }: {
   row: Extract<TimelineRow, { kind: "error" }>; presentation: ProviderPresentation; usage?: AccountUsage; readOnly: boolean
 }) {
-  const locale = useStoreValue(readLanguage)
+  const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const reason = presentation.reason
   const wording = Object.hasOwn(copy, reason) ? copy[reason as keyof typeof copy] : undefined

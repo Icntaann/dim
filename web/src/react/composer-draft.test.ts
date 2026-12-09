@@ -5,7 +5,7 @@ import type { BranchView, SessionView } from "../stores/chat"
 import { useToastStore } from "../stores/toast"
 import { Composer } from "./composer"
 import { pastePrompt, promptText } from "./prompt-field.test-support"
-import { chat } from "./stores"
+import { chat, connection } from "./stores"
 import { ToastRegion } from "./toast-region"
 
 vi.hoisted(() => vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} })))
@@ -55,7 +55,7 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     const queue = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Queue")!
     await act(async () => queue.click())
     expect(actions.newSession).not.toHaveBeenCalled()
-    expect(send).toHaveBeenCalledExactlyOnceWith("queue", "main", "/", expect.anything(), "queue")
+    expect(send).toHaveBeenCalledExactlyOnceWith("queue", "main", "/", expect.anything(), "queue", expect.any(String))
     await act(async () => accept())
     send.mockClear()
     session.running = false
@@ -100,7 +100,8 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     await submit()
     const attachments = expect.objectContaining({ images: [image], pastes: [paste], restored: [expect.objectContaining({ image: recalled, at: 6 })] })
     const body = "queued\nread [@notes.md](/work/notes.md) "
-    expect(send).toHaveBeenCalledWith("first", "main", body, attachments, "queue")
+    expect(send).toHaveBeenCalledWith("first", "main", body, attachments, "queue", expect.any(String))
+    const submissionId = send.mock.calls[0]?.[5]
     await show("second")
     expect(promptText(field())).toBe("second session draft")
     await show("first")
@@ -112,7 +113,7 @@ test("leaving and reopening a conversation keeps its complete draft until its ow
     expect(field().getAttribute("contenteditable")).toBe("true")
     expect(host.querySelectorAll(".rw-files li")).toHaveLength(3)
     await submit()
-    expect(send).toHaveBeenNthCalledWith(2, "first", "main", body, attachments, "queue")
+    expect(send).toHaveBeenNthCalledWith(2, "first", "main", body, attachments, "queue", submissionId)
     await show("first", "side")
     await act(async () => accept())
     expect(promptText(field())).toBe("side draft")
@@ -165,6 +166,49 @@ test("an operation failure stays in the toast stack until dismissed without chan
   } finally {
     await act(async () => root.unmount())
     host.remove()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
+})
+
+test("paste uploads are reused only across retries of the same submission and cleared on success", async () => {
+  let uploads = 0
+  class FakeXhr {
+    status = 200
+    responseText = ""
+    timeout = 0
+    upload: { onprogress?: (event: ProgressEvent) => void } = {}
+    onload?: () => void
+    onerror?: () => void
+    ontimeout?: () => void
+    onabort?: () => void
+    open() {}
+    send() {
+      uploads++
+      this.responseText = JSON.stringify({ path: `/tmp/paste-${uploads}.txt`, attachmentId: `file-${uploads}`, bytes: 12 })
+      this.onload?.()
+    }
+  }
+  vi.stubGlobal("XMLHttpRequest", FakeXhr)
+  let attempt = 0
+  vi.spyOn(connection.client, "call").mockImplementation(async (method, _params, read) => {
+    expect(method).toBe("session.submit")
+    attempt++
+    if (attempt === 1) throw new Error("network interrupted")
+    return read({ event: { id: `evt-${attempt}`, sequence: attempt, create_at: attempt, type: "user_input", name: "submit", data: {} } })
+  })
+  try {
+    const paste = "long paste body"
+    await expect(chat.submit("paste-retry", "main", "", { images: [], pastes: [paste] }, "queue", "sub-1")).rejects.toThrow("network interrupted")
+    expect(uploads).toBe(1)
+
+    await expect(chat.submit("paste-retry", "main", "", { images: [], pastes: [paste] }, "queue", "sub-1")).resolves.toBe("evt-2")
+    expect(uploads).toBe(1)
+
+    await expect(chat.submit("paste-retry", "main", "", { images: [], pastes: [paste] }, "queue", "sub-2")).resolves.toBe("evt-3")
+    expect(uploads).toBe(2)
+  } finally {
+    chat.forget("paste-retry")
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   }

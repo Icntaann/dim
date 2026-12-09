@@ -14,10 +14,18 @@ export type Draft = {
   literalSlash: boolean
   busy: boolean
   uploadProgress?: number
+  submissionId?: string
 }
 
-export const emptyDraft: Draft = { draft: "", files: [], pastes: [], restored: [], mentions: [], quotes: undefined, literalSlash: false, busy: false }
+export const emptyDraft: Draft = { draft: "", files: [], pastes: [], restored: [], mentions: [], quotes: undefined, literalSlash: false, busy: false, submissionId: undefined }
 const drafts = shallowReactive(new Map<string, Draft>())
+
+export function forgetSessionDrafts(sessionId: string): void {
+  const prefix = `${JSON.stringify([sessionId, ""])}`.slice(0, -3)
+  for (const key of drafts.keys()) {
+    if (key.startsWith(prefix)) drafts.delete(key)
+  }
+}
 
 export function useComposerDraft(sessionId: string, branchId: string) {
   const store = useMemo(() => {
@@ -27,7 +35,9 @@ export function useComposerDraft(sessionId: string, branchId: string) {
       read,
       subscribe: (notify: () => void) => watch(read, notify),
       write(change: Partial<Draft>) {
-        const next = { ...read(), ...change }
+        const contentChanged = "draft" in change || "files" in change || "pastes" in change
+          || "restored" in change || "mentions" in change || "quotes" in change
+        const next = { ...read(), ...change, ...(contentChanged && !("submissionId" in change) ? { submissionId: undefined } : {}) }
         if (next.busy || next.draft || next.files.length || next.pastes.length || next.restored.length) drafts.set(key, next)
         else drafts.delete(key)
       },

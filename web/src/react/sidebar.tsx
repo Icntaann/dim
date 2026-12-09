@@ -5,16 +5,13 @@ import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { LineView } from "../lines"
 import type { ConnectionPhase } from "../rpc/client"
-import { useArchiveStore } from "../stores/archive"
 import type { Workspace } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
-import { useStoreValue } from "./stores"
+import { readHiddenBranches, useStoreValue } from "./stores"
 import { translate } from "./i18n"
 
 const ui = useUiStore()
-const archive = useArchiveStore()
 const readSort = () => ui.sidebarSortBy
-const readHiddenBranches = () => archive.hiddenBranches
 
 export function titleFor(session: SessionSummary | undefined, fallback?: string): string {
   return session?.title ?? session?.preview ?? fallback ?? translate("sidebar.untitledSession")
@@ -53,11 +50,12 @@ type SessionDirectoryProps = DirectoryBranches & {
   openArchive: () => void
   openSettings: () => void
   settingsLabel: string
+  activeSurface?: boolean
 }
 
 type DirectoryRow = { session: SessionSummary; directory?: BranchDirectory; branches: LineView[] }
 
-export function SessionDirectory({ workspaces, active, phase, loaded, error, query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive, openSettings, settingsLabel, ...branchProps }: SessionDirectoryProps) {
+export function SessionDirectory({ workspaces, active, phase, loaded, error, query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive, openSettings, settingsLabel, activeSurface = true, ...branchProps }: SessionDirectoryProps) {
   const sort = useStoreValue(readSort)
   const hiddenBranches = useStoreValue(readHiddenBranches)
   const list = useRef<HTMLElement>(null)
@@ -132,7 +130,7 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
       {error && <p className="rw-error" role="alert">{error}</p>}
       {loaded && visible.length === 0 && <p className="rw-directory-empty">{translate(search || runningOnly ? "sidebar.noMatches" : "sidebar.noWorkspaces")}</p>}
       {visible.map(({ workspace, rows }) => <SessionGroup key={workspace.cwd} workspace={workspace} rows={rows} active={active}
-        filtered={search !== "" || runningOnly} phase={phase} {...branchProps}
+        filtered={search !== "" || runningOnly} phase={phase} activeSurface={activeSurface} {...branchProps}
         select={select} newSession={newSession} archiveSession={archiveSession} />)}
     </nav>
     <footer className="rw-directory-footer">
@@ -149,12 +147,13 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
 const initialRows = 5
 const additionalRows = 20
 
-function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessions, toggleSession, loadBranches, loadForkMarker, loadBranchPurpose, activeBranch, openBranch, archiveBranch, forkedSessions, branchErrors, select, newSession, archiveSession }: DirectoryBranches & {
+function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface, collapsedSessions, toggleSession, loadBranches, loadForkMarker, loadBranchPurpose, activeBranch, openBranch, archiveBranch, forkedSessions, branchErrors, select, newSession, archiveSession }: DirectoryBranches & {
   workspace: Workspace
   rows: DirectoryRow[]
   active: string | undefined
   filtered: boolean
   phase: ConnectionPhase
+  activeSurface: boolean
   select: (id: string) => void
   newSession: (cwd: string) => void
   archiveSession: (id: string) => void
@@ -166,9 +165,21 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
   const visible = filtered ? rows : rows.slice(0, limit)
   const hasMore = visible.length < rows.length
   const activeWork = !open && rows.some(({ session, branches }) => session.running || branches.some((line) => line.state.kind === "working"))
+  const fetchSignature = activeSurface && open && phase === "connected"
+    ? visible.map(({ session: { sessionId }, directory, branches }) => {
+      const missingBranches = directory === undefined && !branchErrors.has(sessionId) ? "b" : ""
+      const checkFork = directory !== undefined ? "f" : ""
+      const missingPurposes = filtered || !collapsedSessions.has(sessionId)
+        ? branches.filter(({ id, purpose, state }) => id !== ROOT_BRANCH_ID && !purpose && state.kind !== "creation-failed").map(({ id }) => id).join(",")
+        : ""
+      return `${sessionId}:${missingBranches}${checkFork}:${missingPurposes}`
+    }).join("|")
+    : ""
+  const latestVisible = useRef(visible)
+  latestVisible.current = visible
   useEffect(() => {
-    if (!open || phase !== "connected") return
-    for (const { session: { sessionId }, directory, branches } of visible) {
+    if (!fetchSignature) return
+    for (const { session: { sessionId }, directory, branches } of latestVisible.current) {
       if (directory === undefined && !branchErrors.has(sessionId)) loadBranches(sessionId)
       if (directory !== undefined) loadForkMarker(sessionId)
       if (filtered || !collapsedSessions.has(sessionId)) {
@@ -177,7 +188,7 @@ function SessionGroup({ workspace, rows, active, filtered, phase, collapsedSessi
         }
       }
     }
-  }, [open, phase, visible, branchErrors, loadBranches, loadForkMarker, filtered, collapsedSessions, loadBranchPurpose])
+  }, [fetchSignature, branchErrors, loadBranches, loadForkMarker, filtered, collapsedSessions, loadBranchPurpose])
   return <section className="rw-directory-group" aria-label={workspace.name}>
     <div className="rw-group-heading">
       <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={filtered || undefined} title={workspace.cwd}

@@ -1,19 +1,19 @@
 import { Button, Drawer, ListBox, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, ArrowUp, ArrowUpLeft, Check, ChevronDown, ChevronRight, FileText, Folder, GitBranch, Menu, PanelLeftClose, PanelRight, Paperclip, Search, SquarePen, X } from "lucide-react"
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react"
-import { appLocale, translate } from "./i18n"
+import { translate } from "./i18n"
 import { dimMarkPath } from "../components/brand-mark"
 import homeIcon from "../components/home-icon.png"
 import { useNewSessionModel } from "../features/chat/new-session-model"
 import { linkMentions, type FileMention } from "../mentions"
 import { readSkills } from "../rpc/general-settings"
-import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
+import { ROOT_BRANCH_ID } from "../rpc/protocol"
 import { SKILL_TOKEN_PREFIX } from "../skill-token"
-import { useArchiveStore } from "../stores/archive"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
 import { groupWorkspaces, workspaceName } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
+import { randomId } from "../uuid"
 import { AccountSettings } from "./account-settings"
 import { AgentSettings } from "./agent-settings"
 import { AppearanceSettings } from "./appearance-settings"
@@ -30,7 +30,7 @@ import { ModalitySettings } from "./modality-settings"
 import { PermissionsSettings } from "./permissions-settings"
 import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
-import { chat, connection, sessions, useStoreValue } from "./stores"
+import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
 import { Lines } from "../lines"
 import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
@@ -38,19 +38,15 @@ import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline, type TimelineHandle } from "./timeline"
 
-const archive = useArchiveStore()
 const ui = useUiStore()
 const readSessions = () => sessions.summaries.filter((session) => !archive.hidden.includes(session.sessionId)).map((session) => ({ ...session }))
-const readPhase = () => connection.phase
 const readAttachedBranches = () => new Map<string, BranchDirectory>(Object.values(chat.views).flatMap((view) =>
   view.status === "ready" ? [[view.sessionId, { lines: view.lines, defaultBranchId: view.defaultBranchId }]] : []))
-const readLocale = () => appLocale.value
 const readDirectoryError = () => sessions.error
 const readDirectorySettled = () => sessions.loaded || sessions.error !== ""
 const readSidebarCollapsed = () => ui.sidebarCollapsed
 const readExtensionSelection = () => ui.detailOpen ? ui.extension : undefined
 const readDetailWidth = () => ui.detailWidth
-const readHiddenBranches = () => archive.hiddenBranches
 const SIDEBAR_READ_CONCURRENCY = 4
 
 const settingsPages = [
@@ -123,7 +119,7 @@ export function WorkspaceApp() {
   const settingsIndex = route.kind === "settings" && route.page === "index"
   const settingsPage = route.kind === "settings" ? (route.page === "index" ? "appearance" : route.page) : undefined
   const settingsDirty = useRef(false)
-  const lastPathState = useRef<unknown>(null)
+  const lastPathState = useRef<unknown>(history.state)
   const markSettingsDirty = useCallback((dirty: boolean) => { settingsDirty.current = dirty }, [])
   const confirmDiscard = useCallback(() => !settingsDirty.current || window.confirm(locale === "zh-CN"
     ? "放弃未保存的设置？" : "Discard unsaved settings?"), [locale])
@@ -181,6 +177,7 @@ export function WorkspaceApp() {
       }
       settingsDirty.current = false
       lastPath.current = location.pathname + location.search
+      lastPathState.current = history.state
       const next = currentRoute()
       if (next.kind === "settings") {
         settingsReturn.current = workspaceReturnPath()
@@ -231,6 +228,7 @@ export function WorkspaceApp() {
 
   useEffect(() => {
     if (phase !== "connected") return
+    checkedForkMarkers.current.clear()
     setDiscoveredBranches((previous) => previous.size ? new Map() : previous)
     setBranchErrors((previous) => previous.size ? new Map() : previous)
     setBranchPurposes((previous) => previous.size ? new Map() : previous)
@@ -275,7 +273,7 @@ export function WorkspaceApp() {
     select(sessionId, false, undefined, branchId)
   }
 
-  async function readSidebar<T>(read: () => Promise<T>): Promise<T> {
+  const readSidebar = useCallback(async <T,>(read: () => Promise<T>): Promise<T> => {
     const reads = sidebarReads.current
     if (reads.active === SIDEBAR_READ_CONCURRENCY) await new Promise<void>(resolve => reads.waiting.push(resolve))
     else reads.active++
@@ -286,10 +284,15 @@ export function WorkspaceApp() {
       if (next === undefined) reads.active--
       else next()
     }
-  }
+  }, [])
 
-  async function discoverBranches(id: string) {
-    if (loadingBranches.current.has(id) || attachedBranches.has(id)) return
+  const attachedBranchesRef = useRef(attachedBranches)
+  attachedBranchesRef.current = attachedBranches
+  const branchPurposesRef = useRef(branchPurposes)
+  branchPurposesRef.current = branchPurposes
+
+  const discoverBranches = useCallback(async (id: string) => {
+    if (loadingBranches.current.has(id) || attachedBranchesRef.current.has(id)) return
     loadingBranches.current.add(id)
     setBranchErrors((previous) => {
       if (!previous.has(id)) return previous
@@ -303,14 +306,14 @@ export function WorkspaceApp() {
       lines.directory(branches)
       setDiscoveredBranches((previous) => new Map(previous).set(id, { lines: lines.views(), defaultBranchId }))
     } catch (cause) {
-      setBranchErrors((previous) => new Map(previous).set(id, cause instanceof Error ? cause.message : String(cause)))
+      setBranchErrors((previous) => new Map(previous).set(id, errorMessage(cause)))
     } finally {
       loadingBranches.current.delete(id)
     }
-  }
+  }, [readSidebar])
 
-  async function loadBranchPurpose(sessionId: string, branchId: string) {
-    if (!connection.supports("session.branch.get") || branchPurposes.get(sessionId)?.has(branchId)) return
+  const loadBranchPurpose = useCallback(async (sessionId: string, branchId: string) => {
+    if (!connection.supports("session.branch.get") || branchPurposesRef.current.get(sessionId)?.has(branchId)) return
     const key = JSON.stringify([sessionId, branchId])
     if (loadingBranchPurposes.current.has(key)) return
     loadingBranchPurposes.current.add(key)
@@ -321,9 +324,9 @@ export function WorkspaceApp() {
     } finally {
       loadingBranchPurposes.current.delete(key)
     }
-  }
+  }, [readSidebar])
 
-  async function loadForkMarker(sessionId: string) {
+  const loadForkMarker = useCallback(async (sessionId: string) => {
     if (!connection.supports("session.history.display.tail") || checkedForkMarkers.current.has(sessionId)) return
     checkedForkMarkers.current.add(sessionId)
     try {
@@ -334,9 +337,13 @@ export function WorkspaceApp() {
         setForkedSessions((previous) => new Set(previous).add(sessionId))
       }
     } catch {
-      // The marker is optional sidebar decoration; history failures must not block navigation.
+      checkedForkMarkers.current.delete(sessionId)
     }
-  }
+  }, [readSidebar])
+
+  const loadBranches = useCallback((id: string) => {
+    if (connection.phase === "connected" && connection.supports("session.branches")) void discoverBranches(id)
+  }, [discoverBranches])
 
   function archiveSession(id: string) {
     if (!archive.archive(id)) {
@@ -433,7 +440,7 @@ export function WorkspaceApp() {
         return next
       })
     },
-    loadBranches: (id: string) => { if (phase === "connected" && connection.supports("session.branches")) void discoverBranches(id) },
+    loadBranches,
     openBranch,
     archiveBranch: (sessionId: string, branchId: string, title: string) => {
       setArchiveError(archive.archiveBranch({ sessionId, branchId, title }) ? "" : translate("sidebar.branchArchiveFailed"))
@@ -442,6 +449,8 @@ export function WorkspaceApp() {
   return (
     <div className="rw-app" data-settings={settingsOpen} data-sidebar-collapsed={collapsed} style={{ "--rw-sidebar-width": `${sidebarWidth}px` } as CSSProperties}
       onKeyDown={(event) => {
+        if (event.defaultPrevented) return
+        if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return
         if (!settingsOpen && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "b") {
           event.preventDefault()
           if (matchMedia("(max-width: 719px)").matches) setDrawer((open) => !open)
@@ -454,7 +463,7 @@ export function WorkspaceApp() {
           <button type="button" className="rw-sidebar-icon" aria-label="Hide workspace sidebar" onClick={() => { ui.sidebarCollapsed = true }}><PanelLeftClose size={16} aria-hidden="true" /></button>
           {newSessionButton}
         </div>
-        <SessionDirectory {...directoryProps} />
+        <SessionDirectory {...directoryProps} activeSurface={!settingsOpen && !collapsed && !compactSettings} />
         <div className="rw-sidebar-resize" role="separator" tabIndex={0} aria-label="Resize workspace sidebar" aria-orientation="vertical"
           aria-valuemin={200} aria-valuemax={400} aria-valuenow={sidebarWidth}
           onKeyDown={(event) => {
@@ -485,7 +494,7 @@ export function WorkspaceApp() {
                     <button type="button" className="rw-sidebar-icon" aria-label="Close workspace sidebar" onClick={() => setDrawer(false)}><X size={16} aria-hidden="true" /></button>
                     {newSessionButton}
                   </header>
-                  <SessionDirectory {...directoryProps} />
+                  <SessionDirectory {...directoryProps} activeSurface={!settingsOpen && drawer} />
                 </Drawer.Dialog>
               </Drawer.Content>
             </Drawer.Backdrop>
@@ -617,6 +626,9 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const showExtension = active && selected !== undefined && !readOnly
+  useEffect(() => {
+    if (showExtension) ui.detailSessionId = id
+  }, [showExtension, id])
   const extension = directory?.extensions.find(({ pluginName }) => pluginName === selected?.pluginName)
   const panel = extension?.panels.find(({ id }) => id === selected?.panelId)
   const center = branch ?? view?.defaultBranchId ?? ROOT_BRANCH_ID
@@ -1028,7 +1040,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
     setError("")
     try {
       const id = created?.id ?? await sessions.create(directory, modelChoice.override)
-      const submissionId = created?.text === text && created.files === files ? created.submissionId : crypto.randomUUID()
+      const submissionId = created?.text === text && created.files === files ? created.submissionId : randomId()
       setCreated({ id, text, files, submissionId })
       await chat.submit(id, ROOT_BRANCH_ID, text, files.length ? {
         images: files.filter(file => file.type.startsWith("image/")),
@@ -1061,7 +1073,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
         aria-activedescendant={palette.open ? palette.activeOption : fileOptionsOpen ? mentions.activeId : undefined}
         value={draft} rows={4} readOnly={busy}
         onFocus={(event) => { setFocused(true); updateSelection(event.currentTarget) }}
-        onBlur={() => { setFocused(false); palette.update(); mentions.blur() }}
+        onBlur={() => { setFocused(false); setComposing(false); palette.update(); mentions.blur() }}
         onSelect={(event) => updateSelection(event.currentTarget)}
         onChange={(event) => { setDraft(event.currentTarget.value); updateSelection(event.currentTarget) }}
         onCompositionStart={() => setComposing(true)}

@@ -205,7 +205,8 @@ export function readMcpTest(value: unknown): McpProbe {
 export function readMcpAuthStart(value: unknown): { attemptId: string; authorizationUrl: string; redirectUri: string; expiresAt: number } {
   const source = object(value)
   const authorizationUrl = string(source.authorizationUrl)
-  const url = new URL(authorizationUrl)
+  let url: URL
+  try { url = new URL(authorizationUrl) } catch { throw new ProtocolError("Invalid MCP authorization URL") }
   if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) throw new ProtocolError("Invalid MCP authorization URL")
   return { attemptId: string(source.attemptId), authorizationUrl, redirectUri: string(source.redirectUri), expiresAt: number(source.expiresAt) }
 }

@@ -1,7 +1,7 @@
 import { appLocale } from "./i18n"
 import { Button, Modal, buttonVariants } from "@heroui/react"
 import { ArrowUpRight, CalendarDays, Check, CircleAlert, Copy, ExternalLink, Gift, Globe, RefreshCw, RotateCcw, ShoppingCart } from "lucide-react"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { copyText } from "../clipboard"
 import { dimMarkPath } from "../components/brand-mark"
 import {
@@ -10,15 +10,14 @@ import {
 } from "../rpc/management"
 import { readAck } from "../rpc/read"
 import { ProviderAuth } from "./provider-auth"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readOnline, useDirtyGuard, useStoreValue } from "./stores"
+import { randomId } from "../uuid"
 
-const readOnline = () => connection.phase === "connected"
 const providerErrorId = "dimcode-api-oauth"
 type Text = (en: string, zh: string) => string
 type ResetKind = keyof NonNullable<AccountUsage["resets"]>
 type Reset = { providerId: string; subscriptionId: number; resetType: "window" | "monthly_full"; idempotencyKey: string }
 type Meter = { id: string; label: string; used?: number; total?: number; remaining?: number; unlimited?: boolean; expires?: string; unit?: string }
-const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
 const day = 86_400_000
 
 function formatDate(value?: string, rolling = false) {
@@ -82,10 +81,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
   const signedIn = provider?.account?.state.authenticated === true
   const permitted = (method: string) => online && !busy && !loading && connection.supports(method)
 
-  useLayoutEffect(() => {
-    onDirty(authDirty || pendingReset !== undefined)
-    return () => onDirty(false)
-  }, [authDirty, pendingReset, onDirty])
+  useDirtyGuard(authDirty || pendingReset !== undefined, onDirty)
 
   async function load() {
     if (!online || !connection.supports("provider.management.list")) return false
@@ -195,7 +191,7 @@ export function AccountSettings({ text, onDirty }: { text: Text; onDirty: (dirty
     const resetType = kind === "window" ? "window" : "monthly_full"
     const subscriptionId = usage?.subscriptionId
     if (!provider || subscriptionId === undefined || !permitted("account.apply_reset") || (pendingReset && pendingReset.resetType !== resetType)) return
-    const reset = pendingReset ?? { providerId: provider.providerId, subscriptionId, resetType, idempotencyKey: crypto.randomUUID() }
+    const reset = pendingReset ?? { providerId: provider.providerId, subscriptionId, resetType, idempotencyKey: randomId() }
     setPendingReset(reset)
     closeResetDialog()
     setBusy(true)

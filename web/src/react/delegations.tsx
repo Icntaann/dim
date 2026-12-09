@@ -1,15 +1,13 @@
 import { Button, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } from "lucide-react"
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
 import type { SessionView } from "../stores/chat"
 import { useToastStore } from "../stores/toast"
-import { appLocale } from "./i18n"
-import { connection, sessions, useStoreValue } from "./stores"
+import { connection, errorMessage, readLocale, readReminders, sessions, useMediaQuery, useStoreValue } from "./stores"
 
-const readLocale = () => appLocale.value
 const readSummaries = () => sessions.summaries
 const labels = {
   en: {
@@ -88,7 +86,8 @@ function DelegationPanel({ label, closeLabel, open, change, trigger, children }:
   label: string; closeLabel: string; open: boolean; change: (open: boolean) => void
   trigger: ReactNode; children: ReactNode
 }) {
-  if (matchMedia("(max-width: 719px)").matches) return <Modal isOpen={open} onOpenChange={change}>
+  const compact = useMediaQuery("(max-width: 719px)")
+  if (compact) return <Modal isOpen={open} onOpenChange={change}>
     {trigger}
     <Modal.Backdrop>
       <Modal.Container placement="bottom">
@@ -113,12 +112,19 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const text = locale === "zh-CN" ? labels.zh : labels.en
   const subagents = session?.methods.includes("session.collaboration.pending") && session.methods.includes("session.collaboration.finished")
   const background = session?.methods.includes("session.exec.pending") && session.methods.includes("session.exec.finished")
-  const reminders = useStoreValue(() => connection.supports("schedule.list"))
+  const reminders = useStoreValue(readReminders)
   const [agents, setAgents] = useState<Task[]>()
   const [commands, setCommands] = useState<Task[]>()
   const [jobs, setJobs] = useState<ScheduledJob[]>([])
   const [retry, setRetry] = useState(0)
   const [panel, setPanel] = useState<{ area: Area; task?: Task }>()
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const retryLabel = useRef(text.retry)
+  retryLabel.current = text.retry
   const historyHeading = useId()
   const scheduleResults = [session, ...Object.values(session?.branches ?? {})].map((branch) => {
     const rows = branch?.rows ?? []
@@ -136,6 +142,7 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     const timer = window.setTimeout(() => {
       const directory = connection.client.call("session.branches", { sessionId }, readBranches)
       const isCancelled = () => cancelled
+      let reportedDirectoryError = false
       const load = (inventory: Promise<Inventory<Delegation | BackgroundTask>>, set: (value: Task[]) => void) => {
         void inventory.then(({ tasks, errors }) => {
           if (cancelled) return
@@ -144,7 +151,10 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
         }, (cause: unknown) => {
           if (!cancelled) {
             set([])
-            report(cause)
+            if (!reportedDirectoryError) {
+              reportedDirectoryError = true
+              report(cause)
+            }
           }
         })
       }
@@ -168,8 +178,8 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   }, [sessionId, active, connected, reminders, session?.status, scheduleResults, retry])
 
   function report(cause: unknown) {
-    useToastStore().push({ tone: "danger", title: cause instanceof Error ? cause.message : String(cause), persistent: true,
-      action: { label: text.retry, run: () => setRetry((value) => value + 1) } })
+    useToastStore().push({ tone: "danger", title: errorMessage(cause), persistent: true,
+      action: { label: retryLabel.current, run: () => { if (mounted.current) setRetry((value) => value + 1) } } })
   }
 
   const tasks = useMemo(() => [...(subagents ? agents ?? [] : []), ...(background ? commands ?? [] : [])], [subagents, agents, background, commands])

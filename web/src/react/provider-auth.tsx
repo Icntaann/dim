@@ -1,13 +1,11 @@
-import { appLocale } from "./i18n"
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { copyText } from "../clipboard"
 import { readAccountDescriptors, readLoginAttempt, readLoginStatus, type LoginAttempt, type ManagementInfo } from "../rpc/management"
 import { readAck } from "../rpc/read"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readLocale, readOnline, useDirtyGuard, useStoreValue } from "./stores"
 
-const readOnline = () => connection.phase === "connected"
 const regions = ["https://dimagent.cn", "https://dimagent.com"]
 type ActiveAttempt = LoginAttempt & { mode: "browser" | "device" }
 type Text = (en: string, zh: string) => string
@@ -19,6 +17,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
   onDirty: (dirty: boolean) => void
 }) {
   const online = useStoreValue(readOnline)
+  const locale = useStoreValue(readLocale)
   const { namespace, loginMethods } = provider.account
   const managed = namespace === "account"
   const providerId = provider.providerId
@@ -42,10 +41,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
   const completeMethod = `${namespace}.login.browser.complete`
   const dirty = Boolean(attempt || email || callback)
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   function cancelRequest(current: LoginAttempt) {
     return connection.client.call(`${namespace}.login.cancel`, { ...target, attemptId: current.attemptId }, readAck)
@@ -81,15 +77,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
         const status = await connection.client.call(`${namespace}.login.status`, { ...target, attemptId: attempt.attemptId }, readLoginStatus)
         if (!active || attemptRef.current !== attempt) return
         if (status === "pending") {
-          if (Date.now() >= attempt.expiresAt) {
-            attemptRef.current = undefined
-            setAttempt(undefined)
-            setCallback("")
-            setError(text("Sign-in attempt expired.", "登录尝试已过期。"))
-            void cancelRequest(attempt).catch(() => {})
-          } else {
-            timer = window.setTimeout(() => void poll(), 1500)
-          }
+          timer = window.setTimeout(() => void poll(), 1500)
           return
         }
         attemptRef.current = undefined
@@ -134,6 +122,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
     try {
       if (attempt) {
         await connection.client.call(completeMethod, { ...target, attemptId: attempt.attemptId, callbackUrl: callback.trim() }, readAck)
+        if (mounted.current) setCallback("")
       } else {
         const result = await connection.client.call(beginMethod, {
           ...target,
@@ -147,12 +136,12 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
         }
         attemptRef.current = next
         setAttempt(next)
+        setCallback("")
       }
     } catch (cause) {
-      if (mounted.current) setError(cause instanceof Error ? cause.message : String(cause))
+      if (mounted.current) setError(errorMessage(cause))
     } finally {
       if (mounted.current) {
-        setCallback("")
         setBusy(false)
       }
     }
@@ -207,7 +196,7 @@ export function ProviderAuth({ provider, text, onFinished, onDirty }: {
     </> : <>
       <p role="status">{text("Waiting for authorization…", "等待授权…")}</p>
       {attempt.userCode && <code>{attempt.userCode}</code>}
-      <p>{text("Expires", "过期时间")} · {new Date(attempt.expiresAt).toLocaleTimeString(appLocale.value)}</p>
+      <p>{text("Expires", "过期时间")} · {new Date(attempt.expiresAt).toLocaleTimeString(locale)}</p>
       {url && <div className="rw-setting-options">
         <a className="rw-settings-link" href={url} target="_blank" rel="noopener noreferrer">{text("Open authorization page", "打开授权页面")}</a>
         <Button size="sm" type="button" variant="secondary" onPress={async () => {

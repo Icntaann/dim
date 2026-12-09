@@ -1,15 +1,14 @@
 import { FieldSelect } from "./field-select"
 import { Button } from "@heroui/react"
 import { Plus, Trash2 } from "lucide-react"
-import { useEffect, useLayoutEffect, useState, type FormEvent } from "react"
+import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
   readExecutionSettings, readRevision, readRules, readSandboxBackend,
   type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend,
 } from "../rpc/general-settings"
-import { connection, useStoreValue } from "./stores"
+import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
 
-const readPhase = () => connection.phase
 type Isolation = Pick<ExecutionSettings, "sandbox" | "network">
 
 function sameRule(a: CommandRule, b: CommandRule) {
@@ -41,10 +40,7 @@ export function PermissionsSettings({ text, onDirty }: {
   const isolationDirty = execution !== undefined && (isolation.sandbox !== execution.sandbox || isolation.network !== execution.network)
   const dirty = rulesDirty || isolationDirty
 
-  useLayoutEffect(() => {
-    onDirty(dirty)
-    return () => onDirty(false)
-  }, [dirty, onDirty])
+  useDirtyGuard(dirty, onDirty)
 
   async function load() {
     if (disabled) return
@@ -66,7 +62,7 @@ export function PermissionsSettings({ text, onDirty }: {
       setRules(rulesResult.value.commandRules)
       setRulesConflict(false)
     } else {
-      setError(rulesResult.reason instanceof Error ? rulesResult.reason.message : String(rulesResult.reason))
+      setError(errorMessage(rulesResult.reason))
     }
     if (executionResult.status === "fulfilled") {
       setExecution(executionResult.value)
@@ -77,7 +73,7 @@ export function PermissionsSettings({ text, onDirty }: {
     else setBackend(undefined)
     const isolationFailure = executionResult.status === "rejected" ? executionResult : backendResult
     if (isolationFailure.status === "rejected") {
-      setIsolationError(isolationFailure.reason instanceof Error ? isolationFailure.reason.message : String(isolationFailure.reason))
+      setIsolationError(errorMessage(isolationFailure.reason))
     }
     setBusy(false)
   }
@@ -115,7 +111,7 @@ export function PermissionsSettings({ text, onDirty }: {
       const conflict = cause instanceof RpcError && cause.appError === "permission_rules_conflict"
       setRulesConflict(conflict)
       setError(conflict ? text("Command rules changed. Reload before saving again. Your draft is still here.", "命令规则已变更。请重新加载后再保存，当前草稿已保留。")
-        : cause instanceof Error ? cause.message : String(cause))
+        : errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -142,7 +138,7 @@ export function PermissionsSettings({ text, onDirty }: {
       const conflict = cause instanceof RpcError && cause.appError === "settings_conflict"
       setIsolationConflict(conflict)
       setIsolationError(conflict ? text("Process isolation settings changed. Reload before saving again. Your draft is still here.", "进程隔离设置已变更。请重新加载后再保存，当前草稿已保留。")
-        : cause instanceof Error ? cause.message : String(cause))
+        : errorMessage(cause))
     } finally {
       setBusy(false)
     }
@@ -174,7 +170,7 @@ export function PermissionsSettings({ text, onDirty }: {
         <FieldSelect label={text("Isolation mode", "隔离模式")} value={mode} disabled={disabled || !canSetIsolation}
           onChange={(selectedValue) => {
             const value = selectedValue
-            setIsolation((current) => ({ sandbox: value !== "off", network: value === "off" ? current.network : value === "network" }))
+            setIsolation({ sandbox: value !== "off", network: value === "network" })
             setStatus("")
           }} options={[
             { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
