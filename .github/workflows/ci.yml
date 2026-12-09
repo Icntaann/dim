@@ -318,6 +318,16 @@ jobs:
           DIM_TEST_TIMEOUT_MS: "900000"
         run: |
           set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Multiple runner installations can share one physical Mac. Serialize
+            # this timing-sensitive suite without cancelling any main-branch run.
+            lock=/tmp/dim-ci-workspace-tests.lock
+            if ! shlock -f "$lock" -p $$; then
+              echo "Waiting for the other macOS runner to finish workspace tests"
+              until shlock -f "$lock" -p $$; do sleep 2; done
+            fi
+            trap 'rm -f "$lock"' EXIT
+          fi
           echo "Workspace tests: DIM_TEST_JOBS=${{ steps.concurrency.outputs.jobs }} --test-threads=${{ steps.concurrency.outputs.threads }}"
           DIM_TEST_JOBS='${{ steps.concurrency.outputs.jobs }}' node scripts/run-rust-test.mjs target/test-artifacts.jsonl --workspace "--test-threads=${{ steps.concurrency.outputs.threads }}"
           cargo test --workspace --doc --locked ${{ needs.changes.outputs.eval == 'true' && '--features xtask/eval-tests' || '' }}
