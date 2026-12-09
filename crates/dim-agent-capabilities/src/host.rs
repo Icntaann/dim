@@ -1326,6 +1326,70 @@ impl SessionFiles {
         }
         Ok(())
     }
+
+    pub async fn validate_images(
+        files: Option<&Self>,
+        session: &str,
+        blocks: &[ContentBlock],
+        cancel: &CancellationToken,
+    ) -> Result<(), AgentError> {
+        const MAX_IMAGES: usize = 20;
+        let count = blocks
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image { .. }))
+            .count();
+        if count > MAX_IMAGES {
+            return Err(AgentError::InvalidInput(
+                "At most 20 images may be submitted".into(),
+            ));
+        }
+        let mut images = Vec::with_capacity(count);
+        for block in blocks {
+            let ContentBlock::Image { source } = block else {
+                continue;
+            };
+            if source.source_type != ImageSourceType::File {
+                return Err(AgentError::InvalidInput(
+                    "Import images before submitting their file references".into(),
+                ));
+            }
+            let file_id = source
+                .file_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| AgentError::InvalidInput("Image file id is missing".into()))?;
+            if source.data.is_some() || source.url.is_some() {
+                return Err(AgentError::InvalidInput(
+                    "A file image carries only a file reference".into(),
+                ));
+            }
+            let files = files.ok_or_else(|| {
+                AgentError::InvalidInput("Session file service is unavailable".into())
+            })?;
+            let bytes = files
+                .0
+                .size(session.into(), file_id, cancel.clone())
+                .await
+                .map_err(|error| match error.code {
+                    SessionFileErrorCode::Cancelled => AgentError::Cancelled(error.message),
+                    SessionFileErrorCode::NodeUnavailable | SessionFileErrorCode::Storage => {
+                        AgentError::Storage(error.message)
+                    }
+                    _ => AgentError::InvalidInput(error.message),
+                })?;
+            images.push((source.media_type.as_str(), bytes));
+        }
+        crate::images::RequestImageBudget::new(None)
+            .check_submission(
+                &images,
+                crate::images::ImageDestination {
+                    protocol: None,
+                    preset: None,
+                },
+            )
+            .map_err(|error| AgentError::InvalidInput(error.to_string()))?;
+        Ok(())
+    }
 }
 
 pub struct IdentityContext;
