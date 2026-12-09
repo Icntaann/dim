@@ -5550,6 +5550,7 @@ impl App {
 
     fn refresh_tool_origins(&mut self) {
         let choices = self.tool_choices.get(&self.tool_scope());
+        let tool_detail = self.shown_tool_detail();
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -5578,7 +5579,7 @@ impl App {
                 != group.known_origins
             {
                 *group = if self.fullscreen {
-                    project_fullscreen_group(&rows, self.shown_tool_detail(), choices)
+                    project_fullscreen_group(&rows, tool_detail, choices)
                 } else {
                     project_group(&rows, group.detail)
                 };
@@ -7619,6 +7620,7 @@ impl App {
             .iter()
             .find(|row| self.panel_thought_key(row) == key)
             .expect("validated thought");
+        let shown_thinking = self.shown_thinking_detail();
         let choices = self
             .thinking_choices
             .entry((snapshot.session_id.clone(), side.id.clone()))
@@ -7626,7 +7628,7 @@ impl App {
         let expanded = choices
             .get(&row.row_id)
             .copied()
-            .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
+            .unwrap_or(shown_thinking == Detail::Expanded);
         choices.insert(row.row_id.clone(), !body && !expanded);
         self.thinking_gesture += 1;
         true
@@ -8899,11 +8901,12 @@ impl App {
             let header = row == start;
             let source_id = source_id.to_owned();
             let scope = self.tool_scope();
+            let shown_thinking = self.shown_thinking_detail();
             let choices = self.thinking_choices.entry(scope).or_default();
             let expanded = choices
                 .get(&source_id)
                 .copied()
-                .unwrap_or(self.shown_thinking_detail() == Detail::Expanded);
+                .unwrap_or(shown_thinking == Detail::Expanded);
             if !header && !expanded {
                 return false;
             }

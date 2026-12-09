@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::model::view::{MemberCard, MemberConversationState, MemberTarget, TaskKind, ViewRow};
+use crate::model::view::{
+    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ViewRow,
+};
 use crate::ui::i18n::{t, tf};
 use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_width};
 use crate::ui::theme::Palette;
@@ -1200,9 +1202,9 @@ fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
     let paths = explore_file_paths(members);
     let bases: Vec<&str> = paths.iter().map(|path| base_name(path)).collect();
     let mut names: Vec<String> = Vec::new();
-    for path in paths {
-        let base = base_name(&path);
-        let name = if bases.iter().filter(|seen| *seen == base).count() > 1 {
+    for path in &paths {
+        let base = base_name(path);
+        let name = if bases.iter().filter(|seen| **seen == base).count() > 1 {
             let parent = path.trim_end_matches('/').rsplit('/').nth(1).unwrap_or("");
             if parent.is_empty() {
                 base.to_owned()
@@ -2274,7 +2276,7 @@ fn lay_out_group(
     let lines = group.lines();
     let mut rows = Vec::new();
     let mut starts = Vec::with_capacity(lines.len());
-    for (at, line) in lines.iter().enumerate() {
+    for line in lines {
         starts.push(rows.len());
         let disclosure = line
             .disclosure
