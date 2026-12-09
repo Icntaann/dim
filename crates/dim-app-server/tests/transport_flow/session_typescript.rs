@@ -2967,7 +2967,7 @@ async fn node_session_typescript_call_channel_checks_the_call_and_the_connection
             json!({"sessionId": session}),
         )
         .await;
-    assert_eq!(bad["result"]["code"], "bad-value", "{bad}");
+    assert_eq!(bad["result"]["code"], "bad-argument", "{bad}");
     assert!(
         bad["result"]["message"]
             .as_str()
@@ -3091,6 +3091,13 @@ async fn node_session_typescript_closed_connection_does_not_hide_an_undeclared_n
             )
             .await,
     );
+    let open = creator
+        .rpc(
+            "session.typescript.channel_state",
+            json!({"sessionId": session}),
+        )
+        .await;
+    assert_eq!(open["result"]["closed"], 0, "{open}");
     drop(client);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {

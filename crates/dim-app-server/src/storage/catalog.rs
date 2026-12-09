@@ -1035,7 +1035,7 @@ mod tests {
 
     async fn wait_until_disconnected(hub: &ConnectionHub) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while hub.entry_count(Entry::Bare) > 0 {
+        while hub.counts(Entry::Bare) > 0 {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the disconnected client's connection is still open"

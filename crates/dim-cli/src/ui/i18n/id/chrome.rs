@@ -860,11 +860,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc kembali · ↑↓ PgUp PgDn gulir · Home/End lompat"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "Hanya teks email · pilihan tujuan tidak mengubah ZIP yang disimpan"
-        }
-        "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
-        "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",
         "[x] Include chat context (redacted)" => "[x] Sertakan konteks obrolan (disamarkan)",
         "[x] Include chat context (not redacted)" => {
             "[x] Sertakan konteks obrolan (tidak disamarkan)"
@@ -876,8 +871,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[ ] Omit error codes" => "[ ] Tanpa kode galat",
         "[x] Omit correlation IDs" => "[x] Tanpa ID korelasi",
         "[ ] Omit correlation IDs" => "[ ] Tanpa ID korelasi",
-        "Save the report ZIP locally" => "Simpan ZIP laporan secara lokal",
-        "Open an email draft (saves the ZIP first)" => "Buka draf email (ZIP disimpan lebih dulu)",
+        "Save report ZIP locally" => "Simpan ZIP lokal",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "Berisi versi aplikasi, info sistem, diagnostik sesi, dan aktivitas terbaru jika tersedia."
         }
@@ -947,6 +941,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "Segarkan rencana laporan",
         "Report ready" => "Laporan siap",
         "Create an error report" => "Buat laporan error",
+        "More options…" => "Opsi lainnya…",
+        "Collapse extra options" => "Tutup opsi lainnya",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] Nilai sensitif telah disamarkan (matikan untuk menyimpan original demi evaluasi)"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] Tidak disamarkan — original disimpan untuk evaluasi"
+        }
+        "Save ZIP + email draft" => "Simpan ZIP + draf email",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "Nilai sensitif otomatis disamarkan; laporan dibuat di komputer Anda dan tidak ada yang dikirim sampai Anda membagikannya."
+        }
+        "The email draft is for investigating this issue only." => {
+            "Draf email hanya untuk menganalisis masalah ini."
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "Penyamaran mati — original disimpan untuk evaluasi; tidak ada yang dikirim sampai Anda membagikannya."
+        }
         "Create a session report" => "Buat laporan sesi",
         "Resetting {field}; the old text is kept in {path}" => {
             "Mengatur ulang {field}; teks lama disimpan di {path}"
@@ -994,20 +1006,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "Email tidak tersedia tanpa pratinjau rencana dan ZIP yang cocok."
         }
-        "(o) Investigation only" => "(o) Hanya investigasi",
-        "( ) Investigation only" => "( ) Hanya investigasi",
-        "(o) Allow team-internal regression testing" => {
-            "(o) Izinkan pengujian regresi internal tim"
-        }
-        "( ) Allow team-internal regression testing" => {
-            "( ) Izinkan pengujian regresi internal tim"
-        }
         "Preview report files" => "Pratinjau file laporan",
         "Email is for investigating this report only, not regression testing." => {
             "Email hanya untuk menyelidiki laporan ini, bukan pengujian regresi."
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "ZIP ini boleh dipakai untuk pengujian regresi internal tim. ZIP ini tidak akan diberikan kepada penyedia eksternal, digunakan untuk pelatihan, atau dipublikasikan."
         }
         "Open email draft" => "Buka draf email",
         "Email details" => "Detail email",
