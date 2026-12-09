@@ -7903,7 +7903,7 @@ fn an_exec_approval_leads_with_the_sanitized_title() {
             "terminal escapes are stripped: {screen}"
         );
         terminal.write(b"n");
-        terminal.until("approval finished");
+        terminal.until_visible("approval finished");
         home.kill(&terminal);
         terminal.wait();
         daemon.join().unwrap();
