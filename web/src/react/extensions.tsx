@@ -1,5 +1,5 @@
 import { Button, Popover } from "@heroui/react"
-import { Puzzle, X } from "lucide-react"
+import { ChevronRight, Puzzle, X } from "lucide-react"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { watch } from "@vue/reactivity"
 import type { ExtensionDirectory, PanelActivity, PanelDeclaration, PanelEnvironment, PanelModule } from "../../../npm/ui"
@@ -26,6 +26,7 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
 }) {
   const locale = useStoreValue(readLocale)
   const labels = messages[locale === "zh-CN" ? "zh-CN" : "en"]
+  const plugins = locale === "zh-CN" ? "插件" : "Plugins"
   const [open, setOpen] = useState(false)
   const [revision, setRevision] = useState(0)
   const [read, setRead] = useState<{ methods?: string[]; error?: string }>()
@@ -57,10 +58,10 @@ export function ExtensionMenu({ sessionId, directory, directoryError, connected,
     }}>
       <Button ref={trigger} className="rw-extension-trigger" size="sm" variant="tertiary"
         isDisabled={!connected || (!panels.length && !errors.length && !directoryError)}>
-        <Puzzle size={15} aria-hidden="true" /> {labels.extensions}
+        <Puzzle size={15} aria-hidden="true" /> <span>{plugins}</span> <ChevronRight size={14} aria-hidden="true" />
       </Button>
       <Popover.Content placement="bottom end" className="rw-extension-options">
-        <Popover.Dialog aria-label={labels.extensions}>
+        <Popover.Dialog aria-label={plugins}>
           {panels.map(({ extension, panel }) => {
             const reason = !connected ? labels.disconnected
               : panel.methods.length > 0 && read?.methods === undefined ? read?.error || labels.checking

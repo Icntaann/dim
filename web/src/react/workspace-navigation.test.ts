@@ -6,6 +6,7 @@ import { RpcError } from "../rpc/client"
 import type { SessionSummary } from "../rpc/protocol"
 import { useArchiveStore } from "../stores/archive"
 import type { SessionView } from "../stores/chat"
+import { useExtensionsStore } from "../stores/extensions"
 import { WorkspaceApp } from "./workspace"
 import { pastePrompt, promptText } from "./prompt-field.test-support"
 import { chat, connection, sessions } from "./stores"
@@ -891,7 +892,7 @@ test("a direct untitled member link uses its latest active task title until a se
   }
 })
 
-test("live work has its own chips, then settles into history while reminders stay separate", async () => {
+test("overview groups tasks by type without moving live chips or reminders", async () => {
   const id = "task-overview"
   const session = readySession(id)
   session.methods = ["session.exec.pending", "session.exec.finished", "session.collaboration.pending", "session.collaboration.finished"]
@@ -904,6 +905,10 @@ test("live work has its own chips, then settles into history while reminders sta
   archive.archiveBranch({ sessionId: id, branchId: "archived", title: "Archived branch" })
   chat.views[id] = session
   sessions.summaries = [{ ...summary(id), title: "Task overview" }]
+  const extensions = useExtensionsStore()
+  extensions.directory = { revision: 1, errors: [], extensions: [{ pluginName: "example", generation: "test", panels: [
+    { id: "notes", title: { default: "Notes" }, entry: "notes.js", placement: "side", requires: [], methods: [] },
+  ] }] }
   vi.spyOn(sessions, "refresh").mockResolvedValue()
   vi.spyOn(chat, "open").mockImplementation(() => {})
   vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
@@ -936,17 +941,18 @@ test("live work has its own chips, then settles into history while reminders sta
   try {
     await withSettings(`/chat/${id}`, async host => {
       const panel = (label: string) => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${label}"]`)
-      const details = () => host.querySelector<HTMLElement>('aside[aria-label="Session details"]')
-      const shortcuts = () => details()!.querySelectorAll<HTMLElement>("section")[0]!
-      const delegationHistory = () => [...details()!.querySelectorAll<HTMLElement>("section")].find(
-        section => section.querySelector("h2")?.textContent === "Delegation history")!
+      const details = () => host.querySelector<HTMLElement>('aside[aria-label="Overview"]')!
+      const shortcuts = () => details().querySelector<HTMLElement>("section")!
       const waitForInventory = (reads: number) => act(async () => {
         await vi.waitFor(() => expect(call.mock.calls.filter(([method]) => method === "session.exec.finished")).toHaveLength(reads))
       })
       await waitForInventory(2)
       const dock = () => host.querySelector<HTMLElement>(".rw-composer-chips")!
-      expect(dock().textContent).toBe("Subagents1Background tasks1Scheduled reminders1")
-      expect(host.querySelector('button[aria-label="Session details"]')).toBeNull()
+      expect(dock().textContent).toBe("Subagents1Background Tasks1Scheduled reminders1")
+      expect(host.querySelector('button[aria-label="Overview"]')).toBeNull()
+      expect(details().querySelector("h2")?.textContent).toBe("Overview")
+      expect(details().textContent).toMatch(/Plugins.*Subagents\s*1.*Background Tasks\s*1/)
+      expect(details().textContent).not.toMatch(/Check imports|Review cache|Send report/)
       expect(shortcuts().querySelector("h2")?.textContent).toBe("Branches")
       expect(shortcuts().querySelector('[aria-current="page"]')?.textContent).toBe("Root branch")
       expect(shortcuts().textContent).not.toContain("Archived branch")
@@ -956,30 +962,37 @@ test("live work has its own chips, then settles into history while reminders sta
       expect(chat.views[id]?.defaultBranchId).toBe("main")
       await press(shortcuts(), "Root branch")
       expect(location.search).toBe("?branch=main")
-      expect(delegationHistory().textContent).toContain("No recent delegations.")
-      await press(dock(), "Background tasks1")
-      const task = [...panel("Background tasks")!.querySelectorAll("button")].find(button => button.textContent === "Check importsReview branchRunning")
+      await press(dock(), "Background Tasks1")
+      const task = [...panel("Background Tasks")!.querySelectorAll("button")].find(button => button.textContent === "Check importsReview branchRunning")
       expect(task).toBeDefined()
       await act(async () => task!.click())
-      expect(panel("Background tasks")?.textContent).toContain("npm test")
+      expect(panel("Background Tasks")?.textContent).toContain("npm test")
       settled = true
       await act(async () => { chat.views[id] = { ...session, delegationRevision: 1 } })
       await waitForInventory(4)
       expect(dock().textContent).toBe("Subagents1Scheduled reminders1")
       const taskDialog = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find(dialog =>
         dialog.querySelector("h2")?.textContent === "Check imports")
-      const history = delegationHistory()
-      expect(history.textContent).toContain("Check imports")
-      expect(history.textContent).not.toMatch(/Import check failed|Review cache|Send report/)
+      expect(details().textContent).not.toMatch(/Check imports|Import check failed|Review cache|Send report/)
       expect(shortcuts().querySelector("h2")?.textContent).toBe("Branches")
       expect(taskDialog()?.textContent).toContain("Import check failed")
       const closeTask = () => act(async () => taskDialog()!.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click())
       await closeTask()
       expect(taskDialog()).toBeUndefined()
-      expect(delegationHistory()).toBe(history)
-      await press(history, "Check importsReview branchFailed")
+      await press(details(), "Background Tasks 1")
+      const group = () => document.querySelector<HTMLElement>(".rw-history-task-dialog")!
+      expect(group().querySelector("h2")?.textContent).toBe("Background Tasks")
+      expect(group().textContent).not.toContain("Review cache")
+      await press(group(), "Check importsReview branchFailed")
       expect(taskDialog()?.textContent).toContain("Import check failed")
+      await press(group(), "Back")
+      expect(group().querySelector("h2")?.textContent).toBe("Background Tasks")
+      await press(group(), "Check importsReview branchFailed")
       await closeTask()
+      await press(details(), "Subagents 1")
+      expect(group().textContent).toContain("Review cache")
+      expect(group().textContent).not.toContain("Check imports")
+      await act(async () => group().querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click())
       await press(dock(), "Scheduled reminders1")
       const reminders = panel("Scheduled reminders")!
       expect(reminders.textContent).toContain("Send report")
@@ -988,6 +1001,7 @@ test("live work has its own chips, then settles into history while reminders sta
       expect(location.pathname).toBe("/settings/scheduled/report")
     })
   } finally {
+    extensions.clear()
     archive.restoreBranch(id, "archived")
     delete chat.views[id]
     sessions.summaries = []

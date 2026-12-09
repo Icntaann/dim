@@ -623,6 +623,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const selected = useStoreValue(readExtensionSelection)
   const width = useStoreValue(readDetailWidth)
   const extensionTrigger = useRef<HTMLButtonElement>(null)
+  const overviewTrigger = useRef<HTMLButtonElement>(null)
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const showExtension = active && selected !== undefined && !readOnly
@@ -672,9 +673,9 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const visibleLines = view?.lines.filter(({ id: branchId }) => branchId === ROOT_BRANCH_ID || !hiddenBranches.some((entry) =>
     entry.sessionId === id && entry.branchId === branchId)) ?? []
   const hasBranches = visibleLines.some(({ id }) => id !== ROOT_BRANCH_ID)
-  const hasDetails = hasBranches || delegations.history !== undefined
+  const hasDetails = hasBranches || hasExtensions || delegations.overview !== undefined
   const showDetails = hasDetails && !showExtension
-  const detailsLabel = text("Session details", "会话详情")
+  const detailsLabel = text("Overview", "概览")
   const details = <>
     {hasBranches && <section className="rw-details-section" aria-labelledby={branchHeading}>
       <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
@@ -688,13 +689,26 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
         </button>
       </li>)}</ul>
     </section>}
-    {delegations.history}
+    {hasExtensions && <div className="rw-overview-plugins">
+      <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
+        select={(value) => {
+          setSheet(false)
+          ui.extension = value
+          ui.detailSessionId = id
+          ui.detailOpen = true
+          ui.detailFocused = true
+        }} />
+    </div>}
+    {delegations.overview}
   </>
   return <div ref={sessionPane} className="rw-session" data-active={active} data-extension={showExtension} inert={!active}
     style={showExtension ? { "--rw-extension-width": `${width}px` } as CSSProperties : undefined}>
     {view !== undefined && view.status !== "closed"
       ? <>
-          {showDetails && !compactDetails && <aside className="rw-session-details" aria-label={detailsLabel}>{details}</aside>}
+          {showDetails && !compactDetails && <aside className="rw-session-details" aria-label={detailsLabel}>
+            <h2 className="rw-overview-heading">{detailsLabel}</h2>
+            {details}
+          </aside>}
           <div className="rw-conversation">
             <header className="rw-session-heading">
               {centerName && (parentBranch != null ? <a className="rw-centered-line" href={sessionPath(id, parentBranch)}
@@ -704,7 +718,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                   openBranch(parentBranch)
                 }}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span> <ArrowUpLeft size={13} aria-hidden="true" /></a>
                 : <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>)}
-              {(parent || readOnly || hasExtensions || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
+              {(parent || readOnly || sessionDirectoryError || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
                 {sessionDirectoryError && <span className="rw-extension-error">
@@ -712,15 +726,8 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
                   <Button size="sm" variant="tertiary" isDisabled={!connected}
                     onPress={() => { void sessions.refresh() }}>{text("Retry session directory", "重试加载会话目录")}</Button>
                 </span>}
-                {hasExtensions && <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
-                  select={(value) => {
-                    ui.extension = value
-                    ui.detailSessionId = id
-                    ui.detailOpen = true
-                    ui.detailFocused = true
-                  }} />}
                 {compactDetails && showDetails && <Modal isOpen={active && sheet} onOpenChange={setSheet}>
-                  <Button size="sm" variant="tertiary" isIconOnly aria-label={detailsLabel}><PanelRight size={16} aria-hidden="true" /></Button>
+                  <Button ref={overviewTrigger} size="sm" variant="tertiary" isIconOnly aria-label={detailsLabel}><PanelRight size={16} aria-hidden="true" /></Button>
                   <Modal.Backdrop>
                     <Modal.Container placement="bottom">
                       <Modal.Dialog className="rw-session-details-sheet" aria-label={detailsLabel}>
@@ -753,12 +760,12 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
               </div>)}
             </div>
           </div>
-          {delegations.historyDialog}
+          {delegations.dialog}
           {showExtension && <aside className="rw-workspace-extension" aria-label="Session extension">
             <ExtensionPanel sessionId={id} branchId={center}
               extension={extension} panel={panel} connected={connected} close={() => {
                 ui.closeDetail()
-                requestAnimationFrame(() => extensionTrigger.current?.focus())
+                requestAnimationFrame(() => (overviewTrigger.current ?? extensionTrigger.current)?.focus())
               }} />
           </aside>}
         </>

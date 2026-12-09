@@ -1,6 +1,6 @@
 import { Button, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } from "lucide-react"
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
@@ -11,14 +11,14 @@ import { connection, errorMessage, readLocale, readReminders, sessions, useMedia
 const readSummaries = () => sessions.summaries
 const labels = {
   en: {
-    history: "Delegation history", empty: "No recent delegations.",
+    empty: "No tasks yet.",
     loading: "Loading delegations…", retry: "Retry", back: "Back", close: "Close",
-    task: "Delegated task", member: "Open member conversation", subagents: "Subagents", background: "Background tasks",
+    task: "Delegated task", member: "Open member conversation", subagents: "Subagents", background: "Background Tasks",
     reminders: "Scheduled reminders", enabled: "Enabled", invalid: "Invalid schedule",
     starting: "Starting", running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled",
   },
   zh: {
-    history: "委派历史", empty: "暂无近期结束的委派。",
+    empty: "暂无任务。",
     loading: "正在加载委派任务…", retry: "重试", back: "返回", close: "关闭",
     task: "委派任务", member: "打开成员会话", subagents: "子代理", background: "后台任务",
     reminders: "定时提醒", enabled: "已启用", invalid: "计划无效",
@@ -66,7 +66,8 @@ export function readDelegationInventory(sessionId: string, cancelled: () => bool
     cancelled, "session.collaboration", readPendingDelegations, readFinishedDelegations)
 }
 
-type Area = "history" | "subagents" | "background" | "reminders"
+type TaskGroup = "subagents" | "background"
+type Area = TaskGroup | "history" | "reminders"
 const icons = { subagents: Bot, background: Terminal, reminders: CalendarClock }
 const isLive = ({ state }: Task) => state === "running" || state === "starting"
 const taskArea = (task: Task): Area => !isLive(task) ? "history" : "prompt" in task ? "subagents" : "background"
@@ -117,7 +118,7 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const [commands, setCommands] = useState<Task[]>()
   const [jobs, setJobs] = useState<ScheduledJob[]>([])
   const [retry, setRetry] = useState(0)
-  const [panel, setPanel] = useState<{ area: Area; task?: Task }>()
+  const [panel, setPanel] = useState<{ area: Area; task?: Task; overview?: boolean }>()
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
@@ -125,7 +126,6 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   }, [])
   const retryLabel = useRef(text.retry)
   retryLabel.current = text.retry
-  const historyHeading = useId()
   const scheduleResults = [session, ...Object.values(session?.branches ?? {})].map((branch) => {
     const rows = branch?.rows ?? []
     for (let i = rows.length - 1; i >= 0; i--) {
@@ -205,19 +205,15 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const selected = panel?.task
   const current = selected && tasks.find((task) => task.id === selected.id && task.branchId === selected.branchId &&
     ("prompt" in task) === ("prompt" in selected))
-  const activeArea = current ? taskArea(current) : panel?.area
+  const activeArea = panel?.overview ? undefined : current ? taskArea(current) : panel?.area
   const liveAgents = subagents ? (agents ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
   const liveCommands = background ? (commands ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
-  const recent = tasks.filter((task) => !isLive(task)).sort((a, b) => b.at - a.at)
-  const loading = (subagents && agents === undefined || background && commands === undefined) && connected
-
-  function taskList(group: Task[], area: Area) {
+  function taskList(group: Task[], area: Area, overview?: boolean) {
     return <ul>{group.map((task) => {
       const Icon = "prompt" in task ? Bot : Terminal
       return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
-        <button className="rw-delegation-row" type="button" aria-haspopup={area === "history" ? "dialog" : undefined}
-          onClick={() => setPanel({ area, task })}>
-          <Icon size={15} aria-hidden="true" /><span title={area === "history" ? task.title || text.task : undefined}>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
+        <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task, overview })}>
+          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
           <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
         </button>
       </li>
@@ -256,20 +252,33 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     </DelegationPanel>
   }
 
-  const historyTask = activeArea === "history" ? current : undefined
+  const overviewGroups = [
+    { area: "subagents" as const, supported: subagents, tasks: agents },
+    { area: "background" as const, supported: background, tasks: commands },
+  ].filter(({ supported }) => supported)
+  const overview = panel?.overview ? overviewGroups.find(({ area }) => area === panel.area) : undefined
+  const dialogTask = overview || activeArea === "history" ? current : undefined
+  const dialogTitle = dialogTask ? dialogTask.title || text.task : overview && text[overview.area]
   return {
-    history: active && (subagents || background) ? <section className="rw-details-section" aria-labelledby={historyHeading}>
-      <h2 id={historyHeading}>{text.history}</h2>
-      {recent.length ? taskList(recent, "history")
-        : loading ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>}
-    </section> : undefined,
-    historyDialog: active && historyTask && <Modal isOpen onOpenChange={(open) => { if (!open) setPanel(undefined) }}>
+    overview: active && overviewGroups.length > 0 ? overviewGroups.map(({ area, tasks }) =>
+      <button key={area} type="button" className="rw-overview-task" aria-haspopup="dialog"
+        onClick={() => setPanel({ area, overview: true })}>
+        {text[area]} {tasks && <span className="rw-queue-count">{tasks.length}</span>}
+        <ChevronRight size={14} aria-hidden="true" />
+      </button>) : undefined,
+    dialog: active && dialogTitle && <Modal isOpen onOpenChange={(open) => { if (!open) setPanel(undefined) }}>
       <Modal.Backdrop>
         <Modal.Container placement="center" scroll="inside" size="lg">
           <Modal.Dialog className="rw-history-task-dialog">
             <Modal.CloseTrigger aria-label={text.close} />
-            <Modal.Header><Modal.Heading>{historyTask.title || text.task}</Modal.Heading></Modal.Header>
-            <Modal.Body>{taskDetails(historyTask)}</Modal.Body>
+            <Modal.Header><Modal.Heading>{dialogTitle}</Modal.Heading></Modal.Header>
+            <Modal.Body>{dialogTask ? <>
+              {overview && <Button size="sm" variant="tertiary" onPress={() => setPanel({ area: overview.area, overview: true })}>
+                <ArrowLeft size={14} aria-hidden="true" /> {text.back}
+              </Button>}
+              {taskDetails(dialogTask)}
+            </> : overview?.tasks?.length ? taskList([...overview.tasks].sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || b.at - a.at), overview.area, true)
+              : !overview?.tasks && connected ? <p role="status">{text.loading}</p> : <p className="rw-muted">{text.empty}</p>}</Modal.Body>
           </Modal.Dialog>
         </Modal.Container>
       </Modal.Backdrop>
