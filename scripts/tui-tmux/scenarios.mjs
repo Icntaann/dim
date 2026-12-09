@@ -450,6 +450,75 @@ const scenarios = [
     },
   },
   {
+    name: 'report_generate_save_email_and_survives_navigation',
+    area: 'report',
+    title: 'The /report panel saves locally, opens an email draft after saving, and survives post-generation navigation',
+    async run(tui) {
+      await tui.setup({respond: async () => ({text: ANSWER})});
+      const terminal = await tui.launch([], {waitForComposer: true});
+      const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
+      const dirs = [tui.home, process.cwd()];
+      const list = () =>
+        dirs.flatMap((d) =>
+          fs
+            .readdirSync(d, {withFileTypes: true})
+            .filter((e) => e.isFile() && e.name.startsWith('dim-report-'))
+            .map((e) => path.join(d, e.name)),
+        );
+      const before = new Set(list());
+      // Only the ZIPs this run created count: leftovers from earlier runs
+      // must not satisfy the assertions.
+      const zips = () => list().filter((f) => !before.has(f));
+      // Closing the result panel via its own Close row (Down clamps at the
+      // last row) is deterministic; the panel's Esc is not (see the PR).
+      // The composer may recall the /report text; clear it before the next
+      // pass.
+      const closeReport = async () => {
+        for (let i = 0; i < 6; i++) terminal.key('Down');
+        terminal.key('Enter');
+        await waitUntil(() => terminal.capture().includes('Ctrl+J newline'), {
+          describe: 'the composer after closing the report panel',
+        });
+        for (let i = 0; i < 10; i++) terminal.key('BSpace');
+      };
+      submit('Check the report flow');
+      await terminal.waitFor(ANSWER);
+      // Pass 1: the email intent saves the ZIP and opens the draft view.
+      submit('/report');
+      await terminal.waitFor('Create a session report');
+      await terminal.waitFor('Save the report ZIP locally');
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Sensitive values are redacted');
+      for (let i = 0; i < 6; i++) terminal.key('Down');
+      terminal.key('Enter');
+      await waitUntil(() => zips().length === 1, {describe: 'the email action saving the ZIP'});
+      await terminal.waitFor('Email details');
+      // The mail-details view opens on top: one Esc returns to the result
+      // panel, which stays operable after generation.
+      terminal.key('Escape');
+      await terminal.waitFor('Report ready');
+      terminal.key('Down', 'Tab', 'Up');
+      await terminal.waitFor('Save ZIP');
+      await closeReport();
+      // Pass 2: the local save.
+      submit('/report');
+      await terminal.waitFor('Save the report ZIP locally');
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Sensitive values are redacted');
+      for (let i = 0; i < 5; i++) terminal.key('Down');
+      terminal.key('Enter');
+      await waitUntil(() => zips().length === 2, {describe: 'the local-save ZIP'});
+      await terminal.waitFor('Report ready');
+      terminal.key('Down', 'Tab');
+      await terminal.waitFor('Preview ZIP files');
+      await closeReport();
+      assert.equal(zips().length, 2);
+      for (const file of zips()) fs.rmSync(file);
+      await exitWith(terminal);
+    },
+  },
+
+  {
     name: 'scrollback_streams_and_exits_cleanly',
     area: 'terminal-modes',
     title: 'The default scrollback mode streams an answer and exits into the same transcript',

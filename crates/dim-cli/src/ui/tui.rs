@@ -26853,94 +26853,113 @@ mod tests {
     }
 
     #[test]
-    fn report_cancel_drops_pending_save_intent() {
-        use crate::report::{GeneratedReport, Reply, ReportFiles};
+    fn report_cancel_drops_pending_intents_and_allows_the_control_write() {
+        use crate::report::{Action, GeneratedReport, Reply, ReportFiles};
+        use base64::{Engine, engine::general_purpose::STANDARD};
 
+        let archive = STANDARD.encode(b"PK\x03\x04fixture");
         for fullscreen in [false, true] {
-            let (mut app, sent, home) = asked();
-            app.fullscreen = fullscreen;
-            app.session_id = "s1".into();
-            app.cwd_key = home.path().display().to_string();
-            let panel = open_test_report(&mut app);
-            let mut prepared = prepared_report("r1", "p1");
-            prepared.plan.files = Some(ReportFiles {
-                report: "reviewed".into(),
-                diagnostics: "{}".into(),
-            });
-            app.apply(Update::ReportReply {
-                panel,
-                reply: Reply::Prepared(Some("s1".into()), prepared),
-            });
-            // Save locally: 2 Downs reach GenerateSave.
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Down);
-            press(&mut app, KeyCode::Enter);
-            assert!(matches!(
-                sent.borrow().last(),
-                Some(Command::Report(crate::report::Request {
-                    action: crate::report::Action::Generate(..),
-                    ..
-                }))
-            ));
-            // Esc during generation cancels and drops the save intent.
-            press(&mut app, KeyCode::Esc);
-            assert!(matches!(
-                sent.borrow().last(),
-                Some(Command::Report(crate::report::Request {
-                    action: crate::report::Action::Cancel {
-                        generation: true,
-                        ..
-                    },
-                    ..
-                }))
-            ));
-            // A late matching reply must not write the ZIP.
-            let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
-                "title": "Test report",
-                "files": {
-                    "report.md": "reviewed",
-                    "diagnostics.json": "{}"
-                },
-                "archive": {"base64": "" },
-                "sharing": {
-                    "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
-                    "discordUrl": "https://discord.gg/example",
-                    "description": "Test report"
+            for (intent, cancelled) in [
+                ("save", true),
+                ("save", false),
+                ("email", true),
+                ("email", false),
+            ] {
+                let (mut app, sent, home) = asked();
+                app.fullscreen = fullscreen;
+                app.session_id = "s1".into();
+                app.cwd_key = home.path().display().to_string();
+                let panel = open_test_report(&mut app);
+                let mut prepared = prepared_report("r1", "p1");
+                prepared.plan.files = Some(ReportFiles {
+                    report: "reviewed".into(),
+                    diagnostics: "{}".into(),
+                });
+                app.apply(Update::ReportReply {
+                    panel,
+                    reply: Reply::Prepared(Some("s1".into()), prepared),
+                });
+                // Expand the advanced area, then walk to the action row:
+                // Conversation -> More options -> (expanded) -> the action.
+                press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Enter);
+                let downs = if intent == "save" { 5 } else { 6 };
+                for _ in 0..downs {
+                    press(&mut app, KeyCode::Down);
                 }
-            }))
-            .unwrap();
-            app.report_reply(panel, Reply::Generated(generated), |_| {
-                panic!("cancelled save opened mail")
-            });
-            assert_eq!(
-                std::fs::read_dir(home.path()).unwrap().count(),
-                0,
-                "a cancelled save must not write the ZIP"
-            );
-            // After the cancel folds the advanced area the focus may sit
-            // past the shorter control list (the Cancel reply does not reset
-            // it): navigation keys clamp instead of panicking.
-            let late_failed = Reply::Failed {
-                message: "cancelled".into(),
-                draft_missing: false,
-                draft_expired: false,
-            };
-            app.apply(Update::ReportReply {
-                panel,
-                reply: late_failed,
-            });
-            press(&mut app, KeyCode::Up);
-            press(&mut app, KeyCode::Enter);
-            let Some(Prompt::Report(report)) = &app.prompt else {
-                panic!("expected result panel after clamped navigation")
-            };
-            let screen = report
-                .render(110, 30, &app.palette)
-                .iter()
-                .map(|line| crate::ui::render::panel::strip_escapes(line).to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(screen.contains(t("Report ready")), "{screen}");
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(
+                    sent.borrow().last(),
+                    Some(Command::Report(crate::report::Request {
+                        action: Action::Generate(..),
+                        ..
+                    }))
+                ));
+                let cancelled_note;
+                if cancelled {
+                    press(&mut app, KeyCode::Esc);
+                    assert!(matches!(
+                        sent.borrow().last(),
+                        Some(Command::Report(crate::report::Request {
+                            action: Action::Cancel {
+                                generation: true,
+                                ..
+                            },
+                            ..
+                        }))
+                    ));
+                    // The crash path: navigate while the focus sits past the
+                    // folded, shorter control list, before any reply arrives.
+                    for _ in 0..3 {
+                        press(&mut app, KeyCode::Down);
+                    }
+                    press(&mut app, KeyCode::Tab);
+                    cancelled_note = "cancelled";
+                } else {
+                    cancelled_note = "control";
+                }
+                // A late matching reply: only the uncancelled control path
+                // writes the ZIP (and the email path opens the draft).
+                let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                    "title": "Test report",
+                    "files": {"report.md": "reviewed", "diagnostics.json": "{}"},
+                    "archive": {"base64": archive},
+                    "sharing": {
+                        "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
+                        "discordUrl": "https://discord.gg/example",
+                        "description": "Test report"
+                    }
+                }))
+                .unwrap();
+                let mut mail = String::new();
+                app.report_reply(panel, Reply::Generated(generated), |uri| {
+                    mail = uri.to_owned();
+                    false
+                });
+                let written = std::fs::read_dir(home.path()).unwrap().count();
+                if cancelled {
+                    assert_eq!(
+                        written, 0,
+                        "{intent}: a cancelled intent must not write the ZIP"
+                    );
+                    assert!(
+                        mail.is_empty(),
+                        "{intent}: a cancelled intent must not open mail"
+                    );
+                } else if intent == "save" {
+                    assert_eq!(written, 1, "{intent}: the control path saves the ZIP once");
+                    assert!(mail.is_empty(), "{intent}");
+                } else {
+                    assert_eq!(
+                        written, 1,
+                        "{intent}: the control path saves before the draft"
+                    );
+                    assert!(
+                        mail.starts_with("mailto:feedback@arcships.ai"),
+                        "{intent}: {mail}"
+                    );
+                }
+            }
         }
     }
 
