@@ -15,8 +15,8 @@ pub(super) const RESPONSE_OUTPUT_THRESHOLD_BYTES: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct WireEvent<T = WireTrace> {
-    pub event: Value,
+pub(super) struct WireEvent<E = Value, T = WireTrace> {
+    pub event: E,
     refs: Option<Refs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<arrays::Reference>,
@@ -25,7 +25,7 @@ pub(super) struct WireEvent<T = WireTrace> {
     trace: Option<T>,
     pub batch_end: u64,
 }
-impl WireEvent<serde::de::IgnoredAny> {
+impl WireEvent<Value, serde::de::IgnoredAny> {
     pub(super) fn into_wire(self) -> WireEvent {
         WireEvent {
             event: self.event,
@@ -340,9 +340,11 @@ impl WireEvent {
         }
         Ok(changed)
     }
+}
 
+impl<E> WireEvent<E, WireTrace> {
     pub(super) fn array_references(&self) -> impl Iterator<Item = &arrays::Reference> {
-        self.parts().filter_map(|(_, _, changes, _)| changes)
+        self.reference_parts().filter_map(|(_, changes, _)| changes)
     }
     pub(super) fn list(&self) -> Result<Option<&ListReferences>> {
         match &self.refs {
@@ -352,13 +354,37 @@ impl WireEvent {
         }
     }
     pub(super) fn references(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        self.parts().flat_map(|(_, refs, _, response_output)| {
-            refs.into_iter()
-                .flat_map(Refs::hashes)
-                .chain(response_output.map(|hash| ("response-output", hash)))
-        })
+        self.reference_parts()
+            .flat_map(|(refs, _, response_output)| {
+                refs.into_iter()
+                    .flat_map(Refs::hashes)
+                    .chain(response_output.map(|hash| ("response-output", hash)))
+            })
     }
 
+    fn reference_parts(
+        &self,
+    ) -> impl Iterator<Item = (Option<&Refs>, Option<&arrays::Reference>, Option<&str>)> {
+        let drafts = self.trace.iter().flat_map(|trace| {
+            std::iter::once(&trace.original)
+                .chain(trace.steps.iter().filter_map(|step| step.result.as_ref()))
+        });
+        std::iter::once((
+            self.refs.as_ref(),
+            self.changes.as_ref(),
+            self.response_output.as_deref(),
+        ))
+        .chain(drafts.map(|draft| {
+            (
+                draft.refs.as_ref(),
+                draft.changes.as_ref(),
+                draft.response_output.as_deref(),
+            )
+        }))
+    }
+}
+
+impl WireEvent {
     fn parts(
         &self,
     ) -> impl Iterator<
@@ -388,6 +414,27 @@ impl WireEvent {
             )
         }))
     }
+}
+
+pub(super) fn holds_references(encoded: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    #[serde(tag = "encoding", rename_all = "lowercase")]
+    enum Probe {
+        Event {
+            record: Box<WireEvent<serde::de::IgnoredAny, WireTrace>>,
+        },
+        Output {
+            records: Vec<WireEvent<serde::de::IgnoredAny, WireTrace>>,
+        },
+    }
+    fn wire(wire: &WireEvent<serde::de::IgnoredAny, WireTrace>) -> bool {
+        wire.references().next().is_some() || wire.array_references().next().is_some()
+    }
+    let probe: Probe = serde_json::from_str(encoded).map_err(error)?;
+    Ok(match &probe {
+        Probe::Event { record } => wire(record),
+        Probe::Output { records } => records.iter().any(wire),
+    })
 }
 
 pub(super) fn hash(kind: &str, body: &str) -> String {
