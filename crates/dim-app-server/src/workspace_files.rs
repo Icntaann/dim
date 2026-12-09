@@ -1,7 +1,10 @@
+use crate::agents::AgentIndex;
 use crate::methods::ManagementMethods;
+use crate::protocol::{PROTOCOL_VERSION, WorkspaceSummaries, Workspaces};
 use crate::settings::{self, Settings};
 use dim_agent_capabilities::{
     file_storage::FileStorage,
+    host::cancelled_on,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     workspace_tools::{
         mentions::{self, MentionIndex},
@@ -38,7 +41,7 @@ struct SearchReply {
 pub(crate) struct WorkspaceFilesPlugin {
     methods: Key<ManagementMethods>,
     index: Key<MentionIndex>,
-    projects: Option<(Key<Settings>, Key<FileStorage>)>,
+    projects: Option<(Key<Settings>, Key<FileStorage>, Key<AgentIndex>)>,
 }
 
 impl WorkspaceFilesPlugin {
@@ -47,7 +50,7 @@ impl WorkspaceFilesPlugin {
             methods: names.key()?,
             index: names.key()?,
             projects: if projects {
-                Some((names.key()?, names.key()?))
+                Some((names.key()?, names.key()?, names.key()?))
             } else {
                 None
             },
@@ -61,8 +64,8 @@ impl DynPlugin for WorkspaceFilesPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut dependencies = vec![self.methods.erase(), self.index.erase()];
-        if let Some((settings, files)) = &self.projects {
-            dependencies.extend([settings.erase(), files.erase()]);
+        if let Some((settings, files, agents)) = &self.projects {
+            dependencies.extend([settings.erase(), files.erase(), agents.erase()]);
         }
         dependencies
     }
@@ -76,9 +79,13 @@ impl DynPlugin for WorkspaceFilesPlugin {
                 MethodDecl::new(native_files::WORKTREES, false, Interruption::Report),
                 MethodDecl::new(DIRECTORIES, false, Interruption::Report),
             ];
-            let projects = if let Some((settings, files)) = &self.projects {
+            let projects = if let Some((settings, files, agents)) = &self.projects {
                 declarations.push(MethodDecl::new(SEARCH_PROJECT, false, Interruption::Report));
-                Some((ctx.require_at(settings)?, ctx.require_at(files)?))
+                Some((
+                    ctx.require_at(settings)?,
+                    ctx.require_at(files)?,
+                    ctx.require_at(agents)?,
+                ))
             } else {
                 None
             };
@@ -125,23 +132,64 @@ impl DynPlugin for WorkspaceFilesPlugin {
                         let Search { cwd, query, limit } = params(value)?;
                         let limit = mentions::parse_limit(limit);
                         if method == SEARCH_PROJECT {
-                            let (settings, files) = projects.expect("registered project search");
-                            let cwd = Path::new(&cwd);
-                            let root = settings::project_root(&settings, cwd).ok_or_else(|| {
+                            let (settings, files, agents) =
+                                projects.expect("registered project search");
+                            let root = match settings::project_root(&settings, Path::new(&cwd)) {
+                                Some(root) => root,
+                                None => {
+                                    let request = WorkspaceSummaries {
+                                        cwds: Some(Workspaces::from(cwd.clone())),
+                                        limit: Some(1),
+                                        ..Default::default()
+                                    };
+                                    let page = agents
+                                        .session_workspace_summaries(
+                                            request,
+                                            PROTOCOL_VERSION,
+                                            cancel.clone(),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            RpcError::service(
+                                                "session_files_failed",
+                                                "Could not check whether this project is authorized",
+                                            )
+                                        })?;
+                                    if page.workspaces.is_empty() {
+                                        return Err(RpcError::service(
+                                            "project_not_authorized",
+                                            "File search requires an authorized project",
+                                        ));
+                                    }
+                                    settings
+                                        .authorize_project(
+                                            settings::AuthorizeProject { cwd: cwd.clone() },
+                                            cancelled_on(&cancel),
+                                        )
+                                        .await
+                                        .map_err(|_| {
+                                            RpcError::service(
+                                                "session_files_failed",
+                                                "Could not open this project",
+                                            )
+                                        })?
+                                }
+                            };
+                            let candidates = mentions::search_project(
+                                &files,
+                                root,
+                                Path::new(&cwd),
+                                &query,
+                                limit,
+                                &cancel,
+                            )
+                            .await
+                            .map_err(|_| {
                                 RpcError::service(
-                                    "project_not_authorized",
-                                    "File search requires an authorized project",
+                                    "session_files_failed",
+                                    "Could not search this project",
                                 )
                             })?;
-                            let candidates =
-                                mentions::search_project(&files, root, cwd, &query, limit, &cancel)
-                                    .await
-                                    .map_err(|_| {
-                                        RpcError::service(
-                                            "session_files_failed",
-                                            "Could not search this project",
-                                        )
-                                    })?;
                             return reply(SearchReply { candidates });
                         }
                         let root = tokio::task::spawn_blocking(move || canonical_cwd(&cwd))

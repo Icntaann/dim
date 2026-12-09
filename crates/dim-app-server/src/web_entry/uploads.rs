@@ -230,6 +230,13 @@ pub(super) async fn workspace_image(
             "Origin is not allowed",
         );
     }
+    if cfg!(not(unix)) {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "workspace_image_unsupported",
+            "Previewing workspace image paths is not supported on this platform",
+        );
+    }
     let unavailable = || {
         error(
             StatusCode::NOT_FOUND,

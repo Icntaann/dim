@@ -393,6 +393,18 @@ async fn workspace_search_requires_an_absolute_existing_directory() {
 async fn web_can_search_only_an_authorized_project_without_starting_a_session() {
     let home = home();
     let assets = super::web_entry::frontend_fixture();
+    let root = tree().canonicalize().unwrap();
+    let other = tree().canonicalize().unwrap();
+    let previous = launch_server(&home, Some(assets.clone())).await;
+    let mut previous_client = Client::new_version(&previous, false, 3).await;
+    let created = previous_client
+        .rpc("session.create", json!({"cwd": root}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap();
+    previous.shutdown();
+    previous.join().await.unwrap();
+
     let server = launch_server(&home, Some(assets.clone())).await;
     let mut local = Client::new_version(&server, false, 3).await;
     assert!(
@@ -470,27 +482,17 @@ async fn web_can_search_only_an_authorized_project_without_starting_a_session() 
         "{refused}"
     );
 
-    let root = tree().canonicalize().unwrap();
-    let other = tree().canonicalize().unwrap();
     std::fs::write(root.join(".env"), "private").unwrap();
     std::fs::write(other.join("outside-only.txt"), "outside").unwrap();
     std::os::unix::fs::symlink(&other, root.join("outside")).unwrap();
     std::os::unix::fs::symlink(other.join("outside-only.txt"), root.join("linked.txt")).unwrap();
     let search = "workspace.files.search_project";
     assert!(web.features.as_array().unwrap().contains(&json!(search)));
-    let denied = web
-        .rpc(search, json!({"cwd": root, "query": "notes"}))
-        .await;
-    assert_eq!(
-        denied["error"]["data"]["appError"],
-        "project_not_authorized"
-    );
     let before = local.rpc("settings.projects", json!({})).await;
     assert_eq!(before["result"], json!({"projects": []}));
-    assert_ok(&local.rpc("session.create", json!({"cwd": root})).await);
-    let projects = local.rpc("settings.projects", json!({})).await["result"].clone();
     let summaries = web.rpc("session.summaries", json!({})).await;
     assert_ok(&summaries);
+    assert_eq!(summaries["result"][0]["sessionId"], session_id);
     let nested = web
         .rpc(search, json!({"cwd": root, "query": "main.rs"}))
         .await;
@@ -504,6 +506,7 @@ async fn web_can_search_only_an_authorized_project_without_starting_a_session() 
         let excluded = web.rpc(search, json!({"cwd": root, "query": query})).await;
         assert!(candidates(&excluded).is_empty(), "{excluded}");
     }
+    let projects = local.rpc("settings.projects", json!({})).await["result"].clone();
     for cwd in [other.clone(), root.join("docs"), root.join("outside")] {
         let denied = web.rpc(search, json!({"cwd": cwd, "query": "notes"})).await;
         assert_eq!(

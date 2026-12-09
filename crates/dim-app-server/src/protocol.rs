@@ -652,13 +652,19 @@ impl Workspaces {
     }
 }
 
+impl From<String> for Workspaces {
+    fn from(cwd: String) -> Self {
+        Self([cwd].into())
+    }
+}
+
 impl<'de> Deserialize<'de> for Workspaces {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         match Value::deserialize(deserializer)? {
-            Value::String(workspace) => Ok(Self([workspace].into())),
+            Value::String(workspace) => Ok(Self::from(workspace)),
             Value::Array(items) => {
                 let mut workspaces = std::collections::BTreeSet::new();
                 for item in items {
