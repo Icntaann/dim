@@ -74,12 +74,45 @@ pub fn install_with(builder: &mut AgentBuilder, texts: EventHubTexts) {
         .register_shared(dim_agent_runtime::names::name_of::<EventHub>());
     let texts = Arc::new(texts);
     let state = Arc::new(InstanceState::default());
+    let host_state = state.clone();
+    builder.plugin(move |names| {
+        Ok(Box::new(EventHubAdmissionHost {
+            activity: names.key()?,
+            state: host_state.clone(),
+        }) as Box<dyn DynPlugin>)
+    });
     builder.optional_plugin(move |names| {
         Ok(
             Box::new(EventHubPlugin::new(names, texts.clone(), state.clone())?)
                 as Box<dyn DynPlugin>,
         )
     });
+}
+
+struct EventHubAdmissionHost {
+    activity: Key<ProcessActivity>,
+    state: Arc<InstanceState>,
+}
+
+impl DynPlugin for EventHubAdmissionHost {
+    fn name(&self) -> &str {
+        "EventHubAdmissionHost"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.activity.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let _ = ctx.require_at(&self.activity)?;
+            self.state.set_admission_ctx(ctx.clone());
+            let state = self.state.clone();
+            ctx.effect(move || async move {
+                state.clear_admission_ctx();
+                Ok(())
+            })?;
+            Ok(Effect::Done)
+        })
+    }
 }
 
 pub struct EventHubPlugin {
@@ -172,7 +205,9 @@ impl DynPlugin for EventHubPlugin {
                     Ok(())
                 })?;
             }
-            ctx.require_at(&self.methods)?.register(
+            let methods = ctx.require_at(&self.methods)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 management::NAMESPACE,
                 management::declarations(),

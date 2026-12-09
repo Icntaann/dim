@@ -87,7 +87,7 @@ impl ProviderService {
         }
         enum QueryPass {
             Ready(ModelPage),
-            Adopt(i64, Vec<String>),
+            Adopt(i64, String),
         }
         let descriptors = Arc::new(descriptors);
         let accounts = Arc::new(accounts);
@@ -121,7 +121,6 @@ impl ProviderService {
                             };
                             let query = input.query.as_ref().map(|q| q.to_lowercase());
                             let mut candidates = Vec::new();
-                            let mut pending_adoptions = Vec::new();
                             for id in provider_ids {
                                 if id == LEGACY_CODEX_ID && !show_legacy {
                                     continue;
@@ -134,46 +133,38 @@ impl ProviderService {
                                 }
                                 let header =
                                     persistence::read(&tx, &id, persistence::Models::Header);
-                                let disabled = matches!(
+                                if matches!(
                                     &header,
-                                    Ok(Some(PersistedProviderRecord::Static(r))) if !r.enabled
-                                );
-                                if !disabled
-                                    && !seen_adopted.contains(&id)
+                                    Ok(Some(PersistedProviderRecord::Static(record)))
+                                        if !record.enabled
+                                ) {
+                                    continue;
+                                }
+                                if matches!(&header, Ok(None)) && !accounts.contains_key(&id) {
+                                    continue;
+                                }
+                                if !seen_adopted.contains(&id)
                                     && persistence::needs_adopt(&tx, &id, &bundled, activation)?
                                 {
-                                    pending_adoptions.push(id);
-                                    continue;
+                                    return Ok(QueryPass::Adopt(activation, id));
                                 }
-                                if !pending_adoptions.is_empty() {
-                                    continue;
-                                }
-                    let display = descriptors
-                        .iter()
-                        .find(|d| d.provider_id == id)
-                        .map(|d| d.display_name.clone())
-                        .or_else(|| {
-                            header
-                                .as_ref()
-                                .ok()
-                                .and_then(|r| r.as_ref())
-                                .and_then(|r| match r {
-                                    PersistedProviderRecord::Static(r) => {
-                                        Some(r.display_name.clone())
-                                    }
-                                    _ => None,
-                                })
-                        })
-                        .unwrap_or_else(|| id.clone());
-                    if matches!(
-                        &header,
-                        Ok(Some(PersistedProviderRecord::Static(record))) if !record.enabled
-                    ) {
-                        continue;
-                    }
-                    if matches!(&header, Ok(None)) && !accounts.contains_key(&id) {
-                        continue;
-                    }
+                                let display = descriptors
+                                    .iter()
+                                    .find(|d| d.provider_id == id)
+                                    .map(|d| d.display_name.clone())
+                                    .or_else(|| {
+                                        header
+                                            .as_ref()
+                                            .ok()
+                                            .and_then(|r| r.as_ref())
+                                            .and_then(|r| match r {
+                                                PersistedProviderRecord::Static(r) => {
+                                                    Some(r.display_name.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                    })
+                                    .unwrap_or_else(|| id.clone());
                     let provider_matches = query
                         .as_ref()
                         .is_none_or(|q| display.to_lowercase().contains(q));
@@ -244,9 +235,6 @@ impl ProviderService {
                         candidates.push((id.clone(), String::new(), display));
                     }
                     if candidates.len() > limit { break; }
-                }
-                if !pending_adoptions.is_empty() {
-                    return Ok(QueryPass::Adopt(activation, pending_adoptions));
                 }
                 let more = candidates.len() > limit;
                 candidates.truncate(limit);
@@ -379,11 +367,9 @@ impl ProviderService {
         }).await?;
             match pass {
                 QueryPass::Ready(page) => return Ok(page),
-                QueryPass::Adopt(activation, ids) => {
-                    for id in ids {
-                        adopted.insert(id.clone());
-                        self.adopt_provider_at(&id, activation, cancel).await?;
-                    }
+                QueryPass::Adopt(activation, id) => {
+                    adopted.insert(id.clone());
+                    self.adopt_provider_at(&id, activation, cancel).await?;
                 }
             }
         }

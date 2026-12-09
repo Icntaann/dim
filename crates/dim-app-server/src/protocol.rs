@@ -446,7 +446,7 @@ pub struct ModelConfigurationView {
 }
 #[derive(Debug, Serialize)]
 pub struct SessionMethodsResult {
-    pub methods: Vec<dim_agent_capabilities::methods::MethodDecl>,
+    pub methods: Vec<dim_agent_capabilities::methods::MethodListed>,
 }
 #[derive(Debug, Serialize)]
 pub struct SessionSkillsResult {

@@ -836,7 +836,8 @@ pub(super) fn install(
         }
     }
     let owner = service.clone();
-    methods.register(
+    SessionMethods::register_handler(
+        methods,
         ctx,
         "session.collaboration",
         vec![

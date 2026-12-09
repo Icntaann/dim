@@ -151,7 +151,8 @@ impl DynPlugin for PermissionRulesPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
             crate::settings::register_typed::<PermissionSettings>(&settings, ctx)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "permission",
                 ["permission.rules", "permission.set_rules"]

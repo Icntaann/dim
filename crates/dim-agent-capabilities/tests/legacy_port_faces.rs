@@ -84,9 +84,11 @@ fn reserved() -> ReservedMethods {
                         .any(|name| name == "management.progress")
             })
         {
-            return Err(rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-                format!("invalid Session namespace {namespace}").into(),
-            )));
+            return Err(
+                dim_agent_capabilities::methods::MethodRegistrationError::Reserved {
+                    message: format!("invalid Session namespace {namespace}"),
+                },
+            );
         }
         Ok(())
     }))

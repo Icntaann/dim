@@ -68,15 +68,19 @@ async fn rpc(
     params: Value,
     cancel: &CancellationToken,
 ) -> Value {
-    methods
-        .provider(name)
-        .unwrap()
-        .accept(name.into(), params, None, cancel.clone(), |_| {})
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
-        .unwrap()
+    dim_app_server::methods::ManagementMethods::call(
+        methods,
+        name.into(),
+        params,
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
+    .unwrap()
 }
 
 async fn summary_model_and_preference_replies_build_no_discarded_projection() {

@@ -210,7 +210,8 @@ impl DynPlugin for TemporaryMcp {
             let context = ctx.clone();
             let (session, tools, lifecycle) =
                 (self.session, self.tools.clone(), self.lifecycle.clone());
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 ["attach", "renew", "detach"]

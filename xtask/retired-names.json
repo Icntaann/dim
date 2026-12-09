@@ -74,6 +74,13 @@
     { "old": "adopt_sources", "new": "configure" },
     { "old": "configure_loaded", "new": "prompt.configure" },
     { "old": "usageNow", "new": "usage" },
-    { "old": "usage_now", "new": "usage" }
+    { "old": "usage_now", "new": "usage" },
+    { "old": "serverControl", "new": "processActivity" },
+    { "old": "ProcessHold", "new": "ProcessActivity::keep" },
+    { "old": "ProcessActivity::take_hold", "new": "ProcessActivity::keep" },
+    { "old": "ProcessActivity::pause", "new": "ProcessActivity::shutdown" },
+    { "old": "ForeignMethods", "new": "ManagementMethods / SessionMethods" },
+    { "old": "ReservedMethods::check_type", "new": "ReservedMethods::check" },
+    { "old": "LocalIdDispatch", "new": "rutis_bridge::LocalId" }
   ]
 }

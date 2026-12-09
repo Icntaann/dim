@@ -916,20 +916,18 @@ async fn put(
     session: &str,
     stopping: CancellationToken,
 ) -> Result<Value, RpcError> {
-    methods
-        .provider("attachment.put")
-        .unwrap()
-        .accept(
-            "attachment.put".into(),
-            json!({"sessionId": session, "text": "pasted"}),
-            None,
-            stopping,
-            |_| {},
-        )
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
+    SessionMethods::call(
+        methods,
+        "attachment.put".into(),
+        json!({"sessionId": session, "text": "pasted"}),
+        None,
+        stopping,
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
 }
 fn rejected(reply: Result<Value, RpcError>) -> (i32, String) {
     let error = reply.expect_err("the put was rejected");
@@ -943,17 +941,15 @@ async fn an_unload_during_a_put_answers_service_reloading_and_stores_nothing() {
     let (sid, methods) = contract.session().await;
     let unloading = CancellationToken::new();
     unloading.cancel();
-    let interrupted = methods
-        .provider("session.sources")
-        .unwrap()
-        .accept(
-            "session.sources".into(),
-            json!({"sessionId":sid,"branchId":"main"}),
-            None,
-            unloading.clone(),
-            |_| {},
-        )
-        .unwrap();
+    let interrupted = SessionMethods::call(
+        &methods,
+        "session.sources".into(),
+        json!({"sessionId":sid,"branchId":"main"}),
+        None,
+        unloading.clone(),
+        |_| {},
+    )
+    .unwrap();
     assert_eq!(
         rejected(interrupted.reply.await.unwrap()),
         (-32000, "operation_interrupted".into())
@@ -1009,7 +1005,7 @@ async fn an_inactive_node_storage_answers_node_unavailable() {
             .get_session(&sid)
             .unwrap()
             .session_service::<SessionMethods>()
-            .is_ok_and(|methods| methods.provider("attachment.put").is_some())
+            .is_ok_and(|methods| methods.listed().iter().any(|m| m.name == "attachment.put"))
     );
     contract.close().await;
 }

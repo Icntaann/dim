@@ -1,16 +1,16 @@
 use dim_agent_capabilities::methods::{
-    Accepted, CallSite, Check, ForeignMethods, MethodDecl, MethodProvider, MethodTable, Owner,
-    ReservedMethods, RpcError, SessionMethods, valid_name, within,
+    Accepted, CallSite, Check, ForeignCallError, ForeignMethodCall, ForeignMethodReply, Handler,
+    MethodDecl, MethodListed, MethodRegistrationError, MethodTable, ReservedMethods, RpcError,
+    SessionMethods, valid_name, within,
 };
 use dim_agent_runtime::Session;
-use rutis::host::{CtxHost, ErrorKind, FiberState, Key, Snapshot};
-use rutis::{Ctx, Error, Plugin};
-use rutis_bridge::session::{HostDispatch, host_key};
+use rutis::Ctx;
+use rutis::host::{BoxFuture, CtxHost, FiberState, Key, Snapshot};
 use rutis_loader::Loader;
 use rutis_loader::report::EntryStatus;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{ops::Deref, sync::Arc};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Default, Deserialize)]
@@ -20,20 +20,24 @@ pub struct SelectionScope {
     pub cwd: Option<String>,
 }
 
-pub struct ManagementMethods(pub Arc<MethodTable>);
-impl Deref for ManagementMethods {
-    type Target = MethodTable;
-    fn deref(&self) -> &MethodTable {
-        &self.0
-    }
+pub struct ManagementMethods {
+    table: Arc<MethodTable>,
+    loader: Option<Loader>,
+    closing: CancellationToken,
 }
 
 impl ManagementMethods {
-    pub(crate) fn check_namespace(namespace: &str) -> Result<(), Error> {
-        if !valid_name(namespace)
-            || ["hello", "daemon", "agent", "approval", "session"]
-                .iter()
-                .any(|reserved| within(namespace, reserved))
+    pub(crate) fn check_namespace(
+        namespace: &str,
+    ) -> std::result::Result<(), MethodRegistrationError> {
+        if !valid_name(namespace) {
+            return Err(MethodRegistrationError::Invalid {
+                message: "Invalid management namespace".into(),
+            });
+        }
+        if ["hello", "daemon", "agent", "approval", "session"]
+            .iter()
+            .any(|reserved| within(namespace, reserved))
             || namespace
                 .split('.')
                 .scan(String::new(), |prefix, part| {
@@ -45,9 +49,9 @@ impl ManagementMethods {
                 })
                 .any(|reserved| reserved)
         {
-            return Err(rutis::Error::from(ErrorKind::PluginFailed(
-                "Invalid management namespace".into(),
-            )));
+            return Err(MethodRegistrationError::Reserved {
+                message: "Invalid management namespace".into(),
+            });
         }
         Ok(())
     }
@@ -62,12 +66,106 @@ impl ManagementMethods {
                         .iter()
                         .any(|name| crate::protocol::is_builtin_notification(name))
             }) {
-                return Err(rutis::Error::from(ErrorKind::PluginFailed(
-                    "Invalid management contribution".into(),
-                )));
+                return Err(MethodRegistrationError::Reserved {
+                    message: "Invalid management contribution".into(),
+                });
             }
             Ok(())
         })
+    }
+
+    pub fn register_handler(
+        methods: &Self,
+        ctx: &Ctx,
+        namespace: &str,
+        declarations: Vec<MethodDecl>,
+        handler: Handler,
+    ) -> Result<(), rutis::Error> {
+        if methods.closing.is_cancelled() {
+            return Err(MethodRegistrationError::Closed {
+                message: "Management methods are closed".into(),
+            }
+            .into());
+        }
+        methods
+            .table
+            .register(ctx, namespace, declarations, handler)
+            .map_err(rutis::Error::from)
+    }
+
+    pub fn call(
+        methods: &Self,
+        method: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        if methods.closing.is_cancelled() {
+            return Err(RpcError::reloading());
+        }
+        let loader = &methods.loader;
+        methods
+            .table
+            .call_with_withdrawn(
+                method,
+                params,
+                site,
+                entry_stopping,
+                progress,
+                |row| match (row, loader) {
+                    (Some(row), Some(loader)) => match loader.get(row) {
+                        Some(row) => {
+                            not_active(row.status)?;
+                            Ok(RpcError::unknown_method())
+                        }
+                        None => Err(RpcError::unknown_method()),
+                    },
+                    (None, _) => Err(RpcError::unknown_method()),
+                    (Some(_), None) => Err(RpcError::reloading()),
+                },
+            )
+    }
+}
+
+#[rutis::service]
+impl ManagementMethods {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        namespace: String,
+        declarations: Vec<MethodDecl>,
+        call: impl Fn(
+            ForeignMethodCall,
+        )
+            -> BoxFuture<'static, std::result::Result<ForeignMethodReply, ForeignCallError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), MethodRegistrationError> {
+        if self.closing.is_cancelled() {
+            return Err(MethodRegistrationError::Closed {
+                message: "Management methods are closed".into(),
+            });
+        }
+        self.table
+            .register_foreign(ctx, &namespace, declarations, Arc::new(call))
+    }
+
+    pub async fn cancelled(&self, call_id: String) -> bool {
+        self.table.cancelled(&call_id).await
+    }
+
+    pub fn progress(&self, call_id: String, data: Value) {
+        self.table.progress(&call_id, data);
+    }
+
+    pub fn holds(&self, name: &str) -> bool {
+        self.table.holds(name)
+    }
+
+    pub fn listed(&self) -> Vec<MethodListed> {
+        self.table.listed_summary()
     }
 }
 
@@ -75,29 +173,30 @@ pub struct ManagementMethodsPlugin {
     table: Key<ManagementMethods>,
 }
 impl ManagementMethodsPlugin {
-    pub fn new(names: &dim_agent_runtime::Names<'_>) -> Result<Self, Error> {
+    pub fn new(names: &dim_agent_runtime::Names<'_>) -> Result<Self, rutis::Error> {
         Ok(Self {
             table: names.key()?,
         })
     }
-    pub fn typed(catalog: &dim_agent_runtime::names::ServiceCatalog) -> Result<Self, Error> {
+    pub fn typed(catalog: &dim_agent_runtime::names::ServiceCatalog) -> Result<Self, rutis::Error> {
         let build = Default::default();
         let plugin = Self::new(&dim_agent_runtime::Names::copy(catalog, &build))?;
         Ok(plugin)
     }
 }
-impl Plugin for ManagementMethodsPlugin {
+impl rutis::Plugin for ManagementMethodsPlugin {
     type Deps = ();
     fn name(&self) -> &str {
         "ManagementMethods"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
         let table = Arc::new(MethodTable::new(ManagementMethods::check()));
-        ctx.provide_at::<dyn HostDispatch>(
-            host_key(&dim_agent_runtime::names::name_of::<ManagementMethods>()),
-            Arc::new(ForeignMethods(table.clone())),
-        )?;
-        ctx.provide_at(self.table.clone(), Arc::new(ManagementMethods(table)))?;
+        let methods = Arc::new(ManagementMethods {
+            table,
+            loader: ctx.get::<Loader>().map(|loader| (*loader).clone()),
+            closing: ctx.cancellation_token(),
+        });
+        ctx.provide_at(self.table.clone(), methods)?;
         Ok(())
     }
 }
@@ -105,10 +204,14 @@ impl Plugin for ManagementMethodsPlugin {
 pub(crate) fn reserved_for_sessions() -> ReservedMethods {
     ReservedMethods::new(Arc::new(|namespace, declarations| {
         let overlaps = |other: &str| within(namespace, other) || within(other, namespace);
-        if !valid_name(namespace)
-            || ["hello", "daemon", "agent", "approval"]
-                .iter()
-                .any(|root| within(namespace, root))
+        if !valid_name(namespace) {
+            return Err(MethodRegistrationError::Invalid {
+                message: format!("invalid Session namespace {namespace}"),
+            });
+        }
+        if ["hello", "daemon", "agent", "approval"]
+            .iter()
+            .any(|root| within(namespace, root))
             || crate::protocol::builtin_methods().any(overlaps)
             || declarations.iter().any(|decl| {
                 decl.notifications
@@ -116,9 +219,9 @@ pub(crate) fn reserved_for_sessions() -> ReservedMethods {
                     .any(|name| crate::protocol::is_builtin_notification(name))
             })
         {
-            return Err(rutis::Error::from(ErrorKind::PluginFailed(
-                format!("invalid Session namespace {namespace}").into(),
-            )));
+            return Err(MethodRegistrationError::Reserved {
+                message: format!("invalid Session namespace {namespace}"),
+            });
         }
         Ok(())
     }))
@@ -148,49 +251,24 @@ fn not_active(status: EntryStatus) -> Result<(), RpcError> {
     }
 }
 
-pub(crate) fn management_provider(
-    table: &ManagementMethods,
+pub(crate) fn session_call(
     loader: &Loader,
-    method: &str,
-) -> Result<Arc<MethodProvider>, RpcError> {
-    match table.owner(method) {
-        Owner::Active(provider) => Ok(provider),
-        Owner::Left { row } => {
-            let row = row
-                .and_then(|row| loader.get(&row))
-                .ok_or_else(RpcError::unknown_method)?;
-            not_active(row.status)?;
-            match table.owner(method) {
-                Owner::Active(provider) => Ok(provider),
-                _ => Err(RpcError::unknown_method()),
-            }
-        }
-        Owner::None => Err(RpcError::unknown_method()),
-    }
-}
-
-pub(crate) fn dispatch(
-    table: &ManagementMethods,
-    loader: &Loader,
+    session: &Session,
     method: String,
     params: Value,
     site: Option<CallSite>,
     entry_stopping: CancellationToken,
     progress: impl Fn(Value) + Send + Sync + 'static,
 ) -> Result<Accepted, RpcError> {
-    let provider = management_provider(table, loader, &method)?;
-    provider.accept(method, params, site, entry_stopping, progress)
-}
-
-pub(crate) fn session_provider(
-    loader: &Loader,
-    session: &Session,
-    method: &str,
-) -> Result<Arc<MethodProvider>, RpcError> {
     let table = session.session_service::<SessionMethods>()?;
-    match table.owner(method) {
-        Owner::Active(provider) => Ok(provider),
-        Owner::Left { row } => {
+    SessionMethods::call_with_withdrawn(
+        &table,
+        method,
+        params,
+        site,
+        entry_stopping,
+        progress,
+        |row| {
             let instance = session.instance()?;
             let copy = row.and_then(|row| {
                 loader.entries().into_iter().find(|entry| {
@@ -205,22 +283,19 @@ pub(crate) fn session_provider(
             if let Some(copy) = copy {
                 not_active(copy.status)?;
             }
-            match table.owner(method) {
-                Owner::Active(provider) => Ok(provider),
-                _ => Err(RpcError::reloading()),
-            }
-        }
-        Owner::None => Err(RpcError::unknown_method()),
-    }
+            Ok(RpcError::reloading())
+        },
+    )
 }
 
 pub(crate) fn session_listed(
     management: &ManagementMethods,
     session: &Session,
-) -> Result<Vec<MethodDecl>, RpcError> {
-    Ok(session
+) -> Result<Vec<MethodListed>, RpcError> {
+    let table = session
         .session_service::<SessionMethods>()
-        .map_err(RpcError::from_session_read)?
+        .map_err(RpcError::from_session_read)?;
+    Ok(table
         .listed()
         .into_iter()
         .filter(|decl| !management.holds(&decl.name))

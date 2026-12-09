@@ -82,7 +82,8 @@ impl DynPlugin for WorkspaceFilesPlugin {
             } else {
                 None
             };
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 declarations,

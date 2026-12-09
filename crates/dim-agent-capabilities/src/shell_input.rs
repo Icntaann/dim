@@ -916,7 +916,8 @@ impl DynPlugin for ShellInputPlugin {
                 owner.runs.wait().await;
                 Ok(())
             })?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 SHELL_METHODS,
                 vec![

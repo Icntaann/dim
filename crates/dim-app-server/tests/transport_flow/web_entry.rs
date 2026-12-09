@@ -24,7 +24,9 @@ impl DynPlugin for ScheduleMethods {
     }
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.0)?.register(
+            let methods = ctx.require_at(&self.0)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "schedule",
                 SCHEDULE_METHODS

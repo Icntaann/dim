@@ -398,7 +398,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
             })?;
             let mentions = ctx.require_at(&self.mentions)?;
             let search_root = tools.cwd.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 FILES_NAMESPACE,
                 vec![
@@ -453,7 +454,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
             )?;
             let pending_tree = tools.tree.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.exec.pending",
                 vec![MethodDecl::new(
@@ -467,7 +469,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
             )?;
             let finished_tree = tools.tree.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.exec.finished",
                 vec![MethodDecl::new(
@@ -481,7 +484,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
             )?;
             let scope = tools.scope.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 OUTPUT_METHOD,
                 vec![
@@ -489,7 +493,11 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     MethodDecl::new(PAGE_OUTPUT_METHOD, false, Interruption::Report),
                 ],
                 Arc::new(move |call, _, _| {
-                    let MethodCall { method, params: value, .. } = call;
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
                     let identity = scope.clone();
                     Box::pin(async move {
                         if method == PAGE_OUTPUT_METHOD {

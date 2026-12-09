@@ -1603,7 +1603,8 @@ impl DynPlugin for RuntimeManagerPlugin {
             })?;
             ctx.provide_at(self.service.clone(), service.clone())?;
             let handler = service.clone();
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "runtime",
                 vec![

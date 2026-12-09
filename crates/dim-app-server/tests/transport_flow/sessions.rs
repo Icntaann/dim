@@ -2502,23 +2502,21 @@ async fn node_session_permissions_reads_live_policy_and_survives_index_reload() 
                 .unwrap()
                 .is_none()
         );
-        let owner = sessions
+        let methods = sessions
             .context
             .get()
             .unwrap()
             .get::<ManagementMethods>()
-            .unwrap()
-            .provider("permissions.branch")
             .unwrap();
-        let call = owner
-            .accept(
-                "permissions.branch".into(),
-                at.clone(),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap();
+        let call = ManagementMethods::call(
+            &methods,
+            "permissions.branch".into(),
+            at.clone(),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
         let read = call.reply.await.unwrap().unwrap();
         assert_eq!(read["error"]["name"], "SessionsError");
         assert_eq!(read["error"]["code"], "reloading", "{read}");
