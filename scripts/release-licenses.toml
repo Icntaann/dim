@@ -7,3 +7,6 @@ accepted = ["CDLA-Permissive-2.0"]
 
 [webpki-roots]
 accepted = ["CDLA-Permissive-2.0"]
+
+[zstd-sys]
+accepted = ["BSD-2-Clause"]
