@@ -5956,6 +5956,11 @@ impl App {
                             .unwrap_or(expanded);
                     }
                 }
+                for block in &mut self.history {
+                    if let Block::ToolGroup(group) = block {
+                        group.detail = self.tool_detail;
+                    }
+                }
                 self.request_reflow();
                 if let Some(error) =
                     crate::ui::config::write(&self.home, THINKING_DETAILS_KEY, expanded.into())
@@ -6015,6 +6020,21 @@ impl App {
                 Block::Hook { expanded, .. } => *expanded = detail == Detail::Expanded,
                 Block::Error { expanded, .. } => *expanded = detail != Detail::Collapsed,
                 _ => {}
+            }
+        }
+        let thinking_choices = self.thinking_choices.get(&self.tool_scope());
+        let thinking_expanded = self.thinking_detail == Detail::Expanded;
+        for block in &mut self.history {
+            if let Block::Thinking {
+                source_id,
+                expanded,
+                ..
+            } = block
+            {
+                *expanded = thinking_choices
+                    .and_then(|choices| choices.get(source_id))
+                    .copied()
+                    .unwrap_or(thinking_expanded);
             }
         }
         self.refresh_tool_choices();
@@ -18389,6 +18409,95 @@ mod tests {
         drawn.draw();
         let collapsed = screen(&mut drawn);
         assert!(!collapsed.contains("side private reasoning"), "{collapsed}");
+    }
+
+    #[test]
+    fn changing_a_detail_setting_after_ctrl_o_redraws_both_kinds_per_saved_settings() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let tool = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "tool-1".into();
+            row.kind = RowKind::ToolCall;
+            row.text.clear();
+            row.call_id = Some("call-1".into());
+            row.batch = Some("request-1".into());
+            row.tool_name = Some("exec".into());
+            row.tool_input = Some(serde_json::json!({"command": "echo run"}));
+            row.result_text = Some("command output".into());
+            std::sync::Arc::new(row)
+        };
+        let thought = || {
+            let mut row = (*message(false)).clone();
+            row.row_id = "thought-1".into();
+            row.kind = RowKind::Thinking;
+            row.text = "Full private reasoning body".into();
+            row.display = Some("Short excerpt".into());
+            row.elapsed_ms = Some(2000);
+            std::sync::Arc::new(row)
+        };
+        let text = |app: &mut App, cols: usize| {
+            let frame = app.frame((cols as u16, 40));
+            let rows = (0..app.len()).flat_map(|index| app.rows(index, cols));
+            strip_escapes(&rows.chain(frame.live).collect::<Vec<_>>().join("\n"))
+        };
+        let ctrl_o = |app: &mut App| {
+            let _ = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
+        };
+        let flip_thinking = |app: &mut App| {
+            app.open_settings(Setting::ThinkingDetails);
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Esc);
+        };
+        let flip_tool = |app: &mut App| {
+            app.open_settings(Setting::ToolDetails);
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Char(' '));
+            press(app, KeyCode::Esc);
+        };
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        show(&mut drawn, vec![thought(), tool()]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
+
+        flip_thinking(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, None);
+        assert_eq!(drawn.app.thinking_detail, Detail::Expanded);
+        let after_thinking = text(&mut drawn.app, 100);
+        assert!(
+            after_thinking.contains("Full private reasoning body"),
+            "{after_thinking}"
+        );
+        assert!(
+            !after_thinking.contains("echo run"),
+            "tool groups follow the saved tool setting: {after_thinking}"
+        );
+
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        show(&mut drawn, vec![thought(), tool()]);
+        ctrl_o(&mut drawn.app);
+        drawn.draw();
+
+        flip_tool(&mut drawn.app);
+        drawn.draw();
+        assert_eq!(drawn.app.expand_all, None);
+        assert_eq!(drawn.app.tool_detail, Detail::Expanded);
+        let after_tool = text(&mut drawn.app, 100);
+        assert!(after_tool.contains("echo run"), "{after_tool}");
+        assert!(
+            !after_tool.contains("Full private reasoning body"),
+            "thinking blocks follow the saved thinking setting: {after_tool}"
+        );
     }
 
     #[test]
