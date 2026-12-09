@@ -446,7 +446,7 @@ pub(super) fn hash(kind: &str, body: &str) -> String {
     )
 }
 pub(super) const CONTENT_ENCODING_ZSTD: i64 = 1;
-pub(super) const CONTENT_COMPRESSION_THRESHOLD_BYTES: usize = RESPONSE_OUTPUT_THRESHOLD_BYTES;
+pub(super) const CONTENT_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
 pub(super) const CONTENT_DECODED_LIMIT_BYTES: usize = 16 << 20;
 
 pub(super) enum StoredBody<'a> {

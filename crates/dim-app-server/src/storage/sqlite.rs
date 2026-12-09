@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 pub const FORMAT: u32 = 63;
-pub const MODEL2_FORMAT: u32 = 62;
+pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -508,7 +508,7 @@ const UPGRADES: [(u32, &[&str]); 47] = [
 ];
 
 pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
-    debug_assert!((MODEL2_FORMAT..FORMAT).contains(&from));
+    debug_assert!((FORMAT_BEFORE_CONTENT_COMPRESSION..FORMAT).contains(&from));
     let actual = schema(connection)?;
     if actual
         .iter()
@@ -544,7 +544,7 @@ fn legacy_v61_sql(name: &str, current: &'static str) -> &'static str {
         .map_or(current, |(_, sql)| *sql)
 }
 fn schema_of(version: u32) -> Vec<(&'static str, String)> {
-    if version == FORMAT || version == MODEL2_FORMAT {
+    if version == FORMAT || version == FORMAT_BEFORE_CONTENT_COMPRESSION {
         return SCHEMA
             .iter()
             .chain(super::text::SCHEMA)
@@ -554,7 +554,7 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
             .map(|(name, sql)| {
                 let sql = match *name {
                     "agent_store_format" => format_table(version),
-                    "timeline_content" if version == MODEL2_FORMAT => {
+                    "timeline_content" if version == FORMAT_BEFORE_CONTENT_COMPRESSION => {
                         TIMELINE_CONTENT_BEFORE_V63.to_owned()
                     }
                     _ => (*sql).to_owned(),
@@ -731,7 +731,7 @@ pub(super) fn known_format(actual: &[(String, String)], marker: Option<i64>) -> 
     {
         return Some(marker);
     }
-    [FORMAT, MODEL2_FORMAT, LEGACY_V61_FORMAT]
+    [FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT]
         .into_iter()
         .chain(UPGRADES.iter().map(|(from, _)| *from))
         .find(|version| matches(*version))
@@ -1688,7 +1688,7 @@ impl SqliteStorage {
                 );
                 return Err(unsupported_version());
             }
-            if version < MODEL2_FORMAT {
+            if version < FORMAT_BEFORE_CONTENT_COMPRESSION {
                 write_startup_failure(&path, StartupFailure::NeedsMigration { found: version });
                 return Err(storage(format!(
                     "native store at {} is format v{version}, which requires offline migration to v{FORMAT}; the database was preserved. Run `dimcode daemon migrate` to migrate it, or choose a new database path for a fresh start.",

@@ -470,7 +470,7 @@ impl SqliteTimelineStore {
         store
     }
     fn reader(&self, request_bodies: RequestBodies) -> Reader {
-        let binary_hashes = self.db.format >= super::sqlite::MODEL2_FORMAT;
+        let binary_hashes = self.db.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
         let encoded = self.db.format >= super::sqlite::FORMAT;
         match request_bodies {
             RequestBodies::Rebuild => {
@@ -672,7 +672,7 @@ impl SqliteStorage {
             return Ok(0);
         }
         let (session, branch) = (key.session_id, key.branch_id);
-        let v62 = self.format >= super::sqlite::MODEL2_FORMAT;
+        let v62 = self.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
         let row = self
             .run_read(move |connection| {
                 let sql = if v62 {
@@ -4574,7 +4574,7 @@ impl TimelineStore for SqliteTimelineStore {
         Box::pin(async move {
             let key = key.clone();
             let interpreter = interpreter.to_owned();
-            let v62 = self.db.format >= super::sqlite::MODEL2_FORMAT;
+            let v62 = self.db.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
             self.db
                 .run_read(move |connection| {
                     if v62 {

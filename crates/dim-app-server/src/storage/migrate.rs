@@ -3,10 +3,11 @@ use super::{
     compact::{EventColumns, decode_hex32, encode_event_id},
     identities, members, reclaim,
     sqlite::{
-        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, MODEL2_FORMAT, SCHEMA, UpgradeStage,
-        WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema, single_marker,
-        startup_note_path, store_bytes, try_lock_database, upgrade_additive_format_in_place,
-        upgrade_legacy_to_v61, violations, wal_path, write_startup_progress,
+        DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT, SCHEMA,
+        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema,
+        single_marker, startup_note_path, store_bytes, try_lock_database,
+        upgrade_additive_format_in_place, upgrade_legacy_to_v61, violations, wal_path,
+        write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -624,7 +625,7 @@ fn migrate_store_inner(
         (from, fk)
     };
 
-    if from >= MODEL2_FORMAT {
+    if from >= FORMAT_BEFORE_CONTENT_COMPRESSION {
         let upgraded = Connection::open(&path).map_err(error)?;
         functions(&upgraded)?;
         upgraded
