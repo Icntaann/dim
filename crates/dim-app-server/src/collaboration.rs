@@ -2748,6 +2748,13 @@ impl CollaborationSession {
             Err(RouteError::SessionClosing(_)) => Ok(()),
             Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. }) if closing => Ok(()),
             Err(RouteError::Owner { .. }) if closing => Ok(()),
+            Err(RouteError::Owner {
+                code: Some(code), ..
+            }) if matches!(code.as_str(), "Closed" | "closed")
+                && self.line_closed(branch_id).await =>
+            {
+                Ok(())
+            }
             Err(error) => Err(AgentError::from(error)),
         }
     }
