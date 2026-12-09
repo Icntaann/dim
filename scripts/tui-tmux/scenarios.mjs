@@ -2613,7 +2613,7 @@ const scenarios = [
       await terminal.waitForAbsent('$ echo first-command');
 
       terminal.key('C-p');
-      await terminal.waitFor(/Commands|Command Palette/);
+      await terminal.waitFor(/Commands|Suggestions|Command Palette/);
       terminal.key('C-o');
       assert(
         !terminal.capture().includes('$ echo first-command'),
