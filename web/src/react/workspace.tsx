@@ -37,6 +37,7 @@ import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline, type TimelineHandle } from "./timeline"
+import { WorkspaceChangesShortcut } from "./workspace-changes"
 
 const ui = useUiStore()
 const readSessions = () => sessions.summaries.filter((session) => !archive.hidden.includes(session.sessionId)).map((session) => ({ ...session }))
@@ -673,7 +674,8 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const visibleLines = view?.lines.filter(({ id: branchId }) => branchId === ROOT_BRANCH_ID || !hiddenBranches.some((entry) =>
     entry.sessionId === id && entry.branchId === branchId)) ?? []
   const hasBranches = visibleLines.some(({ id }) => id !== ROOT_BRANCH_ID)
-  const hasDetails = hasBranches || hasExtensions || delegations.overview !== undefined
+  const hasChanges = view?.methods.includes("session.files.changes")
+  const hasDetails = hasBranches || hasChanges || hasExtensions || delegations.overview !== undefined
   const showDetails = hasDetails && !showExtension
   const detailsLabel = text("Overview", "概览")
   const details = <>
@@ -689,15 +691,16 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
         </button>
       </li>)}</ul>
     </section>}
-    {hasExtensions && <div className="rw-overview-plugins">
-      <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
+    {(hasChanges || hasExtensions) && <div className="rw-overview-links">
+      {hasChanges && active && <WorkspaceChangesShortcut sessionId={id} connected={connected} />}
+      {hasExtensions && <ExtensionMenu sessionId={id} directory={directory} directoryError={directoryError} connected={connected} active={active} trigger={extensionTrigger}
         select={(value) => {
           setSheet(false)
           ui.extension = value
           ui.detailSessionId = id
           ui.detailOpen = true
           ui.detailFocused = true
-        }} />
+        }} />}
     </div>}
     {delegations.overview}
   </>

@@ -409,6 +409,27 @@ export function readFileCandidates(value: unknown): FileCandidate[] {
   })
 }
 
+export type ChangedFile = { path: string; status: "added" | "modified" }
+export type WorkspaceChanges = { kind: "not_repository" } | { kind: "repository"; files: ChangedFile[] }
+
+export function readWorkspaceChanges(value: unknown): WorkspaceChanges {
+  const at = "session.files.changes"
+  const source = obj(value, at)
+  const kind = str(source, "kind", at)
+  if (kind === "not_repository") return { kind }
+  if (kind !== "repository") return fail(`${at}.kind`, "a workspace status")
+  const files = arr(source.files, `${at}.files`).map((value, index): ChangedFile => {
+    const entry = `${at}.files[${index}]`
+    const file = obj(value, entry)
+    const path = str(file, "path", entry)
+    if (path.split("/").some((name) => name === "" || name === "." || name === "..")) return fail(`${entry}.path`, "a relative path")
+    const status = str(file, "status", entry)
+    if (status !== "added" && status !== "modified") return fail(`${entry}.status`, "a file change")
+    return { path, status }
+  })
+  return { kind, files }
+}
+
 /** The file reference returned by the Web Session upload endpoint. */
 export function readUploadedFile(value: unknown): { path: string; fileId: string; bytes: number } {
   const file = obj(value, "upload")

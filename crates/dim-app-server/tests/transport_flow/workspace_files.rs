@@ -179,6 +179,98 @@ async fn workspace_search_matches_the_session_search_and_shares_its_index() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_changes_lists_only_modified_and_added_paths_inside_its_workspace() {
+    let home = home();
+    let server = launch(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let root = tree();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    let cwd = root.join("src");
+    let created = client.rpc("session.create", json!({"cwd": cwd})).await;
+    assert_ok(&created);
+    let session = &created["result"]["sessionId"];
+    let method = "session.files.changes";
+    let params = json!({"sessionId": session});
+    let outside_git = client.rpc(method, params.clone()).await;
+    assert_eq!(
+        outside_git["result"],
+        json!({"kind": "not_repository"}),
+        "{outside_git}"
+    );
+
+    git(&["init"]);
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(root.join(".gitattributes"), "*.rs filter=test\n").unwrap();
+    std::fs::write(cwd.join("deleted.txt"), "to delete").unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-m",
+        "Initial",
+    ]);
+    let clean = client.rpc(method, params.clone()).await;
+    assert_eq!(
+        clean["result"],
+        json!({"kind": "repository", "files": []}),
+        "{clean}"
+    );
+
+    std::fs::write(cwd.join("notes/main.rs"), "unstaged").unwrap();
+    std::fs::write(cwd.join("notes_helper.rs"), "staged").unwrap();
+    std::fs::write(cwd.join("notes/new file.rs"), "staged new").unwrap();
+    git(&["add", "src/notes_helper.rs", "src/notes/new file.rs"]);
+    std::fs::write(cwd.join("scratch.rs"), "untracked").unwrap();
+    std::fs::write(cwd.join("ignored.txt"), "ignored").unwrap();
+    std::fs::write(root.join("notes.txt"), "outside workspace").unwrap();
+    std::fs::remove_file(cwd.join("deleted.txt")).unwrap();
+    git(&["config", "filter.test.clean", "touch git-filter-ran; cat"]);
+
+    let changes = client.rpc(method, params).await;
+    assert_ok(&changes);
+    assert!(!root.join("git-filter-ran").exists());
+    assert!(!cwd.join("git-filter-ran").exists());
+    assert_eq!(changes["result"]["kind"], "repository");
+    let mut files = changes["result"]["files"].as_array().unwrap().clone();
+    files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    assert_eq!(
+        files,
+        vec![
+            json!({"path":"notes/main.rs", "status":"modified"}),
+            json!({"path":"notes/new file.rs", "status":"added"}),
+            json!({"path":"notes_helper.rs", "status":"modified"}),
+            json!({"path":"scratch.rs", "status":"added"}),
+        ]
+    );
+    let refused = client
+        .rpc(method, json!({"sessionId": session, "cwd": root}))
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "invalid_params",
+        "{refused}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn search_limit_defaults_clamps_and_refuses_a_negative() {
     let home = home();
     let server = launch(&home).await;

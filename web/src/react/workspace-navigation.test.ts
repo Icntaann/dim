@@ -892,6 +892,43 @@ test("a direct untitled member link uses its latest active task title until a se
   }
 })
 
+test("the Overview reads changed paths for the current session only when Files opens", async () => {
+  const id = "changed-files-overview"
+  const method = "session.files.changes"
+  const session = readySession(id)
+  chat.views[id] = session
+  sessions.summaries = [summary(id)]
+  vi.spyOn(sessions, "refresh").mockResolvedValue()
+  vi.spyOn(chat, "open").mockImplementation(() => {})
+  vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+  const result = deferred()
+  const call = vi.spyOn(connection.client, "call").mockImplementation(async (name, _params, read) => {
+    if (name !== method) throw new Error(`Unexpected request: ${name}`)
+    return read(await result.promise)
+  })
+  try {
+    await withSettings(`/chat/${id}`, async host => {
+      const overview = () => host.querySelector<HTMLElement>('aside[aria-label="Overview"]')
+      expect(overview()).toBeNull()
+      await act(async () => { chat.views[id] = { ...session, methods: [method] } })
+      expect(call).not.toHaveBeenCalled()
+      await press(overview()!, "Files")
+      const dialog = document.querySelector('[role="dialog"]')!
+      expect(dialog.textContent).toContain("Reading Git status")
+      expect(call).toHaveBeenCalledExactlyOnceWith(method, { sessionId: id }, expect.any(Function))
+      await act(async () => result.resolve({ kind: "repository", files: [
+        { path: "src/core/turn.rs", status: "modified" }, { path: "src/readme.md", status: "added" },
+      ] }))
+      const src = [...dialog.querySelectorAll("details")].find(node => node.querySelector("summary")?.textContent === "src")!
+      expect(src.querySelector("details")?.querySelector("summary")?.textContent).toBe("core")
+      expect([...src.querySelectorAll("abbr")].map(node => node.textContent)).toEqual(["M", "A"])
+    })
+  } finally {
+    delete chat.views[id]
+    sessions.summaries = []
+  }
+})
+
 test("overview groups tasks by type without moving live chips or reminders", async () => {
   const id = "task-overview"
   const session = readySession(id)
