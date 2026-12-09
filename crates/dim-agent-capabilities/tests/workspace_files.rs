@@ -308,13 +308,38 @@ async fn atomic_mutations_preserve_native_security() {
         );
     }
 
+    fn group_of(descriptor: &[u8]) -> Vec<u8> {
+        let offset = u32::from_le_bytes(descriptor[8..12].try_into().unwrap()) as usize;
+        let length = 8 + 4 * descriptor[offset + 1] as usize;
+        descriptor[offset..offset + length].to_vec()
+    }
+
     let group = sid("S-1-5-32-545");
-    for tool in ["write", "edit"] {
+    for (tool, denied) in [
+        ("write", true),
+        ("edit", true),
+        ("write", false),
+        ("edit", false),
+    ] {
         let workspace = Workspace::new();
         workspace.put("file", b"before\n");
         let path = workspace.path("file");
+        let inherited = security(&path);
         set_group(&path, group);
-        deny_owner_rights(&path);
+        assert_ne!(
+            group_of(&security(&path)),
+            group_of(&inherited),
+            "{tool}: the target group is not the process default"
+        );
+        if denied {
+            let permissive = security(&path);
+            deny_owner_rights(&path);
+            assert_ne!(
+                security(&path),
+                permissive,
+                "{tool}: the target DACL was tightened"
+            );
+        }
         let before = security(&path);
         let reads = branch();
         workspace.read(&reads, "file").await;

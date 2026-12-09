@@ -238,15 +238,19 @@ fn write_locked(
         #[cfg(test)]
         hooks,
     )?;
-    if let Err(result) = written {
-        return done(result);
-    }
+    let warning = match written {
+        Ok(warning) => warning,
+        Err(result) => return done(result),
+    };
     let raw_revision = revision(&bytes);
     let result = wrote(
         if diff.is_some() {
-            format!("Wrote {display}")
+            format!("Wrote {display}{}", warning.unwrap_or_default())
         } else {
-            format!("Wrote {display}\nBefore/after comparison omitted: size limit exceeded.")
+            format!(
+                "Wrote {display}\nBefore/after comparison omitted: size limit exceeded.{}",
+                warning.unwrap_or_default()
+            )
         },
         json!({ "path": display, "bytesWritten": bytes.len(), "revision": hex(&raw_revision), "diff": diff }),
         display,
@@ -343,16 +347,21 @@ pub(super) fn write_target(
     expected: &[u8; 32],
     cancel: &CancellationToken,
     #[cfg(test)] hooks: super::MutationHooks,
-) -> Result<Result<(), ToolResult>, Cancelled> {
+) -> Result<Result<Option<String>, ToolResult>, Cancelled> {
     #[cfg(unix)]
     if original.is_none() {
-        return write_new_file(
-            target,
-            bytes,
-            display,
-            cancel,
-            #[cfg(test)]
-            hooks,
+        return Ok(
+            match write_new_file(
+                target,
+                bytes,
+                display,
+                cancel,
+                #[cfg(test)]
+                hooks,
+            )? {
+                Ok(()) => Ok(None),
+                Err(result) => Err(result),
+            },
         );
     }
     let path = target.path();
@@ -425,16 +434,24 @@ pub(super) fn write_target(
         hook(path);
     }
     Cancelled::check(cancel)?;
+    #[cfg(windows)]
+    let mut warning = None;
     if let Some(original) = original {
         if let Err(conflict) = validated_bytes(target, expected, display) {
             return Ok(Err(conflict));
         }
+        let current = match metadata_revision(original) {
+            Ok(current) => current,
+            Err(error) => return Ok(Err(write_failure(&error, display, false))),
+        };
         let same = target
             .open_regular()
             .ok()
             .and_then(Result::ok)
             .is_some_and(|current| same_identity(original, &current).unwrap_or(false))
-            && metadata_revision(original).ok().as_ref() == metadata_before.as_ref()
+            && metadata_before
+                .as_ref()
+                .is_some_and(|before| current == *before)
             && target.final_regular()
             && original
                 .metadata()
@@ -452,11 +469,32 @@ pub(super) fn write_target(
             )));
         }
         #[cfg(windows)]
-        if metadata_revision(&temporary.file).ok().as_ref() != metadata_before.as_ref() {
-            return Ok(Err(failed(
-                "Cannot preserve the file's owner, group or access control during replacement.",
-                json!({"code": "write_error"}),
-            )));
+        match crate::file_storage::windows::replacement_security(original, &temporary.file) {
+            Ok(crate::file_storage::windows::ReplacementSecurity::Preserved) => {}
+            Ok(crate::file_storage::windows::ReplacementSecurity::OwnerGroupChanged {
+                target_owner,
+                target_group,
+                staged_owner,
+                staged_group,
+            }) => {
+                let mut text = format!(
+                    "\n{display} kept its access control list, but its owner or group could not be preserved."
+                );
+                if target_owner != staged_owner {
+                    text.push_str(&format!("\nOwner: {target_owner} became {staged_owner}."));
+                }
+                if target_group != staged_group {
+                    text.push_str(&format!("\nGroup: {target_group} became {staged_group}."));
+                }
+                warning = Some(text);
+            }
+            Ok(crate::file_storage::windows::ReplacementSecurity::AccessControlChanged) => {
+                return Ok(Err(failed(
+                    "Cannot preserve the file's access control during replacement.",
+                    json!({"code": "write_error"}),
+                )));
+            }
+            Err(error) => return Ok(Err(write_failure(&error, display, false))),
         }
     }
     Cancelled::check(cancel)?;
@@ -483,9 +521,12 @@ pub(super) fn write_target(
     }
     drop(temporary);
     #[cfg(unix)]
-    return sync_parent(target, path, display);
+    return Ok(match sync_parent(target, path, display)? {
+        Ok(()) => Ok(None),
+        Err(result) => Err(result),
+    });
     #[cfg(not(unix))]
-    Ok(Ok(()))
+    Ok(Ok(warning))
 }
 
 #[cfg(unix)]

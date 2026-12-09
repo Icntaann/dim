@@ -329,7 +329,7 @@ fn edit_locked(
         Err(error) => return done(error.into_result()),
     };
     Cancelled::check(cancel)?;
-    if let Err(result) = write_target(
+    let warning = match write_target(
         &target,
         &written,
         display,
@@ -343,11 +343,12 @@ fn edit_locked(
             before_sync: None,
         },
     )? {
-        return done(result);
-    }
+        Ok(warning) => warning,
+        Err(result) => return done(result),
+    };
     let raw_revision = revision(&written);
     let result = wrote(
-        format!("Edited {display}"),
+        format!("Edited {display}{}", warning.unwrap_or_default()),
         json!({
             "path": display,
             "replacementCount": count,
