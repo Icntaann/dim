@@ -555,10 +555,7 @@ mod tests {
             ["✓ Ran 1 command (Check the CLI), read 1 file"]
         );
         for detail in [Detail::Summary, Detail::Expanded] {
-            assert_eq!(
-                drawn(&titled, detail, 100)[0],
-                "✓ Ran 1 command (Check the CLI), read 1 file"
-            );
+            assert_eq!(drawn(&titled, detail, 100)[0], drawn(&rows, detail, 100)[0]);
         }
     }
 
@@ -608,13 +605,14 @@ mod tests {
                 Some("ok"),
             ),
         ];
-        let header = "✓ Ran 2 commands (Run the tests · Build the app)";
-        assert_eq!(drawn(&rows, Detail::Collapsed, 80), [header]);
-        assert_eq!(drawn(&rows, Detail::Summary, 80)[0], header);
-        assert_eq!(drawn(&rows, Detail::Expanded, 80)[0], header);
         assert_eq!(
-            drawn_fullscreen(&rows, Detail::Collapsed, 80)[0],
-            format!("▸ {header}")
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Ran 2 commands (Run the tests · Build the app)"]
+        );
+        assert_eq!(drawn(&rows, Detail::Summary, 80)[0], "✓ Ran 2 commands");
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 80),
+            ["▸ ✓ Ran 2 commands (Run the tests · Build the app)"]
         );
     }
 
@@ -638,6 +636,12 @@ mod tests {
         assert_eq!(
             drawn(&failed, Detail::Collapsed, 100),
             ["✓ Ran 2 commands (Run the tests · cargo) · 1 failed"]
+        );
+        assert_eq!(drawn(&rows, Detail::Summary, 100)[0], "✓ Ran 2 commands");
+        assert_eq!(drawn(&rows, Detail::Expanded, 100)[0], "✓ Ran 2 commands");
+        assert_eq!(
+            drawn(&failed, Detail::Summary, 100)[0],
+            "✓ Ran 2 commands · 1 failed"
         );
 
         let untitled = [
@@ -664,7 +668,10 @@ mod tests {
         let header = "✓ Ran 2 commands (Check the CLI · npm), read 1 file";
         assert_eq!(drawn(&rows, Detail::Collapsed, 140), [header]);
         for detail in [Detail::Summary, Detail::Expanded] {
-            assert_eq!(drawn(&rows, detail, 140)[0], header);
+            assert_eq!(
+                drawn(&rows, detail, 140)[0],
+                "✓ Ran 2 commands, read 1 file"
+            );
         }
 
         let mut untitled = rows.clone();
