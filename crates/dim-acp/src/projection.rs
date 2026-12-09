@@ -285,13 +285,6 @@ fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
         .filter(|value| !value.trim().is_empty())
 }
 
-fn title_argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
-    input
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-}
-
 fn number(input: &Value, field: &str) -> Option<u64> {
     input.get(field).and_then(Value::as_u64)
 }
@@ -397,7 +390,7 @@ pub(crate) fn presentation(
             Vec::new(),
         ),
         "exec" | "execute" => (
-            title_argument(input, "title")
+            argument(input, "title")
                 .or_else(|| argument(input, "command"))
                 .map(one_line)
                 .unwrap_or_else(|| name.to_owned()),
@@ -406,8 +399,8 @@ pub(crate) fn presentation(
         ),
         "agent" => {
             let action = argument(input, "action").unwrap_or("");
-            let title = title_argument(input, "title")
-                .or_else(|| title_argument(input, "taskTitle"))
+            let title = argument(input, "title")
+                .or_else(|| argument(input, "taskTitle"))
                 .unwrap_or(action);
             let title = match argument(input, "agentId") {
                 Some(agent) => format!("{title} · {agent}"),
@@ -424,14 +417,14 @@ pub(crate) fn presentation(
             )
         }
         "skill" => (
-            title_argument(input, "skill_name")
+            argument(input, "skill_name")
                 .map(|skill| format!("Skill: {skill}"))
                 .unwrap_or_else(|| "Skill".to_owned()),
             acp::ToolKind::Other,
             Vec::new(),
         ),
         "codemode" => (
-            title_argument(input, "title")
+            argument(input, "title")
                 .map(one_line)
                 .unwrap_or_else(|| "Run code".to_owned()),
             acp::ToolKind::Execute,
@@ -499,8 +492,14 @@ pub(crate) fn presentation(
             Vec::new(),
         ),
         _ => (
-            mcp.map(|identity| format!("{}/{}", identity.display_server(), identity.tool_name))
-                .unwrap_or_else(|| name.to_owned()),
+            mcp.map(|identity| {
+                one_line(&format!(
+                    "{}/{}",
+                    identity.display_server(),
+                    identity.tool_name
+                ))
+            })
+            .unwrap_or_else(|| name.to_owned()),
             acp::ToolKind::Other,
             Vec::new(),
         ),
@@ -521,7 +520,7 @@ pub(crate) fn approval_presentation(
 ) -> Presentation {
     let mut presentation = presentation(cwd, name, input, mcp);
     if matches!(name, "exec" | "execute")
-        && title_argument(input, "title").is_none()
+        && argument(input, "title").is_none()
         && !reason.trim().is_empty()
     {
         presentation.title = reason.to_owned();
@@ -1081,12 +1080,19 @@ mod tests {
         assert_eq!(argument(&input, "path"), Some(" src/parser.rs "));
         assert_eq!(argument(&input, "command"), Some("  echo  hi  "));
         assert_eq!(argument(&json!({"path":"   "}), "path"), None);
-        assert_eq!(title_argument(&input, "title"), None);
+        assert_eq!(argument(&input, "title"), None);
         assert_eq!(
-            title_argument(&json!({"title":"  Run  tests  "}), "title"),
+            argument(&json!({"title":"  Run  tests  "}), "title"),
             Some("  Run  tests  "),
             "one_line normalizes a displayed title, so the raw argument keeps its edges"
         );
+    }
+
+    #[test]
+    fn a_multiline_mcp_tool_name_stays_one_line() {
+        let identity = McpToolIdentity::new("server", "a\nb").expect("a complete identity");
+        let action = presentation(Path::new("/"), "mcp_tool", &json!({}), Some(&identity));
+        assert_eq!(action.title, "server/a b");
     }
 
     #[test]
