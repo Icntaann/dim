@@ -362,24 +362,27 @@ fn project(
         .filter(|item| item.call().parent.is_some())
         .collect();
     let sections = ordered_sections(&roots);
-    let mut header = header_spans(&roots, &sections);
-    if let Some(first) = header.first_mut() {
-        first.text = capitalize(&first.text);
-    }
-    if !children.is_empty() {
-        let calls = counted(children.len(), TOOL_CALL);
-        header.push(span(format!(" · {calls}"), Tone::Muted));
-    }
+    let mut header = header_spans(&roots, &sections, true);
+    let mut plain_header = header_spans(&roots, &sections, false);
     let started = items.iter().filter(|item| !item.rejected()).count();
     let failed = items
         .iter()
         .filter(|item| !item.rejected() && item.call().state == State::Failed)
         .count();
-    if failed > 0 && failed < started {
-        header.push(span(
-            tf(" · {count} failed", &[("count", &failed.to_string())]),
-            Tone::Danger,
-        ));
+    for base in [&mut header, &mut plain_header] {
+        if let Some(first) = base.first_mut() {
+            first.text = capitalize(&first.text);
+        }
+        if !children.is_empty() {
+            let calls = counted(children.len(), TOOL_CALL);
+            base.push(span(format!(" · {calls}"), Tone::Muted));
+        }
+        if failed > 0 && failed < started {
+            base.push(span(
+                tf(" · {count} failed", &[("count", &failed.to_string())]),
+                Tone::Danger,
+            ));
+        }
     }
     let title = single_card_title(&roots, &children);
 
@@ -459,9 +462,9 @@ fn project(
         };
     }
 
-    let mut expanded_header = header.clone();
+    let mut expanded_header = plain_header.clone();
     if let Some(title) = &title {
-        expanded_header = titled_header(title, &header);
+        expanded_header = titled_header(title, &plain_header);
     }
     let mut expanded = vec![header_line(0, mark, expanded_header.clone())];
     for run in section_runs(&roots) {
@@ -474,7 +477,7 @@ fn project(
         append_section(&mut expanded, run[0].section(), &run, true);
     }
 
-    let mut summary = vec![header_line(0, mark, header.clone())];
+    let mut summary = vec![header_line(0, mark, plain_header.clone())];
     for item in roots.iter().chain(children.iter()) {
         if item.section() == Section::Program {
             continue;
@@ -495,7 +498,11 @@ fn project(
             }
         }
     }
-    let mut collapsed_header = expanded_header;
+    let mut collapsed_header = if title.is_some() {
+        expanded_header.clone()
+    } else {
+        header.clone()
+    };
     let titled_commands = roots
         .iter()
         .any(|item| matches!(item, Item::Command { call, .. } if call.title().is_some()));
@@ -1010,11 +1017,11 @@ fn explore_command(
     }
 }
 
-fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
+fn header_spans(items: &[&Item<'_>], sections: &[Section], with_titles: bool) -> Vec<Span> {
     if let [section] = sections {
         if *section == Section::Command && items.len() > 1 {
             let mut spans = phrase(PhraseKey::Command, items);
-            if let Some(titles) = command_title_spans(items) {
+            if with_titles && let Some(titles) = command_title_spans(items) {
                 spans.extend(titles);
             }
             return spans;
@@ -1042,7 +1049,8 @@ fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
             .filter(|item| phrase_key(item) == key)
             .collect();
         spans.extend(phrase(key, &members));
-        if key == PhraseKey::Command
+        if with_titles
+            && key == PhraseKey::Command
             && let Some(titles) = command_title_spans(&members)
         {
             spans.extend(titles);
