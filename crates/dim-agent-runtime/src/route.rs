@@ -86,14 +86,14 @@ impl From<RouteError> for crate::AgentError {
                 message,
                 ..
             } => match code.as_str() {
-                "InvalidInput" => crate::AgentError::InvalidInput(message),
+                "InvalidInput" | "invalid_input" => crate::AgentError::InvalidInput(message),
                 "Closed" | "closed" => crate::AgentError::Closed(message),
                 "UnknownBranch" => crate::AgentError::UnknownBranch(message),
                 "BranchEnded" => crate::AgentError::BranchEnded(message),
                 "InputBlocked" => crate::AgentError::InputBlocked(message),
                 "PublicationUnknown" => crate::AgentError::PublicationUnknown(message),
-                "StorageBusy" => crate::AgentError::StorageBusy(message),
-                "Cancelled" => crate::AgentError::Cancelled(message),
+                "StorageBusy" | "storage_busy" => crate::AgentError::StorageBusy(message),
+                "Cancelled" | "cancelled" => crate::AgentError::Cancelled(message),
                 "Reloading" | "reloading" => crate::AgentError::Reloading(message),
                 "AmbiguousSubmission" => crate::AgentError::AmbiguousSubmission(message),
                 _ => crate::AgentError::fault(name, message),
@@ -425,6 +425,13 @@ impl SessionScope {
         if let Some(session) = self.session.upgrade() {
             session.activity.faults().report(fault.into());
         }
+    }
+
+    pub fn failure(&self) -> Option<crate::SessionFault> {
+        self.session
+            .upgrade()
+            .and_then(|session| session.activity.faults().failure())
+            .map(crate::SessionFault::from)
     }
 
     pub async fn keep<F>(
@@ -857,6 +864,18 @@ mod tests {
         assert!(matches!(
             AgentError::from(owner(remote("closed", "branch is closed"))),
             AgentError::Closed(_)
+        ));
+        assert!(matches!(
+            AgentError::from(owner(remote("invalid_input", "duplicate target"))),
+            AgentError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            AgentError::from(owner(remote("cancelled", "cancelled"))),
+            AgentError::Cancelled(_)
+        ));
+        assert!(matches!(
+            AgentError::from(owner(remote("storage_busy", "busy"))),
+            AgentError::StorageBusy(_)
         ));
         let permanent = owner(remote(
             "not_reloadable",

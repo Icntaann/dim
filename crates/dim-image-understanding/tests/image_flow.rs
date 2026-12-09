@@ -708,13 +708,13 @@ async fn attach_image(
         .await
         .unwrap();
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let source = ImageSource {
@@ -764,13 +764,13 @@ fn selection(model_id: &str, vision: bool, session: &str) -> ModelSelection {
 }
 async fn configure_model(session: &Session, branch: &str, model_id: &str, vision: bool) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(selection(model_id, vision, session.id())),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(selection(model_id, vision, session.id())),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }

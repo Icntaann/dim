@@ -300,13 +300,13 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
     for (index, input) in image_inputs.chain(text_inputs).enumerate() {
         if index == 4 {
             session
-                .configure(
-                    ConfigureUpdate {
-                        model: Some(text.clone()),
-                        ..Default::default()
-                    },
-                    "main",
-                )
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+                .unwrap()
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    model: Some(text.clone()),
+                    ..Default::default()
+                })
                 .await
                 .unwrap();
         }

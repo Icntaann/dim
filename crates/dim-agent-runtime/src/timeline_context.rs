@@ -409,16 +409,6 @@ impl BranchRuntime {
         self.ctx
             .get_at::<StateCell<S>>(&self.scope.key::<StateCell<S>>())
     }
-    pub(crate) async fn configure(&self, update: ConfigureUpdate) -> Result<ConfigureOutcome> {
-        if self.close.started() {
-            return Err(AgentError::Closed(self.id().into()));
-        }
-        let control = self
-            .ctx
-            .get_at::<dyn ConfigureControl>(&self.scope.key::<dyn ConfigureControl>())
-            .ok_or_else(|| AgentError::Build("ConfigureControl is not installed".into()))?;
-        control.configure(update).await
-    }
     pub(crate) async fn input(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
         self.input_commit(data).await.map(|(event, _)| event)
     }

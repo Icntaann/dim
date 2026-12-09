@@ -305,17 +305,18 @@ async fn adopt_profile(
             .line_call(LineCall::new(
                 branch_id.clone(),
                 "prompt",
-                "adoptSources",
+                "configure",
                 vec![
-                    serde_json::to_value(dim_agent_capabilities::prompt::PromptAdoption {
+                    serde_json::to_value(dim_agent_capabilities::prompt::PromptConfigure {
                         model,
                         sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
                             target,
                             entry,
                             version: None,
                         }],
+                        reload: Vec::new(),
                     })
-                    .expect("a prompt adoption is data"),
+                    .expect("a prompt configure is data"),
                 ],
             ))
             .await

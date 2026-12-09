@@ -342,40 +342,41 @@ pub struct ContextUsage {
     pub estimated_input_tokens: f64,
     pub baseline_source: BaselineSource,
 }
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, thiserror::Error)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[error("{message}")]
-pub struct ContextUsageError {
-    pub kind: ContextUsageErrorKind,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ContextUsageErrorKind {
-    NotConfigured,
-    NotReady,
-    Model,
-    Read,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ContextUsageError {
+    #[error("{message}")]
+    NotConfigured { message: String },
+    #[error("{message}")]
+    NotReady { message: String },
+    #[error("{message}")]
+    Model { message: String },
+    #[error("{message}")]
+    Read { message: String },
+    #[error("{message}")]
+    Closed { message: String },
+    #[error("{message}")]
+    Reloading { message: String },
 }
 
 impl From<ContextOpError> for ContextUsageError {
     fn from(error: ContextOpError) -> Self {
-        let kind = match &error {
-            ContextOpError::NotConfigured => ContextUsageErrorKind::NotConfigured,
-            ContextOpError::NotReady => ContextUsageErrorKind::NotReady,
-            ContextOpError::Model(_) => ContextUsageErrorKind::Model,
-            ContextOpError::Read(_) => ContextUsageErrorKind::Read,
-        };
-        Self {
-            kind,
-            message: error.to_string(),
+        let message = error.to_string();
+        match error {
+            ContextOpError::NotConfigured => Self::NotConfigured { message },
+            ContextOpError::NotReady => Self::NotReady { message },
+            ContextOpError::Model(_) => Self::Model { message },
+            ContextOpError::Read(AgentError::Closed(_) | AgentError::BranchEnded(_)) => {
+                Self::Closed { message }
+            }
+            ContextOpError::Read(AgentError::Reloading(_)) => Self::Reloading { message },
+            ContextOpError::Read(_) => Self::Read { message },
         }
     }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
-pub enum ContextOpError {
+pub(crate) enum ContextOpError {
     #[error("Context is not configured; adopt a model first")]
     NotConfigured,
     #[error("Context usage will be available after the next model request")]
@@ -414,6 +415,7 @@ pub struct ContextPreparationOwner {
     >,
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
+    plugin_lifecycle: CancellationToken,
 }
 impl ContextPreparationOwner {
     pub(crate) fn provide_projection(&self, source: &ContextPrepareData, context: StreamedContext) {
@@ -834,15 +836,37 @@ impl ContextPreparationOwner {
         }
     }
 
-    pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+    fn ensure_open(&self) -> std::result::Result<(), ContextUsageError> {
+        if self.lifecycle.phase() >= BranchPhase::Closing {
+            return Err(ContextUsageError::Closed {
+                message: "ContextPreparation is closed".into(),
+            });
+        }
+        if self.plugin_lifecycle.is_cancelled() {
+            return Err(ContextUsageError::Reloading {
+                message: CAPABILITY_RELOADING.into(),
+            });
+        }
+        if self.state.lock().unwrap().closed {
+            return Err(ContextUsageError::Closed {
+                message: "ContextPreparation is closed".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub async fn usage(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+        self.ensure_open()?;
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
-        self.usage(cancel).await.map_err(ContextUsageError::from)
+        self.read_usage(cancel)
+            .await
+            .map_err(ContextUsageError::from)
     }
 }
 
 impl ContextPreparationOwner {
-    pub async fn usage(
+    async fn read_usage(
         &self,
         cancel: CancellationToken,
     ) -> std::result::Result<ContextUsage, ContextOpError> {
@@ -1036,9 +1060,11 @@ impl DynPlugin for ContextPreparationPlugin {
                     .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?,
                 timeline,
                 lifecycle,
+                plugin_lifecycle: ctx.cancellation_token(),
             });
             let owner = service.clone();
             ctx.effect(move || async move {
+                owner.plugin_lifecycle.cancel();
                 {
                     let mut state = owner.state.lock().unwrap();
                     state.closed = true;
@@ -1195,8 +1221,8 @@ pub mod face {
 
     #[rutis::service]
     impl ContextPreparation {
-        pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
-            self.0.usage_now().await
+        pub async fn usage(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+            self.0.usage().await
         }
     }
 }

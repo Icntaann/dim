@@ -160,19 +160,19 @@ async fn create_session(client: &mut Client) -> String {
 
 async fn configure_main(session: &dim_agent_runtime::Session, model: &str) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }

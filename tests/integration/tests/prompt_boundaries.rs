@@ -89,19 +89,19 @@ async fn rejected_prompt_load_does_not_publish_or_poison_the_pending_load() {
         .unwrap();
 
     let first = tokio::spawn({
-        let session = session.clone();
+        let prompt = session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap();
         async move {
-            session
-                .configure(
-                    ConfigureUpdate {
-                        sources: vec![PromptSourceTarget {
-                            source: "blocked".into(),
-                            scope: scope("main"),
-                        }],
-                        model: None,
-                    },
-                    "main",
-                )
+            prompt
+                .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                    reload: vec![PromptSourceTarget {
+                        source: "blocked".into(),
+                        scope: scope("main"),
+                    }],
+                    ..Default::default()
+                })
                 .await
         }
     });
@@ -112,18 +112,19 @@ async fn rejected_prompt_load_does_not_publish_or_poison_the_pending_load() {
         .iter()
         .filter(|event| matches!(event.kind, EventKind::PromptConfigureRequest(_)))
         .count();
+    let prompt = session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap();
     let second = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        session.configure(
-            ConfigureUpdate {
-                sources: vec![PromptSourceTarget {
-                    source: "other".into(),
-                    scope: scope("main"),
-                }],
-                model: None,
-            },
-            "main",
-        ),
+        prompt.configure(dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![PromptSourceTarget {
+                source: "other".into(),
+                scope: scope("main"),
+            }],
+            ..Default::default()
+        }),
     )
     .await
     .expect("registration rejection must be immediate");
@@ -135,7 +136,10 @@ async fn rejected_prompt_load_does_not_publish_or_poison_the_pending_load() {
         .count();
     release.notify_one();
 
-    assert!(matches!(second, Err(AgentError::InvalidInput(_))));
+    assert!(matches!(
+        second,
+        Err(dim_agent_capabilities::prompt::PromptConfigureError::InvalidInput { .. })
+    ));
     assert_eq!(requests_after, requests_before);
     assert_eq!(
         tokio::time::timeout(std::time::Duration::from_secs(1), first)
@@ -211,24 +215,26 @@ async fn rewritten_control_identity_is_registered_without_leaking_activity() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
+        let prompt = session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            session.configure(
-                ConfigureUpdate {
-                    sources: vec![PromptSourceTarget {
-                        source: "rules".into(),
-                        scope: scope("main"),
-                    }],
-                    model: Some(ModelSelection {
-                        provider_id: "mock".into(),
-                        model_id: "rewritten-control".into(),
-                        capability_snapshot: None,
-                        config: None,
-                        metadata: None,
-                    }),
-                },
-                "main",
-            ),
+            prompt.configure(dim_agent_capabilities::prompt::PromptConfigure {
+                reload: vec![PromptSourceTarget {
+                    source: "rules".into(),
+                    scope: scope("main"),
+                }],
+                model: Some(ModelSelection {
+                    provider_id: "mock".into(),
+                    model_id: "rewritten-control".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                sources: Vec::new(),
+            }),
         )
         .await
         .expect("rewritten control must settle the caller");
@@ -355,16 +361,16 @@ async fn scope_ended_in_committed_tail_supersedes_loading_result() {
         .await
         .unwrap();
     let result = session
-        .configure(
-            ConfigureUpdate {
-                sources: vec![PromptSourceTarget {
-                    source: "task rules".into(),
-                    scope,
-                }],
-                model: None,
-            },
-            "main",
-        )
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            reload: vec![PromptSourceTarget {
+                source: "task rules".into(),
+                scope,
+            }],
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(result, ConfigureOutcome::Superseded);
@@ -486,16 +492,16 @@ async fn scope_retirement_rejects_inconsistent_before_batches_and_retries_after_
             )
             .unwrap();
         session
-            .configure(
-                ConfigureUpdate {
-                    sources: vec![PromptSourceTarget {
-                        source: "task-rules".into(),
-                        scope: task.clone(),
-                    }],
-                    model: None,
-                },
-                "main",
-            )
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                reload: vec![PromptSourceTarget {
+                    source: "task-rules".into(),
+                    scope: task.clone(),
+                }],
+                ..Default::default()
+            })
             .await
             .unwrap();
         session.idle("main").await.unwrap();

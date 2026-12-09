@@ -690,9 +690,16 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         metadata.run_id = Some("old-run".into());
         metadata.trace_id = Some("old-trace".into());
         metadata.turn_id = Some("old-turn".into());
-        dim_agent_capabilities::prompt::configure_loaded(
-            lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>()).unwrap(),
-            Some(startup.clone()), Vec::new()).await.unwrap();
+        lead_session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(startup.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let cut = lead_session.sequence("main").unwrap();
         let child = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions {
             prompt: "Startup inheritance child".into(),
@@ -717,9 +724,16 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
             if branch == "main" {
                 let revision = client.rpc("collaboration.model_policy", json!({})).await["result"]["revision"].as_str().unwrap().to_owned();
                 set(&mut client, &revision, policy.clone()).await;
-                dim_agent_capabilities::prompt::configure_loaded(
-            lead_session.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>()).unwrap(),
-            Some(startup.clone()), Vec::new()).await.unwrap();
+                lead_session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(startup.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
             }
             let before = configs.lock().unwrap().len();
             let through = lead_session.sequence(branch).unwrap();

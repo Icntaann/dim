@@ -2,7 +2,7 @@ use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
-use dim_agent_runtime::{BranchLifecycle, ConfigureUpdate, Dispatcher, Timeline};
+use dim_agent_runtime::{BranchLifecycle, Dispatcher, Timeline};
 use dim_agent_types::{
     ContextConfiguredData, EventKind, ModelConfiguration, PromptChange, PromptChangeReason,
     PromptChangedData, PromptDelivery, PromptEntry, PromptScope,
@@ -81,19 +81,19 @@ fn row<'a>(rows: &'a [Value], id: &str) -> &'a Value {
 
 async fn adopt(session: &dim_agent_runtime::Session, branch: &str, model: &str) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                ..Default::default()
-            },
-            branch,
-        )
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
@@ -1206,26 +1206,26 @@ async fn adopt_with_startup(
     explicit: bool,
 ) {
     session
-        .configure(
-            ConfigureUpdate {
-                model: Some(dim_agent_types::ModelSelection {
-                    provider_id: "mock".into(),
-                    model_id: model.into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: Some(dim_agent_types::RequestMetadata {
-                        startup: Some(dim_agent_types::ModelStartup {
-                            connection: None,
-                            auto_compact_window: window,
-                            auto_compact_window_explicit: explicit,
-                        }),
-                        ..Default::default()
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(dim_agent_types::ModelSelection {
+                provider_id: "mock".into(),
+                model_id: model.into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: Some(dim_agent_types::RequestMetadata {
+                    startup: Some(dim_agent_types::ModelStartup {
+                        connection: None,
+                        auto_compact_window: window,
+                        auto_compact_window_explicit: explicit,
                     }),
+                    ..Default::default()
                 }),
-                ..Default::default()
-            },
-            branch,
-        )
+            }),
+            ..Default::default()
+        })
         .await
         .unwrap();
 }
