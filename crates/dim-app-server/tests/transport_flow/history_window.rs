@@ -1501,6 +1501,11 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
         .as_str()
         .unwrap()
         .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":child}))
+            .await,
+    );
     let ended = client
         .rpc(
             "session.branch_end",
@@ -1635,13 +1640,51 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
         .rpc(
             "session.history.display",
             json!({
-                "sessionId":id,"branchId":child,"tail":true,"transcript":true,"entries":4,"limit":64
+                "sessionId":id,"branchId":child,"tail":true,"transcript":true,"entries":5,"limit":64
             }),
         )
         .await;
     assert_ok(&ended_page);
     assert_eq!(ended_page["result"]["done"], true);
     let ended_items = ended_page["result"]["items"].as_array().unwrap();
+    let ended_anchors: Vec<_> = ended_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                (
+                    item["type"].as_str().unwrap(),
+                    item["name"].as_str().unwrap()
+                ),
+                ("input", "message")
+                    | ("step", "model-output-end")
+                    | ("turn", "end")
+                    | ("branch", "end")
+            )
+        })
+        .collect();
+    assert_eq!(ended_anchors.len(), 5, "{ended_page}");
+    assert_eq!(
+        ended_anchors
+            .iter()
+            .filter(|item| item["type"] == "input" && item["name"] == "message")
+            .count(),
+        2,
+        "{ended_page}"
+    );
+    assert!(
+        ended_anchors.iter().any(|item| {
+            item["type"] == "step"
+                && item["name"] == "model-output-end"
+                && item["data"]["status"] == "completed"
+        }),
+        "ended branch carries its completed model-output-end anchor: {ended_page}"
+    );
+    assert!(
+        ended_anchors.iter().any(|item| {
+            item["type"] == "turn" && item["name"] == "end" && item["data"]["status"] == "completed"
+        }),
+        "ended branch carries its completed turn/end anchor: {ended_page}"
+    );
     assert!(
         ended_items
             .iter()
