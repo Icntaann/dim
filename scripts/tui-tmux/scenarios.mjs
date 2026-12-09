@@ -2582,16 +2582,15 @@ const scenarios = [
       await tui.setup({
         config: {permission: 'full-access'},
         respond: (request) => {
-          if ((request.tools ?? []).length === 0) {
-            return {
-              thinking: 'Check the fixture before running both commands.',
-              toolCalls: [
-                {name: 'exec', arguments: {command: 'echo first-command', title: 'First command'}},
-                {name: 'exec', arguments: {command: 'echo second-command', title: 'Second command'}},
-              ],
-            };
-          }
-          return {text: ANSWER};
+          if (lastMessage(request).role === 'tool') return {text: ANSWER};
+          if ((request.tools ?? []).length === 0) return {text: ANSWER};
+          return {
+            thinking: 'Check the fixture before running both commands.',
+            toolCalls: [
+              {name: 'exec', arguments: {command: 'echo first-command', title: 'First command'}},
+              {name: 'exec', arguments: {command: 'echo second-command', title: 'Second command'}},
+            ],
+          };
         },
       });
       const terminal = await tui.launch(mode === 'fullscreen' ? ['--fullscreen'] : [], {
