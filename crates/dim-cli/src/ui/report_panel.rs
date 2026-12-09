@@ -346,9 +346,22 @@ impl Panel {
         } else {
             Some(self.draft_controls())
         };
+        // The control list changes length when the advanced area folds or a
+        // reply hides a row; clamp the focus so navigation never panics.
         let (count, draft_control) = match &controls {
-            Some(controls) => (controls.len(), Some(controls[self.focus])),
-            None => (self.result_controls().len(), None),
+            Some(controls) => {
+                if self.focus >= controls.len() {
+                    self.focus = controls.len() - 1;
+                }
+                (controls.len(), Some(controls[self.focus]))
+            }
+            None => {
+                let count = self.result_controls().len();
+                if self.focus >= count {
+                    self.focus = count - 1;
+                }
+                (count, None)
+            }
         };
         match key.code {
             KeyCode::PageDown => self

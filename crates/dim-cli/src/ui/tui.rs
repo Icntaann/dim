@@ -26917,6 +26917,30 @@ mod tests {
                 0,
                 "a cancelled save must not write the ZIP"
             );
+            // After the cancel folds the advanced area the focus may sit
+            // past the shorter control list (the Cancel reply does not reset
+            // it): navigation keys clamp instead of panicking.
+            let late_failed = Reply::Failed {
+                message: "cancelled".into(),
+                draft_missing: false,
+                draft_expired: false,
+            };
+            app.apply(Update::ReportReply {
+                panel,
+                reply: late_failed,
+            });
+            press(&mut app, KeyCode::Up);
+            press(&mut app, KeyCode::Enter);
+            let Some(Prompt::Report(report)) = &app.prompt else {
+                panic!("expected result panel after clamped navigation")
+            };
+            let screen = report
+                .render(110, 30, &app.palette)
+                .iter()
+                .map(|line| crate::ui::render::panel::strip_escapes(line).to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(screen.contains(t("Report ready")), "{screen}");
         }
     }
 
