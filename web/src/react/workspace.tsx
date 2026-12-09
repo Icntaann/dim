@@ -23,6 +23,7 @@ import { CommandPalette, useCommandPalette, type CommandName, type SkillChoice }
 import { ModelPicker, type PickerHandle } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
 import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
+import { ErrorReport, type ErrorReportTarget } from "./error-report"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
 import { FileMentions, projectFileSearch, useFileMentions } from "./file-mentions"
 import { McpSettings } from "./mcp-settings"
@@ -797,6 +798,8 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const composer = useRef<ComposerHandle>(null)
   const timeline = useRef<TimelineHandle>(null)
   const [action, setAction] = useState<ConversationAction>()
+  const [report, setReport] = useState<ErrorReportTarget>()
+  useEffect(() => { if (!active) setReport(undefined) }, [active])
   const isDefault = branchId === session.defaultBranchId
   const branch = isDefault ? session : session.branches[branchId]
   const loading = branch === undefined || branch.status === "loading"
@@ -812,6 +815,19 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const canBranch = canCompose && (branchId === ROOT_BRANCH_ID || branchId === session.defaultBranchId) && connection.supports("session.branch_create")
   const canForkMessage = ready && !sessionReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
   const forkCut = branch?.lastTurnEnd
+  const canReport = active && connected && session.status === "ready" &&
+    ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].every((method) => session.methods.includes(method))
+
+  const loadCitationSource = useCallback(async (id: string, signal: AbortSignal) => {
+    while (!signal.aborted) {
+      const view = chat.views[session.sessionId]
+      const line = view?.defaultBranchId === branchId ? view : view?.branches[branchId]
+      if (!line) return false
+      if (line.rows.some((row) => row.kind === "user" ? row.inputId === id : row.kind === "assistant" && row.sourceId === id)) return true
+      if (!line.earlier || !await chat.loadEarlier(session.sessionId, branchId)) return false
+    }
+    return false
+  }, [session.sessionId, branchId])
 
   async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
     if (selected.kind === "branch") {
@@ -827,14 +843,16 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
 
   return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     working={ready && branch?.running && !branch.stopping && !pending}
-    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError?.message ?? ""} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
+    loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
     actions={{
       taskReference, openLine,
+      report: canReport ? setReport : undefined,
       quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,
       branch: canBranch ? (cut, text) => setAction({ kind: "branch", cut, text }) : undefined,
       fork: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "before-message" }) : undefined,
       forkTurn: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "after-turn" }) : undefined,
     }}
+    loadCitationSource={loadCitationSource}
     loadEarlier={() => chat.loadEarlier(session.sessionId, branchId)}>
     {(failed || retrying) && <div className="rw-line-load-error">
       {failed && <p className="rw-error" role="alert">{centreFailed ? session.error : branch?.error}</p>}
@@ -859,6 +877,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   </Timeline>
   {loading && !failed && !retrying && <ConversationLoading />}
   {active && !sessionReadOnly && action && <ConversationActionDialog action={action} close={() => setAction(undefined)} run={perform} />}
+  {active && report && <ErrorReport sessionId={session.sessionId} branchId={branchId} target={report} connected={connected} close={() => setReport(undefined)} />}
   </>
 }
 

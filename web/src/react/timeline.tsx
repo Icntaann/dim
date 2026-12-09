@@ -9,10 +9,13 @@ import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
 import type { AccountUsage } from "../rpc/management"
 import type { ImageBlock, ModelRetryProgress, QueuedInput } from "../rpc/protocol"
+import type { HistoryReadFailure } from "../stores/chat"
+import { useToastStore } from "../stores/toast"
 import { citationCommentPrefix, citationExcerpt, type CitationOrigin, type CitationTarget } from "./citation"
 import { captureCitation, CitationSelection, citationRange } from "./citation-selection"
 import { Markdown, MarkdownPreview } from "./chat-markdown"
 import type { TaskReference } from "./delegations"
+import type { ErrorReportTarget } from "./error-report"
 import { ImagePreview } from "./image-preview"
 import { translate } from "./i18n"
 import { PlanFailure, usePlanRecoveryUsage } from "./plan-recovery"
@@ -35,6 +38,7 @@ type MessageActions = {
   branch?: (cut: number, text: string) => void
   fork?: (cut: number) => void
   forkTurn?: (cut: number) => void
+  report?: (target: ErrorReportTarget) => void
 }
 
 /** Fractional zoom and device pixel ratios leave the scroll position up to two pixels short of the end. */
@@ -118,10 +122,11 @@ type TimelineProps = {
   working?: boolean
   earlier: boolean
   loadingEarlier: boolean
-  historyError: string
+  historyError?: HistoryReadFailure
   connected: boolean
   readOnly?: boolean
   loadEarlier: () => Promise<unknown>
+  loadCitationSource: (id: string, signal: AbortSignal) => Promise<boolean>
   actions?: MessageActions
   /** The model retry this line is waiting for, when one is due. */
   retry?: ModelRetryProgress
@@ -130,7 +135,7 @@ type TimelineProps = {
 
 export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
 
-export function Timeline({ ref, sessionId, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ ref, sessionId, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, loadCitationSource, actions, retry, children }: TimelineProps) {
   const planUsage = usePlanRecoveryUsage(rows, active && connected && !readOnly)
   const viewport = useRef<HTMLDivElement>(null)
   const transcript = useRef<HTMLOListElement>(null)
@@ -146,6 +151,10 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
   const findInput = useRef<HTMLInputElement>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set())
   const [citation, setCitation] = useState<CitationTarget>()
+  const [loadedCitation, setLoadedCitation] = useState<CitationTarget>()
+  const [loadingCitation, setLoadingCitation] = useState(false)
+  const citationRead = useRef<AbortController>(undefined)
+  const [toasts] = useState(useToastStore)
   const citationJump = useRef<CitationTarget>(undefined)
   const previousWorkKeys = useRef(new Map<string, string>())
   const { allItems, folds, replyImages } = useMemo(() => groupExecution(rows, queued, previousWorkKeys.current), [rows, queued])
@@ -167,7 +176,7 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
   const matchIndex = Math.max(0, matches.findIndex(({ key }) => key === selectedMatch))
   const match = matches[matchIndex]
   const matchDisclosure = match?.kind === "user" ? match.key : match && folds.get(match.key)
-  const showHistoryBar = earlier || historyError !== ""
+  const showHistoryBar = earlier || historyError !== undefined
   const jumping = useRef(false)
   const readInFlight = useRef(false)
   const pagedAutomatically = useRef(false)
@@ -260,6 +269,39 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
     return true
   }, [active, folds, sources])
   useImperativeHandle(ref, () => ({ revealCitation }), [revealCitation])
+  useLayoutEffect(() => {
+    if (loadedCitation && revealCitation(loadedCitation)) setLoadedCitation(undefined)
+  }, [loadedCitation, revealCitation])
+  useLayoutEffect(() => {
+    if (!active) {
+      setLoadedCitation(undefined)
+      setLoadingCitation(false)
+    }
+    return () => {
+      citationRead.current?.abort()
+      citationRead.current = undefined
+    }
+  }, [active])
+
+  const openCitation = useCallback(async (target: CitationTarget) => {
+    if (!active || citationRead.current || revealCitation(target)) return
+    if (loadingEarlier) return
+    const request = new AbortController()
+    citationRead.current = request
+    setLoadingCitation(true)
+    try {
+      const found = await loadCitationSource(target.id, request.signal)
+      if (request.signal.aborted) return
+      if (found) setLoadedCitation(target)
+      else toasts.push({ tone: "info", title: translate("composer.citationUnavailable") })
+    } finally {
+      if (citationRead.current === request) {
+        citationRead.current = undefined
+        setLoadingCitation(false)
+      }
+    }
+  }, [active, revealCitation, loadingEarlier, loadCitationSource, toasts])
+
   const citationKey = citation && sources.get(citation.id)
   const citationIndex = citationKey === undefined ? undefined : itemIndices.get(citationKey)
   useLayoutEffect(() => {
@@ -373,8 +415,8 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
   }, [lastContent, following])
 
   useEffect(() => {
-    if (active && connected && historyVisible && !following && earlier && !loadingEarlier && !historyError && !pagedAutomatically.current) void readHistory()
-  }, [active, connected, historyVisible, following, earlier, loadingEarlier, historyError])
+    if (active && connected && historyVisible && !following && earlier && !loadingEarlier && !historyError && !loadingCitation && !pagedAutomatically.current) void readHistory()
+  }, [active, connected, historyVisible, following, earlier, loadingEarlier, historyError, loadingCitation])
 
   async function readHistory() {
     if (!connected || loadingEarlier || readInFlight.current) return
@@ -469,10 +511,12 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
         }}>
         {showHistoryBar && (
           <div className="rw-history" ref={historyBar}>
-            {historyError && <p role="alert">{historyError}</p>}
+            {historyError && <p role="alert">{historyError.message}</p>}
             <Button size="sm" variant="tertiary" isPending={loadingEarlier} isDisabled={!connected} onPress={() => void readHistory()}>
               {historyError ? "Retry loading history" : "Load earlier messages"}
             </Button>
+            {historyError && actions?.report && <Button size="sm" variant="tertiary"
+              onPress={() => actions.report?.({ failure: historyError, description: historyError.message })}>{translate("report.create")}</Button>}
           </div>
         )}
         <ol className="rw-timeline" ref={transcript} style={{
@@ -492,7 +536,8 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
                   }} />
                   : item.kind === "execution"
                   ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} />
-                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions} sources={sources} revealCitation={revealCitation}
+                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions} openCitation={openCitation}
+                    citationBusy={loadingCitation || loadingEarlier}
                     replyImages={replyImages.get(item.key)} planUsage={planUsage} readOnly={readOnly}
                     expanded={expanded.has(item.key)} toggle={(open) => toggle(item.key, open)} />}
               </li>
@@ -830,9 +875,9 @@ function MessageTime({ at }: { at: number }) {
   </time>
 }
 
-function UserMessageBody({ row, sessionId, expanded, toggle, sources, revealCitation }: {
+function UserMessageBody({ row, sessionId, expanded, toggle, openCitation, citationBusy }: {
   row: UserMessage; sessionId: string; expanded: boolean; toggle: (open: boolean) => void
-  sources: ReadonlyMap<string, string>; revealCitation: TimelineHandle["revealCitation"]
+  openCitation: (target: CitationTarget) => Promise<void>; citationBusy: boolean
 }) {
   const { text, citations } = row
   const locale = useStoreValue(readLocale)
@@ -843,16 +888,14 @@ function UserMessageBody({ row, sessionId, expanded, toggle, sources, revealCita
       const excerpt = selected.trim().replace(/\s+/g, " ")
       const comment = text.slice(quoteEnd + citationCommentPrefix.length, end)
       const card = <div className="rw-sent-citation">
-        {sources.has(sourceId)
-          ? <button type="button" className="rw-sent-citation-card" title={excerpt} dir="auto"
-            aria-label={translate("composer.citationSource", { quote: excerpt })}
-            onClick={() => revealCitation({ id: sourceId, sourceOffset, excerpt: selected })}><span>{excerpt}</span></button>
-          : <div className="rw-sent-citation-card" dir="auto" title={translate("composer.citationUnavailable")}><span>{excerpt}</span></div>}
+        <button type="button" className="rw-sent-citation-card" title={excerpt} dir="auto" aria-disabled={citationBusy}
+          aria-label={translate("composer.citationSource", { quote: excerpt })}
+          onClick={() => { if (!citationBusy) void openCitation({ id: sourceId, sourceOffset, excerpt: selected }) }}><span>{excerpt}</span></button>
         {comment && <div className="rw-sent-citation-comment" dir="auto">{comment}</div>}
       </div>
       return { start, end, content: card }
     })
-  }, [text, citations, sources, revealCitation, locale])
+  }, [text, citations, openCitation, citationBusy, locale])
   const content = useRef<HTMLDivElement>(null)
   const id = useId()
   const [foldable, setFoldable] = useState(false)
@@ -936,9 +979,9 @@ function RetryBar({ retry }: { retry: ModelRetryProgress }) {
   </p>
 }
 
-function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, revealCitation, planUsage, readOnly, replyImages }: {
+function TranscriptRow({ row, sessionId, actions, expanded, toggle, openCitation, citationBusy, planUsage, readOnly, replyImages }: {
   row: TranscriptItem; sessionId: string; actions?: MessageActions; expanded: boolean; toggle: (open: boolean) => void
-  sources: ReadonlyMap<string, string>; revealCitation: TimelineHandle["revealCitation"]
+  openCitation: (target: CitationTarget) => Promise<void>; citationBusy: boolean
   planUsage?: AccountUsage; readOnly: boolean; replyImages?: readonly ImageBlock[]
 }) {
   const assistantImages = useMemo(() => row.kind === "assistant" && row.turnEnd !== undefined
@@ -948,7 +991,7 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, rev
     case "user":
       return <article className="rw-user" aria-label="Your message">
         {row.images && <Attachments sessionId={sessionId} images={row.images} />}
-        {row.text && <UserMessageBody row={row} sessionId={sessionId} expanded={expanded} toggle={toggle} sources={sources} revealCitation={revealCitation} />}
+        {row.text && <UserMessageBody row={row} sessionId={sessionId} expanded={expanded} toggle={toggle} openCitation={openCitation} citationBusy={citationBusy} />}
         {row.pending === "applied" && <small className="rw-muted">{translate("chat.inputPending")}</small>}
         <MessageControls text={row.text} actions={actions} user={row} origin={{ id: row.inputId }} />
       </article>
@@ -958,20 +1001,28 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, sources, rev
       {row.turnEnd !== undefined && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
         origin={row.sourceId ? { id: row.sourceId } : undefined} />}
     </article>
-    case "error": return row.presentation ? <PlanFailure row={row} presentation={row.presentation} usage={planUsage} readOnly={readOnly} /> : <div className="rw-error" role="alert">
+    case "error": return <>{row.presentation ? <PlanFailure row={row} presentation={row.presentation} usage={planUsage} readOnly={readOnly} /> : <div className="rw-error" role="alert">
       <p>{row.text}</p>
       {row.details && <details className="rw-failure-details">
         <summary>{translate("failure.seeDetails")}</summary>
         <ul>{failureDetails(row.details).map((line, index) => <li key={index}>{line}</li>)}</ul>
       </details>}
-    </div>
+    </div>}
+      {row.failure && actions?.report && <Button size="sm" variant="tertiary" onPress={() => {
+        if (row.failure) actions.report?.({ failure: row.failure, description: row.text })
+      }}>{translate("report.create")}</Button>}
+    </>
     case "stopped": return <p className="rw-notice">Stopped</p>
     case "line": {
       const name = row.purpose || translate("lines.untitledBranch")
       const openLine = row.failed ? undefined : actions?.openLine
-      return <p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {openLine
+      return <><p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {openLine
         ? <button className="rw-line-link" type="button" onClick={() => openLine(row.branchId)}>{name}</button>
         : name}</p>
+        {row.failure && actions?.report && <Button size="sm" variant="tertiary" onPress={() => {
+          if (row.failure) actions.report?.({ failure: row.failure, description: row.failure.message })
+        }}>{translate("report.create")}</Button>}
+      </>
     }
     case "line-ended": return <p className="rw-notice">Line ended</p>
     case "source-message": return <article><small>{row.from}</small><Markdown text={row.body} sessionId={sessionId} /></article>

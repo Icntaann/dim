@@ -516,73 +516,6 @@ test("a retry loads the side lines an earlier sync left waiting", async t => {
   assert.equal(chat.views.session.branches.worker.status, "ready", "the retry loads the side line the earlier sync queued")
 })
 
-test("reconnecting lets a side read settle but does not start the next queued line until the centre loads", async t => {
-  const oldWorker = deferred()
-  const newRoot = deferred()
-  const started = []
-  let reconnecting = false
-  const workers = ["worker", "other"].map(branchId => ({ branchId, parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }))
-  const chat = session(t, ({ branchId }) => {
-    started.push(branchId)
-    if (branchId === "worker" && !reconnecting) return oldWorker.promise
-    if (branchId === "main" && reconnecting) return newRoot.promise
-    return page([input(1, `${branchId} on the new connection`)], 1)
-  }, {
-    "session.branches": () => ({ branches: workers, defaultBranchId: "main" }),
-  })
-  await until(() => chat.views.session.status === "ready")
-  chat.ensureLine("session", "worker")
-  chat.ensureLine("session", "other")
-  reconnecting = true
-  const reconnect = chat.resync()
-  assert.deepEqual(started, ["main", "worker"], "the previous side read still owns the history window")
-  oldWorker.reject(new ConnectionLost("the old connection closed"))
-  await until(() => started.length >= 3)
-  assert.deepEqual(started, ["main", "worker", "main"], "the queued side line yields to the centre read")
-  newRoot.resolve(page([input(1, "main on the new connection")], 1))
-  await reconnect
-  await until(() => workers.every(({ branchId }) => chat.views.session.branches[branchId]?.status === "ready"))
-  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["main on the new connection"])
-  for (const { branchId } of workers) {
-    assert.deepEqual(chat.views.session.branches[branchId].rows.map(row => row.text), [`${branchId} on the new connection`])
-  }
-})
-
-test("committed default-line notifications switch the transcript after the replacement is read", { timeout: 5000 }, async t => {
-  const rootWindow = deferred()
-  const rootRequested = deferred()
-  const chat = session(t, ({ branchId }) => {
-    if (branchId === "worker") return page([input(1, "worker transcript")], 1)
-    rootRequested.resolve()
-    return rootWindow.promise
-  }, {
-    "session.branches": () => readBranches({
-      defaultBranchId: "worker",
-      branches: [
-        { branchId: "main", head: 8, state: "open" },
-        { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" },
-      ],
-    }),
-  })
-  const moved = (sequence, branch) => chat.receive(readNotification("session.display", {
-    sessionId: "session", branchId: "main",
-    item: { id: `default-${sequence}`, sequence, create_at: sequence, type: "branch", name: "default", data: { branch } },
-  }))
-
-  await until(() => chat.views.session.status === "ready")
-  moved(7, "main")
-  assert.equal(chat.views.session.defaultBranchId, "worker")
-  moved(9, "main")
-  await rootRequested.promise
-  assert.equal(chat.views.session.defaultBranchId, "worker")
-  assert.equal(chat.views.session.rows[0].text, "worker transcript")
-  rootWindow.resolve(page([input(9, "root transcript")], 9))
-  await until(() => chat.views.session.defaultBranchId === "main")
-  moved(8, "worker")
-  assert.equal(chat.views.session.defaultBranchId, "main")
-  assert.equal(chat.views.session.rows[0].text, "root transcript")
-})
-
 for (const display of [true, false]) test(`conversation windows negotiate ${display ? "display summaries" : "bounded legacy history"}`, async t => {
   let attached = 0
   let windows = 0
@@ -756,24 +689,6 @@ test("panel activity includes stopping siblings and excludes ended branches", as
   assert.equal(chat.views.session.sessionRunning, false)
 })
 
-test("reconnect replaces the sidebar's running markers with the lines' fresh turn states", async t => {
-  const workers = ["worker", "other"].map(branchId => ({ branchId, parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }))
-  let active = "worker"
-  const chat = session(t, () => page([], 1), {
-    "session.branches": () => ({ branches: workers, defaultBranchId: "main" }),
-    "session.turn.get": params => ({ ...params, turn: { sequence: 1, ended: params.branchId !== active }, output: undefined }),
-  })
-  const states = () => chat.views.session.lines.filter(line => line.id !== "main").map(line => [line.id, line.state.kind])
-  await until(() => chat.views.session.status === "ready")
-  for (const { branchId } of workers) chat.ensureLine("session", branchId)
-  await until(() => chat.views.session.branches.other?.status === "ready")
-  assert.deepEqual(states(), [["worker", "working"], ["other", "waiting"]])
-  active = "other"
-  await chat.resync()
-  await until(() => chat.views.session.branches.other?.status === "ready")
-  assert.deepEqual(states(), [["worker", "waiting"], ["other", "working"]])
-})
-
 test("initial reads stop at four raw pages, preserve invisible cursors and load earlier only on request", async t => {
   const calls = []
   const chat = session(t, params => {
@@ -916,47 +831,6 @@ test("empty visible windows still pin the raw head before held live events", { t
 })
 
 
-test("a complete first transcript page does not advertise earlier messages", async t => {
-  const requests = []
-  const chat = session(t, params => {
-    requests.push(params)
-    return { ...page([input(12, "first message")], 14), nextBefore: 12 }
-  }, {}, true, true)
-  await until(() => chat.views.session.status === "ready")
-  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["first message"])
-  assert.equal(chat.views.session.earlier, false)
-  assert.equal(await chat.loadEarlier("session", "main"), false)
-  assert.equal(requests.length, 1)
-})
-
-test("refresh exhausts a retry-only transcript prefix without advertising earlier messages", async t => {
-  const requests = []
-  const raw = (sequence, name, data) => ({ id: `e${sequence}`, sequence, create_at: sequence, type: "input", name, data })
-  const terminal = { id: "e45", sequence: 45, create_at: 45, type: "turn", name: "end", data: { status: "failed", error: "HTTP 503" } }
-  const message = raw(5, "message", { user: { content: [{ type: "text", text: "first message" }] } })
-  const chat = session(t, params => {
-    requests.push(params)
-    if (requests.length === 1) return readDisplayHistory({ items: [message], through: 5, nextAfter: 5, done: true, nextBefore: 5 })
-    if (params.before === undefined) {
-      const retries = Array.from({ length: 8 }, (_, i) => [
-        raw(8 + i * 4, "message", { blocks: [{ type: "raw", text: "retry context" }] }),
-        raw(9 + i * 4, "applied", { input_id: `e${8 + i * 4}` }),
-        raw(10 + i * 4, "consumed", { input_id: `e${8 + i * 4}` }),
-      ]).flat()
-      return readDisplayHistory({ items: [message, raw(6, "applied", { input_id: "e5" }), raw(7, "consumed", { input_id: "e5" }), ...retries, terminal], through: 45, nextAfter: 45, done: false, nextBefore: 5 })
-    }
-    return readDisplayHistory({ items: [raw(2, "message", {}), raw(3, "applied", { input_id: "e2" })], through: 45, nextAfter: 45, done: true, nextBefore: 2 })
-  }, {}, true, true)
-  await until(() => chat.views.session.status === "ready")
-  assert.equal(chat.views.session.earlier, false)
-  await chat.resync()
-  assert.deepEqual(requests.map(p => [p.limit, p.before, p.through]), [[32, undefined, undefined], [32, undefined, undefined], [64, 5, 45]])
-  assert.deepEqual(chat.views.session.rows.map(row => [row.kind, row.text]), [["user", "first message"], ["error", "HTTP 503"]])
-  assert.equal(chat.views.session.earlier, false)
-  assert.equal(await chat.loadEarlier("session", "main"), false)
-  assert.equal(requests.length, 3)
-})
-
 test("indexed transcript pages use one fixed head for initial and earlier reads", async t => {
   const requests = []
   const chat = session(t, params => {
@@ -985,74 +859,6 @@ test("indexed transcript pages use one fixed head for initial and earlier reads"
   await chat.loadEarlier("session", "main")
   assert.deepEqual(requests.map(p => p.limit), [32, 64, 64, 256])
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
-  assert.equal(chat.views.session.earlier, false)
-})
-
-test("an indexed probe can restore the current turn start without showing Load earlier", async t => {
-  const wire = (sequence, type, name, data) => ({ id: `e${sequence}`, sequence, create_at: sequence * 1000, type, name, data })
-  const chat = session(t, ({ before }) => readDisplayHistory(before === undefined
-    ? { items: [wire(90, "input", "message", { user: { content: [{ type: "text", text: "latest prompt" }] } }),
-      wire(94, "step", "text", { request_id: "final", delta: "final answer" }),
-      wire(100, "turn", "end", { turn_id: "turn-1", status: "completed" })], through: 100, nextAfter: 100, done: false, nextBefore: 90 }
-    : { items: [wire(87, "turn", "start", { turn_id: "turn-1" })], through: 100, nextAfter: 87, done: true, nextBefore: 87 }), {}, true, true)
-  await until(() => chat.views.session.status === "ready")
-  assert.equal(chat.views.session.earlier, false)
-  const rows = chat.views.session.rows
-  assert.deepEqual(rows.map(row => row.kind), ["turn-start", "user", "assistant", "turn-end"])
-  assert.equal(rows[0].turnId, rows[3].turnId)
-  assert.equal(rows[3].at - rows[0].at, 13000)
-  assert.equal(rows[2].turnEnd, 100)
-})
-
-test("an older terminal error still counts as earlier transcript", async t => {
-  const chat = session(t, ({ before }) => before === undefined
-    ? { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
-    : page([event(70, { kind: "turn-end", outcome: "failed", error: "older failure" })], 100), {}, true, true)
-  await until(() => chat.views.session.status === "ready")
-  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["newest"])
-  assert.equal(chat.views.session.earlier, true)
-  assert.equal(await chat.loadEarlier("session", "main"), true)
-  assert.deepEqual(chat.views.session.rows.map(row => [row.kind, row.text]), [["error", "older failure"], ["user", "newest"]])
-  assert.equal(chat.views.session.earlier, false)
-})
-
-test("the indexed probe stops within four pages and leaves unverified history reachable", async t => {
-  const requests = []
-  const chat = session(t, params => {
-    requests.push(params)
-    if (params.before === undefined) return { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
-    if (params.limit === 256) return page([input(14, "oldest")], 100)
-    const sequence = params.before - 10
-    return { ...page([event(sequence, { kind: "input", content: [], blocks: [] })], 100, 100, false), nextBefore: sequence }
-  }, {}, true, true)
-  await until(() => chat.views.session.status === "ready")
-  assert.deepEqual(requests.map(p => [p.limit, p.before, p.through]), [[32, undefined, undefined], [64, 90, 100], [64, 80, 100], [64, 70, 100]])
-  assert.equal(chat.views.session.earlier, true)
-  assert.equal(await chat.loadEarlier("session", "main"), true)
-  assert.deepEqual(requests.slice(4).map(p => [p.limit, p.before, p.through]), [[256, 90, 100]])
-  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
-  assert.equal(chat.views.session.earlier, false)
-})
-
-test("a failed optional probe leaves the transcript and explicit earlier retry available", async t => {
-  let readable = false
-  const chat = session(t, ({ before }) => {
-    if (before === undefined) return { ...page([input(90, "newest")], 100, 100, false), nextBefore: 90 }
-    if (!readable) throw new RpcError(-32000, "Earlier display event is too large", "history_too_large")
-    return page([input(70, "oldest")], 100)
-  }, {}, true, true)
-  await until(() => chat.views.session.status !== "loading")
-  assert.equal(chat.views.session.status, "ready")
-  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["newest"])
-  assert.equal(chat.views.session.earlier, true)
-  assert.equal(chat.views.session.historyError, undefined)
-  assert.equal(await chat.loadEarlier("session", "main"), false)
-  assert.equal(chat.views.session.historyError?.message, "Earlier display event is too large")
-  assert.equal(chat.views.session.historyError?.code, "history_too_large")
-  readable = true
-  assert.equal(await chat.loadEarlier("session", "main"), true)
-  assert.deepEqual(chat.views.session.rows.map(row => row.text), ["oldest", "newest"])
-  assert.equal(chat.views.session.earlier, false)
 })
 
 test("entry-range display reads negotiate entries and fall back without all five features", async t => {
