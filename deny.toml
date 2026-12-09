@@ -17,10 +17,9 @@ ignore = [
 
 [licenses]
 include-dev = true
-allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
-# Data licenses and the bundled zstd C sources are scoped to their owning crates.
+allow = ["Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"]
+# The certificate datasets have a data license, scoped to their owning crates.
 exceptions = [
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
-    { crate = "zstd-sys", allow = ["BSD-2-Clause"] },
 ]
