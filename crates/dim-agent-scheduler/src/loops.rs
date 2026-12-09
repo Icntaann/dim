@@ -376,6 +376,7 @@ pub struct StartRequest {
 const LOOP_NOT_FOUND: &str = "loop_not_found";
 const LOOP_LIMIT: &str = "loop_limit";
 
+#[derive(Clone)]
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
@@ -400,9 +401,14 @@ impl Loops {
     }
 
     pub async fn start(&self, request: StartRequest) -> Result<Loop, SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
-            SchedulerError::new("service_reloading", "Process admission is paused")
-        })?;
+        dim_app_server::ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
+            self.start_inner(request)
+        })
+        .await
+        .map_err(crate::methods::admission_error)?
+    }
+
+    async fn start_inner(&self, request: StartRequest) -> Result<Loop, SchedulerError> {
         #[cfg(feature = "testing")]
         if let Some(holds) = &self.shared.holds {
             holds.loop_start.notify_one();
@@ -466,23 +472,28 @@ impl Loops {
         loop_id: &str,
         delay_seconds: i64,
     ) -> Result<Loop, SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
-            SchedulerError::new("service_reloading", "Process admission is paused")
-        })?;
-        let at = self.shared.now() + SignedDuration::from_secs(clamp_next(delay_seconds));
-        let (record, _) = self
-            .change(session_id, loop_id, move |record| {
-                if !record.state.is_live() {
-                    return Ok((false, false));
-                }
-                record.state = LoopState::Running;
-                record.next_at = Some(stamp(at));
-                record.delivering_round = None;
-                record.last_input_id = None;
-                Ok((true, true))
-            })
-            .await?;
-        Ok(record)
+        dim_app_server::ProcessActivity::keep_typed(
+            &self.shared.activity,
+            &self.shared.ctx,
+            || async {
+                let at = self.shared.now() + SignedDuration::from_secs(clamp_next(delay_seconds));
+                let (record, _) = self
+                    .change(session_id, loop_id, move |record| {
+                        if !record.state.is_live() {
+                            return Ok((false, false));
+                        }
+                        record.state = LoopState::Running;
+                        record.next_at = Some(stamp(at));
+                        record.delivering_round = None;
+                        record.last_input_id = None;
+                        Ok((true, true))
+                    })
+                    .await?;
+                Ok(record)
+            },
+        )
+        .await
+        .map_err(crate::methods::admission_error)?
     }
 
     pub async fn stop(
@@ -490,23 +501,28 @@ impl Loops {
         session_id: &str,
         loop_id: &str,
     ) -> Result<(Loop, bool), SchedulerError> {
-        let _activity = self.shared.activity.take_hold().ok_or_else(|| {
-            SchedulerError::new("service_reloading", "Process admission is paused")
-        })?;
-        let clock = self.shared.clock.clone();
-        let (record, settled) = self
-            .change(session_id, loop_id, move |record| {
-                if record.state.is_terminal() {
-                    return Ok((false, false));
-                }
-                record.state = LoopState::Stopped;
-                record.next_at = None;
-                record.delivering_round = None;
-                record.settled_at = Some(stamp(clock.now()));
-                Ok((true, true))
-            })
-            .await?;
-        Ok((record, settled))
+        dim_app_server::ProcessActivity::keep_typed(
+            &self.shared.activity,
+            &self.shared.ctx,
+            || async {
+                let clock = self.shared.clock.clone();
+                let (record, settled) = self
+                    .change(session_id, loop_id, move |record| {
+                        if record.state.is_terminal() {
+                            return Ok((false, false));
+                        }
+                        record.state = LoopState::Stopped;
+                        record.next_at = None;
+                        record.delivering_round = None;
+                        record.settled_at = Some(stamp(clock.now()));
+                        Ok((true, true))
+                    })
+                    .await?;
+                Ok((record, settled))
+            },
+        )
+        .await
+        .map_err(crate::methods::admission_error)?
     }
 
     pub async fn list(
@@ -724,9 +740,14 @@ impl Loops {
         if !self.any_live() {
             return Ok(());
         }
-        let Some(_activity) = self.shared.activity.take_hold() else {
-            return Ok(());
-        };
+        dim_app_server::ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
+            self.evaluate_inner()
+        })
+        .await
+        .unwrap_or(Ok(()))
+    }
+
+    async fn evaluate_inner(&self) -> Result<(), SchedulerError> {
         let _hold = self.shared.loops.lock().await;
         let now = self.shared.now();
         let snapshot = read(&self.shared.files).await?;
@@ -867,9 +888,14 @@ impl Loops {
         if !self.any_live() {
             return Ok(Lookup::Settled);
         }
-        let Some(_activity) = self.shared.activity.take_hold() else {
-            return Ok(Lookup::NextTick);
-        };
+        dim_app_server::ProcessActivity::keep_typed(&self.shared.activity, &self.shared.ctx, || {
+            self.settle_delivering_inner()
+        })
+        .await
+        .unwrap_or(Ok(Lookup::NextTick))
+    }
+
+    async fn settle_delivering_inner(&self) -> Result<Lookup, SchedulerError> {
         let _hold = self.shared.loops.lock().await;
         let now = self.shared.now();
         let snapshot = read(&self.shared.files).await?;

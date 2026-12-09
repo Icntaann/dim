@@ -232,10 +232,18 @@ impl BranchRuntime {
                                 observe_stop.cancel();
                                 return;
                             }
-                            _ = rx.changed() => {
-                                let _ = rx.borrow_and_update();
-                                true
-                            }
+                            result = rx.changed() => match result {
+                                Ok(()) => {
+                                    let _ = rx.borrow_and_update();
+                                    true
+                                }
+                                Err(_) => {
+                                    observe_stop.cancel();
+                                    observer = None;
+                                    backoff = true;
+                                    true
+                                }
+                            },
                             _ = future.as_mut() => {
                                 observer = None;
                                 backoff = true;

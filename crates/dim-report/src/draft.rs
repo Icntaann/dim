@@ -3,7 +3,7 @@ use crate::{
     render::{self, InstructionsStatus, Reviewed},
 };
 use dim_agent_capabilities::{
-    methods::{Caller, Interruption, MethodCall, MethodDecl, MethodTable, RpcError, params, reply},
+    methods::{Caller, Handler, Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{SessionLifecycle, SessionScope};
@@ -36,12 +36,11 @@ pub(super) struct Session {
     pub(super) tree: Arc<TimelineTree>,
 }
 
-pub(super) fn register(
+pub(super) fn prepare(
     ctx: &Ctx,
-    methods: &MethodTable,
     namespace: &str,
     session: Option<Session>,
-) -> rutis::Result {
+) -> rutis::Result<(Vec<MethodDecl>, Handler)> {
     let owner = Arc::new(Reports {
         session,
         ctx: ctx.clone(),
@@ -58,43 +57,39 @@ pub(super) fn register(
         Ok(())
     })?;
 
-    methods.register(
-        ctx,
-        namespace,
-        ["prepare", "plan", "generate", "cancel"]
-            .into_iter()
-            .map(|method| {
-                MethodDecl::new(&format!("{namespace}.{method}"), true, Interruption::Report)
-            })
-            .collect(),
-        Arc::new(move |mut call, cancel, _| {
-            let owner = owner.clone();
-            Box::pin(async move {
-                let caller = call.origin.caller.take().ok_or_else(|| {
+    let decls = ["prepare", "plan", "generate", "cancel"]
+        .into_iter()
+        .map(|method| MethodDecl::new(&format!("{namespace}.{method}"), true, Interruption::Report))
+        .collect();
+    let handler: Handler = Arc::new(move |mut call, cancel, _| {
+        let owner = owner.clone();
+        Box::pin(async move {
+            let caller =
+                call.origin.caller.take().ok_or_else(|| {
                     RpcError::invalid("Report methods require a client connection")
                 })?;
-                let interrupted = async {
-                    tokio::select! {
-                        _ = caller.closed() => {},
-                        _ = owner.stop.cancelled() => {},
-                        _ = owner.session_closing() => {},
-                        _ = cancel.cancelled() => {},
-                    }
-                };
-                tokio::pin!(interrupted);
-                let result = tokio::select! {
-                    biased;
-                    _ = &mut interrupted => return Err(cancelled()),
-                    result = owner.call(call, &caller) => result?,
-                };
+            let interrupted = async {
                 tokio::select! {
-                    biased;
-                    _ = interrupted => Err(cancelled()),
-                    result = ready(result) => Ok(result),
+                    _ = caller.closed() => {},
+                    _ = owner.stop.cancelled() => {},
+                    _ = owner.session_closing() => {},
+                    _ = cancel.cancelled() => {},
                 }
-            })
-        }),
-    )
+            };
+            tokio::pin!(interrupted);
+            let result = tokio::select! {
+                biased;
+                _ = &mut interrupted => return Err(cancelled()),
+                result = owner.call(call, &caller) => result?,
+            };
+            tokio::select! {
+                biased;
+                _ = interrupted => Err(cancelled()),
+                result = ready(result) => Ok(result),
+            }
+        })
+    });
+    Ok((decls, handler))
 }
 
 struct Reports {

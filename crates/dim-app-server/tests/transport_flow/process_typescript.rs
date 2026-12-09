@@ -2337,3 +2337,71 @@ async fn node_modality_submits_share_the_one_submission_budget() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_process_activity_keep_holds_admission_and_settles_on_error_and_unload() {
+    let home = home();
+    let mut parts = session_typescript::fixture();
+    parts.rows = vec![json!({
+        "id": "process-activity",
+        "name": parts.anchor.parent().unwrap().join("fixtures/process-activity.ts"),
+        "provides": {},
+        "config": {},
+    })];
+    let (server, _requests, _) = session_typescript::start(config(&home, parts)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let introspect = files_available(&mut client, "activityprobe.introspect", json!({})).await;
+    assert_eq!(introspect["activated"], true, "{introspect}");
+    assert_eq!(introspect["holdsMethod"], true, "{introspect}");
+    assert_eq!(introspect["listed"], true, "{introspect}");
+
+    let value = client.rpc("activityprobe.value", json!({})).await;
+    assert_eq!(value["result"]["kept"], json!({"kept": 42}), "{value}");
+    assert!(
+        value["result"]["during"].as_u64().unwrap_or(0) >= 1,
+        "{value}"
+    );
+    let activity = server.service::<dim_app_server::ProcessActivity>().unwrap();
+    assert_eq!(activity.holds(), 0);
+
+    let void_reply = client.rpc("activityprobe.void", json!({})).await;
+    assert_eq!(void_reply["result"]["kept"], json!(null), "{void_reply}");
+    assert_eq!(activity.holds(), 0);
+
+    let failed = client.rpc("activityprobe.fail", json!({})).await;
+    assert_eq!(failed["result"]["failed"], true, "{failed}");
+    assert_eq!(failed["result"]["code"], "work_failed", "{failed}");
+    assert_eq!(failed["result"]["causeCode"], "boom", "{failed}");
+    assert_eq!(activity.holds(), 0);
+
+    let started = client.rpc("activityprobe.hold_start", json!({})).await;
+    assert_eq!(started["result"]["entered"], true, "{started}");
+    assert_eq!(activity.holds(), 1);
+    let busy = client.rpc("daemon.shutdown", json!({"ifIdle": true})).await;
+    assert_eq!(busy["error"]["data"]["appError"], "daemon_busy", "{busy}");
+    let released = client.rpc("activityprobe.hold_release", json!({})).await;
+    assert_eq!(released["result"]["settled"], true, "{released}");
+    assert_eq!(activity.holds(), 0);
+
+    let hung = client.rpc("activityprobe.hold_hang", json!({})).await;
+    assert_eq!(hung["result"]["entered"], true, "{hung}");
+    assert_eq!(activity.holds(), 1);
+    server
+        .service::<rutis_loader::Loader>()
+        .unwrap()
+        .restart("process-activity")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while activity.holds() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("restarting the TypeScript row releases its hanging keep");
+
+    assert_ok(&client.rpc("daemon.shutdown", json!({"ifIdle": true})).await);
+    assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+    let _ = std::fs::remove_dir_all(home);
+}

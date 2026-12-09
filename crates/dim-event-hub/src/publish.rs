@@ -97,36 +97,37 @@ pub(crate) async fn publish(
     request: PublishRequest,
 ) -> Result<Value, EventHubError> {
     validate_publish(&request)?;
-    let activity = shared
-        .activity
-        .take_hold()
-        .ok_or_else(|| EventHubError::new("service_reloading", "Process admission is paused"))?;
     let owner = ctx.instance();
-    let declaration = shared
-        .state
-        .catalog()
-        .held_by(&request.source, owner)
-        .ok_or_else(|| {
-            EventHubError::unknown_source(format!(
-                "the calling row holds no source {}",
-                request.source
-            ))
-        })?;
-    let declared_mode = declaration
-        .types
-        .get(&request.r#type)
-        .map(|declared| declared.mode)
-        .ok_or_else(|| {
-            EventHubError::unknown_type(format!(
-                "source {} declares no type {}",
-                request.source, request.r#type
-            ))
-        })?;
-    let (to, unresolved) = resolved_to(&shared, request.to).await;
-    let request = PublishRequest { to, ..request };
+    let activity = shared.activity.clone();
+    let keep_ctx = shared.state.admission_ctx(&shared.ctx);
     tokio::spawn(async move {
-        let _activity = activity;
-        publish_to_completion(shared, request, unresolved, declaration, declared_mode).await
+        dim_app_server::ProcessActivity::keep_typed(&activity, &keep_ctx, move || async move {
+            let declaration = shared
+                .state
+                .catalog()
+                .held_by(&request.source, owner)
+                .ok_or_else(|| {
+                    EventHubError::unknown_source(format!(
+                        "the calling row holds no source {}",
+                        request.source
+                    ))
+                })?;
+            let declared_mode = declaration
+                .types
+                .get(&request.r#type)
+                .map(|declared| declared.mode)
+                .ok_or_else(|| {
+                    EventHubError::unknown_type(format!(
+                        "source {} declares no type {}",
+                        request.source, request.r#type
+                    ))
+                })?;
+            let (to, unresolved) = resolved_to(&shared, request.to).await;
+            let request = PublishRequest { to, ..request };
+            publish_to_completion(shared, request, unresolved, declaration, declared_mode).await
+        })
+        .await
+        .map_err(crate::hub::admission_error)?
     })
     .await
     .map_err(|error| EventHubError::transport(format!("the publish task ended: {error}")))?
@@ -701,29 +702,29 @@ async fn reconcile_closed(shared: &Shared, deliveries: &[Delivery]) {
 }
 
 pub(crate) async fn reconcile(shared: Arc<Shared>) {
-    let Some(_activity) = shared.activity.take_hold() else {
-        return;
-    };
-    let mut sessions: Vec<String> = Vec::new();
-    for subscription in shared.store.read() {
-        if !sessions.contains(&subscription.target.session_id) {
-            sessions.push(subscription.target.session_id);
-        }
-    }
-    stream::iter(sessions)
-        .map(|session_id| {
-            let shared = shared.clone();
-            async move {
-                if !shared.stop.is_cancelled()
-                    && session_exists(&shared, &session_id).await == SessionPresence::Missing
-                {
-                    shared.remove_session(&session_id).await;
-                }
+    let _ = dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+        let mut sessions: Vec<String> = Vec::new();
+        for subscription in shared.store.read() {
+            if !sessions.contains(&subscription.target.session_id) {
+                sessions.push(subscription.target.session_id);
             }
-        })
-        .buffered(MAX_DELIVERIES_IN_FLIGHT)
-        .collect::<Vec<()>>()
-        .await;
+        }
+        stream::iter(sessions)
+            .map(|session_id| {
+                let shared = shared.clone();
+                async move {
+                    if !shared.stop.is_cancelled()
+                        && session_exists(&shared, &session_id).await == SessionPresence::Missing
+                    {
+                        shared.remove_session(&session_id).await;
+                    }
+                }
+            })
+            .buffered(MAX_DELIVERIES_IN_FLIGHT)
+            .collect::<Vec<()>>()
+            .await;
+    })
+    .await;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

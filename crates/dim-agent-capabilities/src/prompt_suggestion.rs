@@ -525,7 +525,8 @@ impl DynPlugin for PromptSuggestionPlugin {
                     }
                 });
             }
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

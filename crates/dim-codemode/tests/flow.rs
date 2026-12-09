@@ -236,12 +236,9 @@ async fn respond(
     session: &Session,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
-    let methods = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.respond")
-        .unwrap();
-    let accepted = methods.accept(
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &methods,
         "session.question.respond".into(),
         params,
         None,

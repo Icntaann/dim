@@ -899,14 +899,32 @@ impl SqliteStorage {
         &self,
         sessions: impl Iterator<Item = (&'a [&'a TimelineBatch], &'a Prepared, &'a str)>,
     ) -> Result<()> {
+        let started =
+            tracing::enabled!(target: "dim_app_server::startup_timing", tracing::Level::TRACE)
+                .then(std::time::Instant::now);
         let mut guard = self
             .connection
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let acquired = started.map(|_| std::time::Instant::now());
         let connection = guard
             .as_mut()
             .ok_or_else(|| error("SQLite storage is closed"))?;
-        transaction(connection, &self.path, sessions)
+        let result = transaction(connection, &self.path, sessions);
+        let hold_us = acquired.map(|acquired| acquired.elapsed().as_micros());
+        drop(guard);
+        if let (Some(started), Some(acquired), Some(hold_us)) = (started, acquired, hold_us) {
+            tracing::trace!(
+                target: "dim_app_server::startup_timing",
+                parent: None,
+                access = "timeline_write",
+                queue_us = 0u128,
+                acquire_us = (acquired - started).as_micros(),
+                hold_us,
+                "sqlite.connection"
+            );
+        }
+        result
     }
 }
 struct RoundWriter<'a> {

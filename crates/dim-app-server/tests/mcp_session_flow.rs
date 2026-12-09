@@ -1147,22 +1147,21 @@ async fn temporary(
     mut params: Value,
 ) -> std::result::Result<Value, dim_agent_capabilities::methods::RpcError> {
     params["sessionId"] = json!(session.id());
-    session
+    let methods = session
         .session_service::<dim_agent_capabilities::methods::SessionMethods>()
-        .unwrap()
-        .provider(method)
-        .unwrap()
-        .accept(
-            method.into(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .unwrap()
-        .reply
-        .await
-        .unwrap()
+        .unwrap();
+    dim_agent_capabilities::methods::SessionMethods::call(
+        &methods,
+        method.into(),
+        params,
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
 }
 
 async fn management(
@@ -1170,23 +1169,22 @@ async fn management(
     method: &str,
     params: Value,
 ) -> std::result::Result<Value, dim_agent_capabilities::methods::RpcError> {
-    agent
+    let methods = agent
         .root()
         .get::<dim_app_server::methods::ManagementMethods>()
-        .expect("management methods are installed")
-        .provider(method)
-        .expect("the method is registered")
-        .accept(
-            method.into(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .expect("the method is accepted")
-        .reply
-        .await
-        .expect("the method replies")
+        .expect("management methods are installed");
+    dim_app_server::methods::ManagementMethods::call(
+        &methods,
+        method.into(),
+        params,
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .expect("the method is accepted")
+    .reply
+    .await
+    .expect("the method replies")
 }
 
 #[tokio::test]

@@ -319,7 +319,14 @@ export type {
   AgentErrorThrown, AgentLoop, LoopPhase, LoopSnapshot, LoopOperationError, LoopOperationErrorThrown,
   AgentDescriptionsReply, ApprovalDestination, CollaborationSession, DestinationRequest,
   ModelProvider, ModelProgress, ModelFailureKind, RetryProgress, ToolProgress,
-  BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
+  BranchLifecycle, Dispatcher, PartRegistry, PartScope,
+  ProcessActivity, ProcessActivityError, ProcessActivityErrorThrown, ProcessFault,
+  ShutdownRequest, ShutdownReply, ShutdownError, ShutdownErrorThrown,
+  ReservedMethods, ReservedMethodsRequest, ReservedMethod, ReservedMethodsError, ReservedMethodsErrorThrown,
+  ManagementMethods, SessionMethods, Interruption, MethodDecl, MethodCallOrigin,
+  ForeignMethodCall, DirectReply, ForeignMethodReply, MethodListed,
+  MethodRegistrationError, MethodRegistrationErrorThrown,
+  Services, SessionDescription, SessionFault, SessionLifecycle,
   TimelineTree, PermissionState, SessionPermissions, SessionsErrorThrown,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
@@ -636,23 +643,8 @@ export interface GuideEntries {
   register(scope: GuideScope, entry: GuideEntry): Promise<void>;
 }
 
-export interface MethodDeclaration {
-  name: string;
-  mutating: boolean;
-  interruption: 'report' | 'drain';
-  progress: boolean;
-  /** Notification names inside the namespace, unique across the declaration
-   * set. A row may send only names a namespace it registered declares. */
-  notifications?: string[];
-}
-export interface MethodCall {
-  callId: string;
-  method: string;
-  params: BridgeJsonValue;
-  /** The connection that called, when a client connection made the call. */
-  origin?: { connectionId: string };
-}
-export interface SessionMethodCall extends MethodCall {
+export type MethodCall = import('./branch-services.js').ForeignMethodCall;
+export interface SessionMethodCall extends Omit<MethodCall, 'params'> {
   params: BridgeJsonObject & { sessionId: string; branchId?: string };
 }
 /** A method's failure as data; Rpc maps `code` to the wire error. A method may
@@ -663,13 +655,13 @@ export type MethodReply<T = BridgeJsonValue> = { kind: 'value'; value?: T } | Me
 export type CheckedData<T> = T extends BridgeJsonValue | undefined ? T
   : T extends ((...args: never[]) => unknown) | (abstract new (...args: never[]) => unknown) ? never
   : T extends object ? keyof T extends never ? never : { [K in keyof T]: CheckedData<T[K]> } : never;
-export type MethodProgress = <T>(data: T & CheckedData<T>) => Promise<void>;
+export type MethodDeclaration = import('./branch-services.js').MethodDecl;
 export type SessionMethodDeclaration = MethodDeclaration;
 export type SessionMethodReply<T = BridgeJsonValue> = MethodReply<T>;
-/** How a registered management namespace serves one call. */
-export type MethodHandler<T = BridgeJsonValue> = (call: MethodCall, cancelled: Promise<void>, progress: MethodProgress) => Promise<MethodReply<T>>;
-/** How a registered Session namespace serves one call. */
-export type SessionMethodHandler<T = BridgeJsonValue> = (call: SessionMethodCall, cancelled: Promise<void>, progress: MethodProgress) => Promise<SessionMethodReply<T>>;
+/** How a registered management namespace serves one call; observe cancellation via `managementMethods.cancelled(call.callId)` and stream progress via `managementMethods.progress(call.callId, data)`. */
+export type MethodHandler<T = BridgeJsonValue> = (call: MethodCall) => Promise<MethodReply<T>>;
+/** How a registered Session namespace serves one call; observe cancellation via `sessionMethods.cancelled(call.callId)` and stream progress via `sessionMethods.progress(call.callId, data)`. */
+export type SessionMethodHandler<T = BridgeJsonValue> = (call: SessionMethodCall) => Promise<SessionMethodReply<T>>;
 export type SubmitCheckRequest = {
   entry: 'submit' | 'branch' | 'steer'; branchId: string;
   user?: import('./branch-services.js').UserInput | null; mode: import('./branch-services.js').InputMode;
@@ -679,17 +671,6 @@ export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings
 export interface SubmitChecks {
   register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => Promise<SubmitCheckResult<string>>): Promise<void>;
   check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckResult<{check: string; message: string}>>;
-}
-
-/** Process service `managementMethods` (protected-local v3 only): a process row
- * registers each of its namespaces, which stays registered until the row unloads. */
-export interface ManagementMethods {
-  register<T extends MethodReply<unknown>>(namespace: string, declarations: MethodDeclaration[], call: (call: MethodCall, cancelled: Promise<void>, progress: MethodProgress) => Promise<T & CheckedData<T>>): Promise<void>;
-}
-/** Session service `sessionMethods`: a Session row registers each of its
- * namespaces, which stays registered until the row unloads. */
-export interface SessionMethods {
-  register<T extends SessionMethodReply<unknown>>(namespace: string, declarations: SessionMethodDeclaration[], call: (call: SessionMethodCall, cancelled: Promise<void>, progress: MethodProgress) => Promise<T & CheckedData<T>>): Promise<void>;
 }
 
 export type CallChannelErrorCode = 'undeclared' | 'gone' | 'too_large';

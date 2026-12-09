@@ -1175,7 +1175,8 @@ impl DynPlugin for ModalityPlugin {
                 "modality.realtime.event".to_owned(),
                 "modality.realtime.ended".to_owned(),
             ];
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "modality",
                 vec![

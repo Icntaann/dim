@@ -108,7 +108,8 @@ impl DynPlugin for CollaborationModelPolicyPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
             crate::settings::register_typed::<ModelPolicy>(&settings, ctx)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "collaboration",
                 [

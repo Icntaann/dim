@@ -143,7 +143,8 @@ impl DynPlugin for AttachmentsPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let source_files = files.clone();
             let source_session = session_id.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.sources",
                 vec![MethodDecl::new(
@@ -167,7 +168,8 @@ impl DynPlugin for AttachmentsPlugin {
                     })
                 }),
             )?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 NAMESPACE,
                 vec![

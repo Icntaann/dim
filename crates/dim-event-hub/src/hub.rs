@@ -98,23 +98,39 @@ impl Shared {
     }
 
     pub(crate) async fn subscribe(
-        &self,
+        self: &Arc<Self>,
         origin: crate::model::Origin,
         request: SubscribeRequest,
     ) -> Result<Value, EventHubError> {
-        let _activity = self.activity.take_hold().ok_or_else(|| {
-            EventHubError::new("service_reloading", "Process admission is paused")
-        })?;
-        crate::subscribe::subscribe(self, origin, request).await
+        dim_app_server::ProcessActivity::keep_typed(&self.activity, &self.ctx, || {
+            crate::subscribe::subscribe(self, origin, request)
+        })
+        .await
+        .map_err(admission_error)?
     }
 
     pub(crate) async fn unsubscribe(
-        &self,
+        self: &Arc<Self>,
         request: UnsubscribeRequest,
     ) -> Result<Value, EventHubError> {
-        let _activity = self.activity.take_hold().ok_or_else(|| {
-            EventHubError::new("service_reloading", "Process admission is paused")
-        })?;
-        crate::subscribe::unsubscribe(self, &request.subscription_id).await
+        dim_app_server::ProcessActivity::keep_typed(&self.activity, &self.ctx, || {
+            crate::subscribe::unsubscribe(self, &request.subscription_id)
+        })
+        .await
+        .map_err(admission_error)?
+    }
+}
+
+pub(crate) fn admission_error(error: dim_app_server::ProcessActivityError) -> EventHubError {
+    match error {
+        dim_app_server::ProcessActivityError::Paused { message } => {
+            EventHubError::new("service_reloading", message)
+        }
+        dim_app_server::ProcessActivityError::Cancelled { message } => {
+            EventHubError::new("cancelled", message)
+        }
+        dim_app_server::ProcessActivityError::WorkFailed { message, .. } => {
+            EventHubError::failed(message)
+        }
     }
 }

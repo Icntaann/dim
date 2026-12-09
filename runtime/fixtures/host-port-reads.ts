@@ -19,10 +19,12 @@ export default definePlugin({
     const toolchains = ctx.use<{ list(request: {}): Promise<BridgeJsonValue> }>('toolchainSourceHost')
     const suggestions = ctx.use<PromptSuggestionSettings>('promptSuggestionSettings')
     const provider = ctx.use<ProviderService>('providerService')
-    await ctx.use<ManagementMethods>('managementMethods').register(
+    const methods = ctx.use<ManagementMethods>('managementMethods')
+    await methods.register(
       'hostports',
       [{ name: 'hostports.read', mutating: false, interruption: 'report', progress: false }],
-      async (call, cancelled) => {
+      async (call) => {
+        const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
         const { model } = call.params as { model: Model }
         const selectable = await provider.selectable({}) as {
           models: BridgeJsonValue
@@ -31,9 +33,9 @@ export default definePlugin({
         return {
           kind: 'value',
           value: {
-            execution: await execution.read(() => cancelled),
+            execution: await execution.read(cancelled),
             toolchains: await toolchains.list({}),
-            suggestions: await suggestions.read(() => cancelled),
+            suggestions: await suggestions.read(cancelled),
             models: selectable.models,
             modalities: selectable.modality ?? [],
             selection: await provider.resolve({ explicit: model }),

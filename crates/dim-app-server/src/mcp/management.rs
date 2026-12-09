@@ -659,7 +659,8 @@ pub(super) fn provide(
     auth: Arc<McpAuth>,
 ) -> Result<(), Error> {
     let context = ctx.clone();
-    methods.register(
+    ManagementMethods::register_handler(
+        methods,
         ctx,
         "mcp",
         [
@@ -683,10 +684,28 @@ pub(super) fn provide(
             "mcp.auth.logout",
         ]
         .into_iter()
-        .map(|name| MethodDecl::new(name, !matches!(name, "mcp.catalog" | "mcp.configuration" | "mcp.inspect" | "mcp.temporary.capabilities" | "mcp.import.preview" | "mcp.import.sources"), Interruption::Report))
+        .map(|name| {
+            MethodDecl::new(
+                name,
+                !matches!(
+                    name,
+                    "mcp.catalog"
+                        | "mcp.configuration"
+                        | "mcp.inspect"
+                        | "mcp.temporary.capabilities"
+                        | "mcp.import.preview"
+                        | "mcp.import.sources"
+                ),
+                Interruption::Report,
+            )
+        })
         .collect(),
         Arc::new(move |call, stopping, _| {
-            let MethodCall { method, params: value, .. } = call;
+            let MethodCall {
+                method,
+                params: value,
+                ..
+            } = call;
             let directory = directory.clone();
             let settings = settings.clone();
             let auth = auth.clone();
@@ -725,7 +744,9 @@ pub(super) fn provide(
                         let source = source(p.source, project(&settings, p.cwd, &stopping).await?)?;
                         let configuration = if let Some(configuration) = p.configuration {
                             if !matches!(source, McpSource::User) || p.patch.is_some() {
-                                return Err(RpcError::invalid("A new test configuration must be user-supplied and cannot include a patch"));
+                                return Err(RpcError::invalid(
+                                    "A new test configuration must be user-supplied and cannot include a patch",
+                                ));
                             }
                             let configuration = config::decode_entry(&p.id, &configuration)
                                 .map_err(|entry| error(McpError::InvalidEntry(entry)))?;
@@ -923,10 +944,8 @@ pub(super) fn provide(
                     }
                     "mcp.save" => {
                         let p: SaveMcp = params(value)?;
-                        let mcp_source = source(
-                            p.source,
-                            project(&settings, p.cwd, &stopping).await?,
-                        )?;
+                        let mcp_source =
+                            source(p.source, project(&settings, p.cwd, &stopping).await?)?;
                         let source = writable(mcp_source)?;
                         let configuration = config::decode_entry(&p.id, &p.configuration)
                             .map_err(|entry| error(McpError::InvalidEntry(entry)))?;
@@ -1065,8 +1084,7 @@ pub(super) fn provide(
                     }
                     "mcp.import.sources" => {
                         let p: ImportSourcesMcp = params(value)?;
-                        let workspace =
-                            authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
                         let sources = tokio::task::spawn_blocking(move || {
                             let workspace = workspace.map(|(_, workspace)| workspace);
                             discovery::sources(
@@ -1082,12 +1100,9 @@ pub(super) fn provide(
                     }
                     "mcp.import.preview" => {
                         let p: PreviewImportMcp = params(value)?;
-                        let workspace =
-                            authorized_workspace(&settings, p.cwd, &stopping).await?;
-                        let source = writable_scope(
-                            p.source,
-                            workspace.as_ref().map(|(root, _)| *root),
-                        )?;
+                        let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let source =
+                            writable_scope(p.source, workspace.as_ref().map(|(root, _)| *root))?;
                         let (document, source_revision, store) =
                             import_document(p.document, p.from, workspace.as_ref(), &stopping)
                                 .await?;
@@ -1115,12 +1130,9 @@ pub(super) fn provide(
                             }
                             _ => {}
                         }
-                        let workspace =
-                            authorized_workspace(&settings, p.cwd, &stopping).await?;
-                        let source = writable_scope(
-                            p.source,
-                            workspace.as_ref().map(|(root, _)| *root),
-                        )?;
+                        let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let source =
+                            writable_scope(p.source, workspace.as_ref().map(|(root, _)| *root))?;
                         let (document, source_revision, _) =
                             import_document(p.document, p.from, workspace.as_ref(), &stopping)
                                 .await?;
@@ -1198,7 +1210,9 @@ pub(super) fn provide(
                         let p: CancelMcpAuth = params(value)?;
                         let id = uuid::Uuid::parse_str(&p.attempt_id)
                             .map_err(|_| RpcError::invalid("attemptId must be a UUID"))?;
-                        auth.cancel_attempt(id, &stopping).await.map_err(|e| error(e.into()))?;
+                        auth.cancel_attempt(id, &stopping)
+                            .await
+                            .map_err(|e| error(e.into()))?;
                     }
                     "mcp.auth.complete" => {
                         let p: CompleteMcpAuth = params(value)?;
