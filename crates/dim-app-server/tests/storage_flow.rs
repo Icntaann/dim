@@ -559,19 +559,6 @@ fn is_v62_store(connection: &Connection) -> bool {
         .is_some()
 }
 
-fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
-    let bytes = match body {
-        rusqlite::types::Value::Text(text) => text.into_bytes(),
-        rusqlite::types::Value::Blob(blob) => blob,
-        other => panic!("content body is {other:?}"),
-    };
-    let plain = match encoding {
-        0 => bytes,
-        1 => zstd::stream::decode_all(bytes.as_slice()).unwrap(),
-        other => panic!("unknown content encoding {other}"),
-    };
-    String::from_utf8(plain).unwrap()
-}
 fn downgrade_v62_to_v61(connection: &Connection) {
     if !is_v62_store(connection) {
         return;
@@ -747,7 +734,7 @@ fn downgrade_v62_to_v61(connection: &Connection) {
         connection.execute_batch(sql).unwrap();
     }
     for (session, hash, kind, body, encoding) in content {
-        let body = stored_content_text(body, encoding);
+        let body = content_encoding::stored_content_text(body, encoding);
         connection
             .execute(
                 "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",

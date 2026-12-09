@@ -8,6 +8,15 @@ pub(crate) fn decode(body: &[u8], encoding: i64) -> Vec<u8> {
     }
 }
 
+pub(crate) fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
+    let bytes = match body {
+        rusqlite::types::Value::Text(text) => text.into_bytes(),
+        rusqlite::types::Value::Blob(blob) => blob,
+        other => panic!("content body is {other:?}"),
+    };
+    String::from_utf8(decode(&bytes, encoding)).unwrap()
+}
+
 fn stored(row: &rusqlite::Row<'_>) -> Vec<u8> {
     match row.get_ref(2).unwrap() {
         ValueRef::Text(text) => text.to_vec(),
@@ -16,6 +25,10 @@ fn stored(row: &rusqlite::Row<'_>) -> Vec<u8> {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "not every test target that includes this fixture downgrades a store"
+)]
 pub(crate) fn without_content_encoding(connection: &Connection) {
     let columns: Vec<String> = connection
         .prepare("SELECT name FROM pragma_table_info('timeline_content')")

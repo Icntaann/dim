@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "fixtures/content_encoding.rs"]
+mod content_encoding;
+
 use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,

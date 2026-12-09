@@ -218,19 +218,6 @@ fn decode_v62_id(uuid_id: i64, bytes: &[u8]) -> String {
     }
 }
 
-fn stored_content_text(body: rusqlite::types::Value, encoding: i64) -> String {
-    let bytes = match body {
-        rusqlite::types::Value::Text(text) => text.into_bytes(),
-        rusqlite::types::Value::Blob(blob) => blob,
-        other => panic!("content body is {other:?}"),
-    };
-    let plain = match encoding {
-        0 => bytes,
-        1 => zstd::stream::decode_all(bytes.as_slice()).unwrap(),
-        other => panic!("unknown content encoding {other}"),
-    };
-    String::from_utf8(plain).unwrap()
-}
 fn downgrade_v62_to_v61(path: &Path) {
     let connection = rusqlite::Connection::open(path).unwrap();
     type EventRow = (
@@ -392,7 +379,7 @@ fn downgrade_v62_to_v61(path: &Path) {
         )
         .unwrap();
     for (session, hash, kind, body, encoding) in content {
-        let body = stored_content_text(body, encoding);
+        let body = crate::content_encoding::stored_content_text(body, encoding);
         connection
             .execute(
                 "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",
