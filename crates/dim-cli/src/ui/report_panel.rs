@@ -33,17 +33,15 @@ enum ResultControl {
 
 #[derive(Clone, Copy)]
 enum DraftControl {
-    Preview,
-    Redact,
     Conversation,
+    MoreOptions,
+    Redact,
     OmitTimeline,
     OmitErrorCodes,
     OmitCorrelationIds,
-    Scope(MailScope),
     GenerateSave,
     GenerateEmail,
     Cancel,
-    Header(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +73,7 @@ pub struct Panel {
     email_pending: bool,
     save_pending: bool,
     save_error: Option<String>,
+    expanded: bool,
     scope: MailScope,
     view: Option<View>,
     scroll: Cell<usize>,
@@ -113,6 +112,7 @@ impl Panel {
             email_pending: false,
             save_pending: false,
             save_error: None,
+            expanded: false,
             scope: MailScope::default(),
             view: None,
             scroll: Cell::new(0),
@@ -317,6 +317,11 @@ impl Panel {
             return Input::None;
         }
         if key.code == KeyCode::Esc {
+            if self.expanded {
+                self.expanded = false;
+                self.focus = self.focus.min(self.draft_controls().len() - 1);
+                return Input::None;
+            }
             if self.busy == Some(Busy::Generate)
                 && let Some(draft) = self.draft.clone()
             {
@@ -388,14 +393,13 @@ impl Panel {
                                     | DraftControl::OmitTimeline
                                     | DraftControl::OmitErrorCodes
                                     | DraftControl::OmitCorrelationIds
-                                    | DraftControl::Scope(_)
+                                    | DraftControl::MoreOptions
                             )
                         )) =>
             {
                 use DraftControl::*;
                 let control = draft_control.expect("draft control");
                 match control {
-                    Preview => self.preview(),
                     Redact => {
                         self.redact.toggle();
                         return self.replan().map_or(Input::None, Input::Send);
@@ -416,7 +420,10 @@ impl Panel {
                         self.omit_correlation_ids.toggle();
                         return self.replan().map_or(Input::None, Input::Send);
                     }
-                    Scope(scope) => self.scope = scope,
+                    MoreOptions => {
+                        self.expanded = !self.expanded;
+                        self.focus = self.focus.min(self.draft_controls().len() - 1);
+                    }
                     GenerateSave | GenerateEmail if self.plan.is_none() => {
                         return self.replan().map_or(Input::None, Input::Send);
                     }
@@ -431,7 +438,6 @@ impl Panel {
                         }
                     }
                     Cancel => unreachable!("handled even while busy"),
-                    Header(_) => unreachable!("a header is not selectable"),
                 }
             }
             _ => {}
@@ -585,22 +591,15 @@ impl Panel {
         if self.target.is_none() {
             return vec![Cancel];
         }
-        let mut controls = vec![
-            Preview,
-            Redact,
-            OmitTimeline,
-            OmitErrorCodes,
-            OmitCorrelationIds,
-        ];
+        let mut controls = Vec::new();
         if matches!(&self.target, Some(Target::Session(_))) {
             controls.push(Conversation);
         }
-        controls.extend([
-            Header("Email text only · the purpose choice does not change the saved ZIP"),
-            Scope(MailScope::ReportOnly),
-            Scope(MailScope::InternalRegression),
-            GenerateSave,
-        ]);
+        controls.push(MoreOptions);
+        if self.expanded {
+            controls.extend([Redact, OmitTimeline, OmitErrorCodes, OmitCorrelationIds]);
+        }
+        controls.push(GenerateSave);
         if self.has_plan_preview() {
             controls.push(GenerateEmail);
         }
@@ -627,11 +626,12 @@ impl Panel {
             self.draft_controls()
                 .into_iter()
                 .map(|control| match control {
-                    Preview if self.preview_files().is_some() => t("Preview report files"),
-                    Preview if self.busy.is_some() => t("Preview pending"),
-                    Preview => t("Preview unavailable"),
-                    Redact if self.redact => t("[x] Sensitive values are redacted"),
-                    Redact => t("[ ] Sensitive values are not redacted"),
+                    MoreOptions if self.expanded => t("Collapse extra options"),
+                    MoreOptions => t("More options…"),
+                    Redact if self.redact => {
+                        t("[x] Sensitive values are redacted (off = keep originals for evaluation)")
+                    }
+                    Redact => t("[ ] Not redacted — originals kept for evaluation"),
                     OmitTimeline if self.omit_timeline => t("[x] Omit recent activity"),
                     OmitTimeline => t("[ ] Omit recent activity"),
                     OmitErrorCodes if self.omit_error_codes => t("[x] Omit error codes"),
@@ -647,21 +647,10 @@ impl Panel {
                         t("[x] Include chat context (not redacted)")
                     }
                     Conversation => t("[ ] Include chat context"),
-                    Scope(MailScope::ReportOnly) => match self.scope {
-                        MailScope::ReportOnly => t("(o) Investigation only"),
-                        MailScope::InternalRegression => t("( ) Investigation only"),
-                    },
-                    Scope(MailScope::InternalRegression) => match self.scope {
-                        MailScope::ReportOnly => t("( ) Allow team-internal regression testing"),
-                        MailScope::InternalRegression => {
-                            t("(o) Allow team-internal regression testing")
-                        }
-                    },
-                    Header(label) => t(label),
                     GenerateSave if self.has_plan_preview() => t("Save the report ZIP locally"),
                     GenerateSave if self.draft.is_some() => t("Refresh report plan"),
                     GenerateSave => t("Prepare report again"),
-                    GenerateEmail => t("Open an email draft (saves the ZIP first)"),
+                    GenerateEmail => t("Open an email draft (investigation only)"),
                     Cancel if self.target.is_none() => t("Close"),
                     Cancel => t("Cancel"),
                 })
@@ -720,7 +709,7 @@ impl Panel {
                         | DraftControl::OmitTimeline
                         | DraftControl::OmitErrorCodes
                         | DraftControl::OmitCorrelationIds
-                        | DraftControl::Scope(_)
+                        | DraftControl::MoreOptions
                 )
             );
         let controls = self.controls();
@@ -755,32 +744,13 @@ impl Panel {
         self.scroll.set(start);
         self.page.set(body_rows.max(1));
         rows = rows.into_iter().skip(start).take(body_rows).collect();
-        let kinds = if self.generated.is_some() {
-            Vec::new()
-        } else {
-            self.draft_controls()
-        };
         for (index, label) in controls.into_iter().enumerate().skip(first).take(visible) {
-            let header = matches!(kinds.get(index), Some(DraftControl::Header(_)));
-            let selected = !header && self.focus == index;
-            let line = if header {
-                truncate_cells(&format!("  {label}"), inner)
-            } else {
-                truncate_cells(
-                    &format!("{} {label}", if selected { "›" } else { " " }),
-                    inner,
-                )
-            };
-            rows.push(fg(
-                &line,
-                if header {
-                    &p.muted
-                } else if selected {
-                    &p.accent
-                } else {
-                    &p.text_soft
-                },
-            ));
+            let selected = self.focus == index;
+            let line = truncate_cells(
+                &format!("{} {label}", if selected { "›" } else { " " }),
+                inner,
+            );
+            rows.push(fg(&line, if selected { &p.accent } else { &p.text_soft }));
         }
         let hint = if choice {
             t("PgUp/PgDn details · ↑↓ move · Enter/Space select · Esc close")
@@ -794,10 +764,6 @@ impl Panel {
         let mut body = if let Some(report) = &self.generated {
             let guidance = if !self.files_match {
                 t("Email unavailable without matching plan and ZIP previews.")
-            } else if matches!(self.scope, MailScope::InternalRegression) {
-                t(
-                    "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published.",
-                )
             } else {
                 t("Email is for investigating this report only, not regression testing.")
             };
@@ -871,13 +837,11 @@ impl Panel {
                 }
                 None => String::new(),
             };
-            if matches!(self.scope, MailScope::InternalRegression) {
-                body.push_str(t("This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published."));
-                body.push('\n');
-            }
-            body.push_str(t(
-                "Built on your computer. Nothing is sent until you choose to share it.",
-            ));
+            body.push_str(if self.redact {
+                t("Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it.")
+            } else {
+                t("Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it.")
+            });
             body.push('\n');
             if let Some(Target::Error(error)) = &self.target {
                 body.push_str(&crate::sanitize::safe_line(&error.message));
@@ -960,9 +924,7 @@ fn step(controls: &[DraftControl], focus: usize, forward: bool, wrap: bool) -> u
         } else {
             return focus;
         }
-        if !matches!(controls[at], DraftControl::Header(_)) {
-            return at;
-        }
+        return at;
     }
     focus
 }

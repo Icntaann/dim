@@ -837,11 +837,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Esc back · ↑↓ PgUp PgDn scroll · Home/End jump" => {
             "Esc 戻る · ↑↓ PgUp PgDn スクロール · Home/End 移動"
         }
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "メール文のみ · 用途の選択は保存する ZIP を変更しません"
-        }
-        "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
-        "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
         "[x] Include chat context (redacted)" => "[x] チャットの文脈を含める（秘匿済み）",
         "[x] Include chat context (not redacted)" => "[x] チャットの文脈を含める（未秘匿）",
         "[ ] Include chat context" => "[ ] チャットの文脈を含める",
@@ -852,7 +847,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[x] Omit correlation IDs" => "[x] 相関 ID を省く",
         "[ ] Omit correlation IDs" => "[ ] 相関 ID を省く",
         "Save the report ZIP locally" => "レポートの ZIP をローカルに保存",
-        "Open an email draft (saves the ZIP first)" => "メール下書きを開く（先に ZIP を保存）",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "アプリのバージョン、システム情報、セッション診断を含みます。最近のアクティビティは取得できた場合に含まれます。"
         }
@@ -924,6 +918,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Refresh report plan" => "レポート計画を更新",
         "Report ready" => "レポートの準備ができました",
         "Create an error report" => "エラーレポートを作成",
+        "More options…" => "その他のオプション…",
+        "Collapse extra options" => "その他のオプションを閉じる",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] 機密値は秘匿済み（オフにすると原文を残して評価できます）"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => {
+            "[ ] 未秘匿 — 原文を残して評価用にします"
+        }
+        "Open an email draft (investigation only)" => "メール下書きを開く（原因調査のみ）",
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "機密情報は自動的に秘匿されます。レポートはこのコンピューター上で生成され、共有を選ぶまで何も送信されません。"
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "秘匿はオフです — 原文を残して評価用になります。共有を選ぶまで何も送信されません。"
+        }
         "Create a session report" => "セッションレポートを作成",
         "Resetting {field}; the old text is kept in {path}" => {
             "{field} をリセットしています。元のテキストは {path} に保持されます"
@@ -971,16 +980,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "レポート計画と ZIP のプレビューが一致しないとメールを利用できません。"
         }
-        "(o) Investigation only" => "(o) 調査のみ",
-        "( ) Investigation only" => "( ) 調査のみ",
-        "(o) Allow team-internal regression testing" => "(o) チーム内部での回帰テストを許可",
-        "( ) Allow team-internal regression testing" => "( ) チーム内部での回帰テストを許可",
         "Preview report files" => "レポートファイルをプレビュー",
         "Email is for investigating this report only, not regression testing." => {
             "このメールはこのレポートの調査専用で、回帰テストには使用しません。"
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "この ZIP はチーム内部の回帰テストに使用できます。外部プロバイダーへの提供、トレーニングへの使用、公開は行いません。"
         }
         "Open email draft" => "メールの下書きを開く",
         "Email details" => "メールの詳細",

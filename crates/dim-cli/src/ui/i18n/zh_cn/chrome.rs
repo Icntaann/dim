@@ -477,6 +477,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Run /report to create a report." => "输入 /report 生成本地诊断报告。",
         "No session to report." => "当前没有可生成报告的会话。",
         "Usage: /report" => "用法：/report",
+        "More options…" => "更多选项…",
+        "Collapse extra options" => "收起更多选项",
+        "[x] Sensitive values are redacted (off = keep originals for evaluation)" => {
+            "[x] 信息已脱敏（关闭可保留原文，用于评测）"
+        }
+        "[ ] Not redacted — originals kept for evaluation" => "[ ] 未脱敏 — 保留原文，用于评测",
+        "Open an email draft (investigation only)" => {
+            "保存 ZIP 并打开邮件草稿（仅用于排查这个问题）"
+        }
+        "Sensitive values are automatically redacted; the report is built on your computer and nothing is sent until you choose to share it." => {
+            "敏感信息会自动脱敏；报告在你电脑上生成，保存之前不会发送给任何人。"
+        }
+        "Redaction is off — originals are kept for evaluation; nothing is sent until you choose to share it." => {
+            "未开启脱敏 — 保留原文用于评测；在你选择分享之前，不会发送给任何人。"
+        }
         "Create a session report" => "生成本会话报告",
         "Create an error report" => "生成错误报告",
         "Report ready" => "报告已生成",
@@ -524,11 +539,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Generate report" => "生成报告",
         "Refresh report plan" => "更新报告预览",
         "Prepare report again" => "重新准备报告",
-        "Email text only · the purpose choice does not change the saved ZIP" => {
-            "只影响邮件正文 · 用途选择不改变保存的 ZIP"
-        }
-        "[x] Sensitive values are redacted" => "[x] 信息已脱敏",
-        "[ ] Sensitive values are not redacted" => "[ ] 信息未脱敏，可能包含敏感内容",
         "[x] Include chat context (redacted)" => "[x] 包含近期对话（已脱敏）",
         "[x] Include chat context (not redacted)" => "[x] 包含近期对话（未脱敏）",
         "[ ] Include chat context" => "[ ] 包含近期对话",
@@ -539,7 +549,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "[x] Omit correlation IDs" => "[x] 不包含关联 ID",
         "[ ] Omit correlation IDs" => "[ ] 不包含关联 ID",
         "Save the report ZIP locally" => "保存报告 ZIP 到本地",
-        "Open an email draft (saves the ZIP first)" => "保存 ZIP 并打开邮件草稿",
         "Includes app version, system info, and session diagnostics; recent activity is included when available." => {
             "包含应用版本、系统信息和会话诊断信息，以及可用的最近活动记录。"
         }
@@ -592,16 +601,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Email unavailable without matching plan and ZIP previews." => {
             "预览与生成的 ZIP 一致后才能起草邮件。"
         }
-        "(o) Investigation only" => "(o) 仅排查问题",
-        "( ) Investigation only" => "( ) 仅排查问题",
-        "(o) Allow team-internal regression testing" => "(o) 允许团队内部进行回归测试",
-        "( ) Allow team-internal regression testing" => "( ) 允许团队内部进行回归测试",
         "Preview report files" => "预览报告文件",
         "Email is for investigating this report only, not regression testing." => {
             "这封邮件只用于排查本报告的问题，不用于回归测试。"
-        }
-        "This ZIP may be used for team-internal regression testing. It will not be shared with external model providers, used for training, or published." => {
-            "本 ZIP 可用于团队内部回归测试；不会交给外部模型供应商，也不会用于训练或公开。"
         }
         "Open email draft" => "打开邮件草稿",
         "Email details" => "邮件信息",
