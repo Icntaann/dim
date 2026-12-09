@@ -68,11 +68,41 @@ test('packed plugin service types compile the fixtures and enforce the public ca
 import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
-import type { BridgeJsonValue, JsonValue, PromptEntry } from 'dimcode/plugin';
-import type { AccountErrorThrown, ConfigureUpdate, InitialPromptConfiguration } from 'dimcode/branch-services.js';
-declare const initial: InitialPromptConfiguration;
+import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange } from 'dimcode/plugin';
+import type { AccountErrorThrown, ConfigureUpdate, Prompt, SessionScope } from 'dimcode/branch-services.js';
+declare const sources: PromptSources;
+declare const language: SessionLanguage;
+declare const promptService: Prompt;
+declare const sessionScope: SessionScope;
 declare const entry: PromptEntry;
-const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await initial.get() };
+const initialReply: MethodReply<ConfigureUpdate | null> = { kind: 'value', value: await sources.initial() };
+const languageGet: Promise<SessionLanguageReply> = language.get();
+const languageState: SessionLanguageReply = await languageGet;
+const languageVersion: number | bigint = languageState.version;
+const languageSet: Promise<SessionLanguageChange> = language.set('en');
+const languageChange: SessionLanguageChange = await languageSet;
+const languagePrevVersion: number | bigint = languageChange.version;
+const adoptedLanguageVersion: Promise<number | bigint | null> = promptService.adoptedVersion({ source: 'dim/language', scope: { kind: 'branch', timeline: 'main' } });
+const routedInitial: Promise<ConfigureUpdate | null> = sessionScope.call({ service: 'promptSources', method: 'initial', args: [] });
+const routedCancelled: Promise<boolean> = sessionScope.call({ service: 'promptSources', method: 'cancelled', args: ['prompt-load-1'] });
+const routedLanguage: Promise<SessionLanguageReply> = sessionScope.call({ service: 'sessionLanguage', method: 'get', args: [] });
+const loadCancelled: Promise<boolean> = sources.cancelled('prompt-load-1');
+const regShort: Promise<void> = sources.register('short', async () => null);
+const regWithCancel: Promise<void> = sources.register('with-cancel', async (_target, loadId) => {
+  const stopped: boolean = await sources.cancelled(loadId);
+  return stopped ? null : entry;
+});
+// @ts-expect-error promptSources.load requires a cancellation callback and is not routable.
+void sessionScope.call({ service: 'promptSources', method: 'load', args: [] });
+// @ts-expect-error promptSources.register requires a calling row and is not routable.
+void sessionScope.call({ service: 'promptSources', method: 'register', args: [] });
+// @ts-expect-error promptSources.load requires its cancellation callback.
+void sources.load({ source: 'fixture', scope: { kind: 'branch', timeline: 'main' } });
+declare const loadErr: PromptLoadErrorThrown;
+declare const regErr: PromptRegistrationErrorThrown;
+const loadErrCode: 'unknown' | 'cancelled' | 'closed' | 'failed' = loadErr.code;
+const regErrCode: 'duplicate' | 'closed' | 'fixed' = regErr.code;
+void [languageGet, languageSet, languageVersion, languagePrevVersion, adoptedLanguageVersion, routedInitial, routedCancelled, routedLanguage, loadCancelled, regShort, regWithCancel, loadErrCode, regErrCode];
 const entryReply: MethodReply<PromptEntry> = { kind: 'value', value: entry };
 const bridgeInteger: BridgeJsonValue = { nested: [18446744073709551615n] };
 const configured: ConfigureUpdate = { sources: [], model: { providerId: 'p', modelId: 'm', metadata: { nested: [18446744073709551615n] }, config: { providerOptions: { xai: { reasoningEffort: 'high' } } } } };

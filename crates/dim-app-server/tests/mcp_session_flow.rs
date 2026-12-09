@@ -2933,22 +2933,21 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             &mut builder,
             dim_agent_capabilities::model_provider::ModelProviderPlugin::process,
         );
+        dim_agent_capabilities::prompt_sources::install_fixed(
+            &mut builder,
+            Arc::new(EmptyPromptHost),
+            Some(ConfigureUpdate {
+                sources: vec![],
+                model: Some(ModelSelection {
+                    provider_id: "local".into(),
+                    model_id: "test-model".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+            }),
+        );
         builder
-            .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
-            .session_value(Arc::new(
-                dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(Some(
-                    ConfigureUpdate {
-                        sources: vec![],
-                        model: Some(ModelSelection {
-                            provider_id: "local".into(),
-                            model_id: "test-model".into(),
-                            capability_snapshot: None,
-                            config: None,
-                            metadata: None,
-                        }),
-                    },
-                )),
-            ))
             .session_value(Arc::new(dim_agent_capabilities::permission::PermissionRules::empty()));
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);

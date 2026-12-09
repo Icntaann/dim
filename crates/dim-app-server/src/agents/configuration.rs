@@ -312,6 +312,7 @@ async fn adopt_profile(
                         sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
                             target,
                             entry,
+                            version: None,
                         }],
                     })
                     .expect("a prompt adoption is data"),

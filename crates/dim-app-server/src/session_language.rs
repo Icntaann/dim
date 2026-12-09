@@ -1,15 +1,15 @@
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
-    prompt_sources::{self, PromptSourcesBranch},
+    prompt_sources::{self, SessionLanguage},
     timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{LineCall, Names, ReplyLanguage, RouteError, SessionScope};
+use dim_agent_runtime::{LineCall, Names, ReplyLanguage, SessionScope};
 use dim_agent_types::ROOT_BRANCH_ID;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -20,6 +20,7 @@ const FAILED: &str = "language_failed";
 pub(crate) struct SessionLanguagePlugin {
     tree: Key<TimelineTree>,
     scope: Key<SessionScope>,
+    language: Key<SessionLanguage>,
     methods: Key<SessionMethods>,
     store: Option<Key<SessionStore>>,
 }
@@ -28,11 +29,118 @@ impl SessionLanguagePlugin {
         Ok(Self {
             tree: names.key()?,
             scope: names.key()?,
+            language: names.key()?,
             methods: names.key()?,
             store: stored.then(|| names.key()).transpose()?,
         })
     }
 }
+struct LanguageHandler {
+    tree: Arc<TimelineTree>,
+    scope: Arc<SessionScope>,
+    ctx: Ctx,
+    key: Key<SessionLanguage>,
+    gate: tokio::sync::Mutex<()>,
+    store: Option<Arc<SessionStore>>,
+}
+
+impl LanguageHandler {
+    fn cell(&self) -> Result<Arc<SessionLanguage>, RpcError> {
+        if self.ctx.cancellation_token().is_cancelled() {
+            return Err(RpcError::closed());
+        }
+        self.ctx.get_at(&self.key).ok_or_else(|| {
+            RpcError::app(
+                -32000,
+                UNAVAILABLE,
+                "This Session's prompt sources are unavailable",
+            )
+        })
+    }
+
+    fn read(&self) -> Result<Value, RpcError> {
+        let language = self.cell()?;
+        serialize_reply(&LanguageReadReply {
+            language: language.get().language,
+        })
+    }
+
+    async fn change(&self, value: Value, cancel: CancellationToken) -> Result<Value, RpcError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Params {
+            session_id: String,
+            language: Change,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Clear {
+            action: ClearAction,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum ClearAction {
+            Clear,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Change {
+            Clear(Clear),
+            Code(ReplyLanguage),
+        }
+        let Params {
+            session_id,
+            language,
+        } = params(value)?;
+        let requested = match language {
+            Change::Clear(Clear {
+                action: ClearAction::Clear,
+            }) => None,
+            Change::Code(code) => Some(code),
+        };
+        let language_cell = self.cell()?;
+        let _guard = tokio::select! {
+            guard = self.gate.lock() => guard,
+            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+        };
+        if let Some(store) = self.store.as_deref() {
+            store
+                .set_session_language(&session_id, requested)
+                .await
+                .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
+        }
+        let change = language_cell.set(requested);
+        let adoption = adopt_language(&self.scope, requested, change.version, ROOT_BRANCH_ID);
+        let outcome = tokio::select! {
+            result = adoption => {
+                crate::connection::configuration_outcome(result?)?
+            }
+            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+        };
+        for info in self.tree.directory().lines {
+            if info.info.id == ROOT_BRANCH_ID {
+                continue;
+            }
+            let adoption = adopt_language(&self.scope, requested, change.version, &info.info.id);
+            let result = tokio::select! {
+                result = adoption => result,
+                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    error = ?error,
+                    branch = %info.info.id,
+                    "the reply language was not adopted on a loaded branch"
+                );
+            }
+        }
+        serialize_reply(&LanguageUpdateReply {
+            language: requested,
+            outcome,
+        })
+    }
+}
+
 impl DynPlugin for SessionLanguagePlugin {
     fn name(&self) -> &str {
         "SessionLanguage"
@@ -53,6 +161,14 @@ impl DynPlugin for SessionLanguagePlugin {
                 Some(key) => Some(ctx.require_at(key)?),
                 None => None,
             };
+            let handler = Arc::new(LanguageHandler {
+                tree,
+                scope,
+                ctx: ctx.clone(),
+                key: self.language.clone(),
+                gate: tokio::sync::Mutex::new(()),
+                store,
+            });
             methods.register(
                 ctx,
                 NAMESPACE,
@@ -61,14 +177,12 @@ impl DynPlugin for SessionLanguagePlugin {
                     MethodDecl::new("session.language.update", true, Interruption::Report),
                 ],
                 Arc::new(move |call, cancel, _| {
-                    let tree = tree.clone();
-                    let scope = scope.clone();
-                    let store = store.clone();
+                    let handler = handler.clone();
                     let MethodCall { method, params, .. } = call;
                     Box::pin(async move {
                         match method.as_str() {
-                            "session.language.get" => read(&scope).await,
-                            _ => change(&tree, &scope, store.as_deref(), params, cancel).await,
+                            "session.language.get" => handler.read(),
+                            _ => handler.change(params, cancel).await,
                         }
                     })
                 }),
@@ -78,108 +192,13 @@ impl DynPlugin for SessionLanguagePlugin {
     }
 }
 
-async fn read(scope: &SessionScope) -> Result<Value, RpcError> {
-    let language = cell(scope)?.language();
-    let _guard = language.gate().await;
-    Ok(language_value(language.get().language))
-}
-
-async fn change(
-    tree: &TimelineTree,
-    scope: &SessionScope,
-    store: Option<&SessionStore>,
-    value: Value,
-    cancel: CancellationToken,
-) -> Result<Value, RpcError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Params {
-        session_id: String,
-        language: Change,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Clear {
-        action: ClearAction,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum ClearAction {
-        Clear,
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Change {
-        Clear(Clear),
-        Code(ReplyLanguage),
-    }
-    let Params {
-        session_id,
-        language,
-    } = params(value)?;
-    let language = match language {
-        Change::Clear(Clear {
-            action: ClearAction::Clear,
-        }) => None,
-        Change::Code(code) => Some(code),
-    };
-    let language_cell = cell(scope)?.language();
-    let _guard = language_cell.gate().await;
-    if let Some(store) = store {
-        store
-            .set_session_language(&session_id, language)
-            .await
-            .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
-    }
-    let applied = language_cell.replace(language);
-    let adoption = adopt_language(scope, ROOT_BRANCH_ID);
-    let outcome = tokio::select! {
-        result = adoption => {
-            crate::connection::configuration_outcome(result?)?
-        }
-        _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-    };
-    for info in tree.directory().lines {
-        if info.info.id == ROOT_BRANCH_ID {
-            continue;
-        }
-        let adoption = adopt_language(scope, &info.info.id);
-        let result = tokio::select! {
-            result = adoption => result,
-            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-        };
-        if let Err(error) = result {
-            tracing::warn!(
-                error = ?error,
-                branch = %info.info.id,
-                "the reply language was not adopted on a loaded branch"
-            );
-        }
-    }
-    let mut answer = language_value(applied);
-    answer["outcome"] = json!(outcome);
-    Ok(answer)
-}
-
-fn cell(scope: &SessionScope) -> Result<Arc<PromptSourcesBranch>, RpcError> {
-    match dim_agent_runtime::line_owner::<PromptSourcesBranch>(scope, ROOT_BRANCH_ID) {
-        Ok(service) => Ok(service),
-        Err(RouteError::SessionClosing(_)) => Err(RpcError::closed()),
-        Err(_) => Err(RpcError::app(
-            -32000,
-            UNAVAILABLE,
-            "This Session's prompt sources are unavailable",
-        )),
-    }
-}
-
 async fn adopt_language(
     scope: &SessionScope,
+    value: Option<ReplyLanguage>,
+    version: u64,
     line: &str,
 ) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
     let update = prompt_sources::language_update();
-    let language = cell(scope)?.language();
-    let value = language.get().language;
     let adoption = dim_agent_capabilities::prompt::PromptAdoption {
         model: update.model,
         sources: update
@@ -187,7 +206,11 @@ async fn adopt_language(
             .into_iter()
             .map(|target| {
                 let entry = prompt_sources::language_entry(value, target.scope.clone());
-                dim_agent_capabilities::prompt::PromptSourceAdoption { target, entry }
+                dim_agent_capabilities::prompt::PromptSourceAdoption {
+                    target,
+                    entry,
+                    version: Some(version),
+                }
             })
             .collect(),
     };
@@ -203,6 +226,19 @@ async fn adopt_language(
         .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
 }
 
-fn language_value(language: Option<ReplyLanguage>) -> Value {
-    json!({ "language": language.map(ReplyLanguage::code) })
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanguageReadReply {
+    language: Option<ReplyLanguage>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanguageUpdateReply {
+    language: Option<ReplyLanguage>,
+    outcome: &'static str,
+}
+
+fn serialize_reply(reply: &impl Serialize) -> Result<Value, RpcError> {
+    serde_json::to_value(reply).map_err(|error| RpcError::app(-32603, FAILED, error.to_string()))
 }

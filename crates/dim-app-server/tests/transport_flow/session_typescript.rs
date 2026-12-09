@@ -3164,14 +3164,13 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+        None,
+    );
     builder
         .session_value(binding.clone())
-        .session_data_value(Arc::new(dim_agent_capabilities::host::PromptHost(
-            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
-        )))
-        .session_value(Arc::new(
-            dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
-        ))
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
@@ -3276,22 +3275,13 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         extract::{Path, State},
         routing::get,
     };
-    use dim_agent_capabilities::{
-        host::PromptHost, permission::PermissionRules, prompt::InitialPromptConfiguration,
-        prompt_registry::PromptRegistryPlugin,
-    };
+    use dim_agent_capabilities::{permission::PermissionRules, prompt_sources::PromptSources};
     use dim_agent_runtime::PromptSourceTarget;
     use dim_agent_types::PromptScope;
-    type Probe = (
-        InstanceId,
-        rutis::Ctx,
-        Arc<PromptHost>,
-        Arc<InitialPromptConfiguration>,
-    );
+    type Probe = (InstanceId, rutis::Ctx, Arc<PromptSources>);
     struct NativePromptProbe {
         instance: InstanceId,
-        host: rutis::host::Key<PromptHost>,
-        initial: rutis::host::Key<InitialPromptConfiguration>,
+        sources: rutis::host::Key<PromptSources>,
         sent: tokio::sync::mpsc::UnboundedSender<Probe>,
     }
     impl rutis::host::DynPlugin for NativePromptProbe {
@@ -3299,7 +3289,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             "NativePromptProbe"
         }
         fn injects(&self) -> Vec<rutis::host::TypeKey> {
-            vec![self.host.erase(), self.initial.erase()]
+            vec![self.sources.erase()]
         }
         fn apply<'a>(
             &'a self,
@@ -3307,12 +3297,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
             Box::pin(async move {
                 self.sent
-                    .send((
-                        self.instance,
-                        ctx.clone(),
-                        ctx.require_at(&self.host)?,
-                        ctx.require_at(&self.initial)?,
-                    ))
+                    .send((self.instance, ctx.clone(), ctx.require_at(&self.sources)?))
                     .unwrap();
                 Ok(rutis::host::Effect::Done)
             })
@@ -3360,22 +3345,17 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     builder
         .session_value(Arc::new(PermissionRules::empty()))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(PromptRegistryPlugin::new(names)?))
-            }),
-        )
         .require_feature(Feature::new("NativePromptProbe").session(
             "NativePromptProbe",
             move |names| {
                 Ok(Box::new(NativePromptProbe {
                     instance: names.instance(SESSION_GROUP)?,
-                    host: names.key()?,
-                    initial: names.key()?,
+                    sources: names.key()?,
                     sent: sent.clone(),
                 }))
             },
         ));
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
     let server = serve(
         builder,
         ServerConfig {
@@ -3413,9 +3393,9 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .await,
     );
     let first = new_session(&mut client, json!([])).await;
-    let (instance, ctx, native, initial) = probes.recv().await.unwrap();
+    let (instance, ctx, native) = probes.recv().await.unwrap();
     let second = new_session(&mut client, json!([])).await;
-    let (second_instance, second_ctx, second_native, second_initial) = probes.recv().await.unwrap();
+    let (second_instance, second_ctx, second_native) = probes.recv().await.unwrap();
     for (ctx, instance) in [(&ctx, instance), (&second_ctx, second_instance)] {
         let source = session_copy(ctx, instance, "PromptSourceFixture").await;
         let mut state = source.watch();
@@ -3426,16 +3406,21 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         })
         .await;
     }
+    let named = |snapshot: &serde_json::Value| -> Vec<String> {
+        snapshot["result"]["initial"]["sources"]
+            .as_array()
+            .expect("the initial sources")
+            .iter()
+            .map(|target| target["source"].as_str().expect("a source name").to_owned())
+            .collect()
+    };
     let target = PromptSourceTarget {
         source: "fixture".into(),
         scope: PromptScope::Branch {
             timeline: "main".into(),
         },
     };
-    for (id, host, initial) in [
-        (&first, &native, &initial),
-        (&second, &second_native, &second_initial),
-    ] {
+    for (id, sources) in [(&first, &native), (&second, &second_native)] {
         let snapshot = when_served(
             &mut client,
             "session.promptfixture.snapshot",
@@ -3443,15 +3428,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         )
         .await;
         assert_eq!(
-            snapshot["result"]["names"],
-            json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+            named(&snapshot),
+            ["dim/skills/instructions", "dim/skills/list", "fixture"]
         );
         assert_eq!(
             serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
                 snapshot["result"]["initial"].clone()
             )
             .unwrap(),
-            initial.get()
+            sources.initial()
         );
         let returned_capabilities =
             &snapshot["result"]["initial"]["model"]["capabilitySnapshot"]["capabilities"];
@@ -3466,8 +3451,11 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 .unwrap()
                 .contains(&json!(target))
         );
-        let direct = host
-            .load(target.clone(), CancellationToken::new())
+        let direct = sources
+            .load(
+                target.clone(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -3480,14 +3468,14 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         assert_eq!(wire["result"], json!(direct));
         assert_eq!(direct.body, *id);
     }
-    for action in ["duplicate", "missing"] {
+    for (action, expected_code) in [("duplicate", "duplicate"), ("missing", "unknown")] {
         let reply = client
             .rpc(
                 &format!("session.promptfixture.{action}"),
                 json!({"sessionId":first}),
             )
             .await;
-        assert_eq!(reply["result"]["code"], "failed", "{reply}");
+        assert_eq!(reply["result"]["code"], expected_code, "{reply}");
     }
     let held = |id: &str| PromptSourceTarget {
         source: "fixture".into(),
@@ -3506,11 +3494,12 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     );
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("load", "abandoned"));
+    let snapshot = client
+        .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
+        .await;
     assert_eq!(
-        client
-            .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
-            .await["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list", "fixture"])
+        named(&snapshot),
+        ["dim/skills/instructions", "dim/skills/list", "fixture"]
     );
     assert!(
         events.try_recv().is_err(),
@@ -3519,6 +3508,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     release.unwrap().send(()).unwrap();
     let (action, id, _) = guard("the source settles", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("settled", "abandoned"));
+
     for case in ["cancelled", "cancel-error"] {
         assert_ok(
             &client
@@ -3552,17 +3542,49 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .rpc("session.promptfixture.result", json!({"sessionId":first}))
             .await;
         if case == "cancelled" {
-            assert_eq!(settled["result"]["body"], first);
+            assert_eq!(settled["result"]["body"], first, "{settled}");
         } else {
             assert_eq!(
                 settled["result"]["error"],
-                json!({"code":"cancelled","message":"source cancelled"})
+                json!({"code":"cancelled","message":"source cancelled"}),
+                "{settled}"
             );
         }
     }
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.promptfixture.start",
+                json!({"sessionId":first,"target":held("fail-error")}),
+            )
+            .await,
+    );
+    let (action, id, release) = guard("a failing source loads", events.recv())
+        .await
+        .unwrap();
+    assert_eq!((action.as_str(), id.as_str()), ("load", "fail-error"));
+    release.unwrap().send(()).unwrap();
+    let settled = client
+        .rpc("session.promptfixture.result", json!({"sessionId":first}))
+        .await;
+    assert_eq!(
+        settled["result"]["error"],
+        json!({
+            "code": "failed",
+            "message": "source failed",
+            "causeCode": "rate_limit",
+            "causeData": { "retryAfter": 5 }
+        }),
+        "{settled}"
+    );
+    let native_for_load = native.clone();
     let pending = tokio::spawn(async move {
-        native
-            .load(held("withdrawn"), CancellationToken::new())
+        native_for_load
+            .load(
+                held("withdrawn"),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+            )
             .await
     });
     let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
@@ -3575,15 +3597,15 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
         .await;
     assert_eq!(
-        withdrawn["result"]["names"],
-        json!(["dim/skills/instructions", "dim/skills/list"])
+        named(&withdrawn),
+        ["dim/skills/instructions", "dim/skills/list"]
     );
     assert_eq!(
         serde_json::from_value::<Option<dim_agent_runtime::ConfigureUpdate>>(
             withdrawn["result"]["initial"].clone()
         )
         .unwrap(),
-        initial.get()
+        native.initial()
     );
     assert!(
         !withdrawn["result"]["initial"]["sources"]

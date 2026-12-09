@@ -592,6 +592,37 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "toolHost.{method} carries a cancellation callback and is not routed"
         );
     }
+    for method in ["load", "register"] {
+        assert_eq!(
+            scope
+                .call(SessionCall::new("promptSources", method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: "promptSources".into(),
+                method: method.into()
+            },
+            "promptSources.{method} is lifecycle-bound and not routed"
+        );
+    }
+    assert_eq!(
+        scope
+            .call(SessionCall::new(
+                "promptSources",
+                "cancelled",
+                vec![serde_json::json!("unknown-load")]
+            ))
+            .await
+            .expect("promptSources.cancelled is routable"),
+        Some(serde_json::Value::Bool(false))
+    );
+    assert_eq!(
+        scope
+            .call(SessionCall::new("promptSources", "initial", vec![]))
+            .await
+            .expect("promptSources.initial is routable"),
+        Some(serde_json::Value::Null)
+    );
     assert_eq!(
         scope
             .call(SessionCall::new("sessionScope", "lineCall", vec![]))

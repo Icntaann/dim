@@ -2,11 +2,6 @@
   "allow": [
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "PromptHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
       "item": "SubmitChecks"
     },
@@ -21,34 +16,9 @@
       "item": "ReservedMethods::check_type"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/prompt.rs",
-      "item": "InitialPromptConfiguration::fixed"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/prompt.rs",
-      "item": "InitialPromptConfiguration::read"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/prompt_guide.rs",
       "item": "ForeignGuideEntries"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_registry.rs",
-      "item": "PromptRegistry"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "SessionLanguage::gate"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "SessionLanguage::replace"
     },
     {
       "kind": "host-dispatch",
@@ -309,9 +279,13 @@
     "collaborationDirectory",
     "commandRules",
     "executionSettingsHost",
+    "initialPromptConfiguration",
     "loopState",
     "managedSearch",
     "modelSelectionHost",
+    "promptHost",
+    "promptRegistry",
+    "promptSourcesBranch",
     "promptSuggestionSettingsHost",
     "selectableModelsHost",
     "sessionConfig",

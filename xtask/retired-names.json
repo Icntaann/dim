@@ -51,6 +51,15 @@
     { "old": "WaitRequest2", "new": "WaitCallRequest" },
     { "old": "Wait::subscription", "new": "wait::subscribe" },
     { "old": "HostPlatform::start_shell", "new": "hostPlatform.shell" },
-    { "old": "ToolHost::0", "new": "ToolHost::new" }
+    { "old": "ToolHost::0", "new": "ToolHost::new" },
+    { "old": "promptHost", "new": "promptSources" },
+    { "old": "PromptRegistry", "new": "PromptSources" },
+    { "old": "promptRegistry", "new": "promptSources" },
+    { "old": "InitialPromptConfiguration", "new": "PromptSources::initial" },
+    { "old": "initialPromptConfiguration", "new": "promptSources.initial" },
+    { "old": "PromptRegistry::names", "new": "PromptSources::initial" },
+    { "old": "PromptSourcesBranch::language", "new": "SessionLanguage" },
+    { "old": "SessionLanguage::gate", "new": "SessionLanguage::get" },
+    { "old": "SessionLanguage::replace", "new": "SessionLanguage::set" }
   ]
 }

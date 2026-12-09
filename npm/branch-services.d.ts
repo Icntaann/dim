@@ -1021,15 +1021,6 @@ export type ModelSelection = {
   metadata?: RequestMetadata | null
 }
 
-export type ConfigureUpdate = {
-  sources: PromptSourceTarget[]
-  model?: ModelSelection | null
-}
-
-export interface InitialPromptConfiguration {
-  get(): Promise<ConfigureUpdate | null>
-}
-
 export type PromptDelivery = "system" | "context" | "state"
 
 export type PromptEntry = {
@@ -1044,6 +1035,7 @@ export type PromptEntry = {
 export type PromptSourceAdoption = {
   target: PromptSourceTarget
   entry?: PromptEntry | null
+  version?: number | bigint | null
 }
 
 export type PromptAdoption = {
@@ -1054,6 +1046,7 @@ export type PromptAdoption = {
 export type ConfigureOutcome = "unchanged" | "adopted" | "superseded"
 
 export interface Prompt {
+  adoptedVersion(target: PromptSourceTarget): Promise<number | bigint | null>
   /** @throws {AgentErrorThrown} */
   adoptSources(adoption: PromptAdoption): Promise<ConfigureOutcome>
 }
@@ -1077,10 +1070,42 @@ export type ReplyLanguage = "en" | "zh-CN" | "zh-Hant" | "ja" | "ko" | "id" | "d
 
 export type SessionLanguageReply = {
   language?: ReplyLanguage | null
+  version: number | bigint
+}
+
+export type SessionLanguageChange = {
+  previous?: ReplyLanguage | null
+  version: number | bigint
 }
 
 export interface SessionLanguage {
   get(): Promise<SessionLanguageReply>
+  set(language?: ReplyLanguage | null): Promise<SessionLanguageChange>
+}
+
+export type PromptRegistrationError =
+  | { code: "duplicate"; name: string }
+  | { code: "closed"; message: string }
+  | { code: "fixed"; message: string }
+
+export type PromptLoadError =
+  | { code: "unknown"; name: string }
+  | { code: "cancelled"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export type ConfigureUpdate = {
+  sources: PromptSourceTarget[]
+  model?: ModelSelection | null
+}
+
+export interface PromptSources {
+  /** @throws {PromptRegistrationErrorThrown} */
+  register(name: string, load: (arg0: PromptSourceTarget, arg1: string) => PromptEntry | null | Promise<PromptEntry | null>): Promise<void>
+  /** @throws {PromptLoadErrorThrown} */
+  load(target: PromptSourceTarget, cancelled: () => void | Promise<void>): Promise<PromptEntry | null>
+  cancelled(loadId: string): Promise<boolean>
+  initial(): Promise<ConfigureUpdate | null>
 }
 
 export type PromptSuggestionConfig = {
@@ -2980,6 +3005,12 @@ export type PermissionUpdateErrorThrown = RustError<"PermissionUpdateError", "co
 /** What a method returning `Err(PluginFileError)` throws. */
 export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
 
+/** What a method returning `Err(PromptLoadError)` throws. */
+export type PromptLoadErrorThrown = RustError<"PromptLoadError", "unknown" | "cancelled" | "closed" | "failed", PromptLoadError>
+
+/** What a method returning `Err(PromptRegistrationError)` throws. */
+export type PromptRegistrationErrorThrown = RustError<"PromptRegistrationError", "duplicate" | "closed" | "fixed", PromptRegistrationError>
+
 /** What a method returning `Err(PromptSettingsError)` throws. */
 export type PromptSettingsErrorThrown = RustError<"PromptSettingsError", "failed" | "cancelled", PromptSettingsError>
 
@@ -3053,10 +3084,10 @@ export interface Services {
   modelProvider: ModelProvider
   permissionRules: PermissionRules
   permission: Permission
-  initialPromptConfiguration: InitialPromptConfiguration
   prompt: Prompt
   promptSettings: PromptSettings
   sessionLanguage: SessionLanguage
+  promptSources: PromptSources
   promptSuggestionSettings: PromptSuggestionSettings
   providerService: ProviderService
   shellSession: ShellSession
@@ -3115,9 +3146,9 @@ export type LineFaces = {
 /** The data faces a Session reaches. */
 export type SessionFaces = {
   collaborationSession: CollaborationSession
-  initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
   permissionRules: Omit<PermissionRules, 'rules'>
+  promptSources: Omit<PromptSources, 'load' | 'register'>
   questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader

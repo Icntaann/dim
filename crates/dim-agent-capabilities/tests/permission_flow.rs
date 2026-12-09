@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
         AdmitDecisionRequest, AdviceReply, AdviceRequest, Decision, DecisionError, DecisionRequest,
         Permission, PermissionRules, PermissionState, PermissionUpdateError, ReadCommandRules,
     },
-    prompt::InitialPromptConfiguration,
+    prompt_sources,
     session_grants::{ReadSessionGrants, SessionGrantsHost},
     tool_registry::definition,
 };
@@ -328,9 +328,8 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
             MemoryTimelineStore::default(),
         )))
-        .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
-        .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
         .session_value(Arc::new(PermissionRules::new(rules.clone())));
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -365,12 +364,11 @@ async fn granted_agent_with(
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
             MemoryTimelineStore::default(),
         )))
-        .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
-        .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
         .session_value(Arc::new(PermissionRules::empty()))
         .session_value(Arc::new(SessionGrantsHost(grants)))
         .process_value(Arc::new(SessionFiles(files)))
         .process_value(Arc::new(platform));
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
     if let Some(associations) = associations {
         builder.process_value(Arc::new(associations));
     }
@@ -2075,9 +2073,8 @@ async fn advised_agent(
         .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
             MemoryTimelineStore::default(),
         )))
-        .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
-        .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
         .session_value(rules);
+    prompt_sources::install_fixed(&mut builder, Arc::new(EmptyPromptHost), None);
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);

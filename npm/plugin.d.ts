@@ -241,25 +241,6 @@ export interface ModelConfig {
 }
 export interface EffortProviderOptions { reasoningEffort?: string; interleavedThinking?: boolean }
 
-/** One source's loaded prompt value, using the same target identity. */
-export interface PromptEntry {
-  source: string; version: string; body: string;
-  scope: import('./branch-services.js').PromptScope;
-  delivery: 'system' | 'context' | 'state'; order: number;
-}
-export interface PromptLoadError extends Error { code: 'failed' | 'cancelled' }
-export interface PromptHost {
-  /** Explicit cancellation or caller-row unload notifies the source and waits for its own result.
-   * Abandoning the returned Promise does not cancel an accepted load. */
-  load(target: import('./branch-services.js').PromptSourceTarget, cancelled: () => Promise<void>): Promise<PromptEntry | null>;
-}
-export interface PromptRegistrationError extends Error { code: 'failed' }
-export interface PromptRegistry {
-  names(): string[];
-  /** Withdrawal removes future lookups; accepted loads keep their original callback. */
-  register(name: string, load: (target: import('./branch-services.js').PromptSourceTarget, cancelled: () => Promise<void>) => Promise<PromptEntry | null>): Promise<void>;
-}
-
 export interface PermissionPolicy {
   preset: PermissionPreset;
   allowedTools: string[];
@@ -362,6 +343,16 @@ export type {
   HookSourcesSnapshot, HooksFaceError, HooksFaceErrorThrown,
   McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
   McpErrorThrown,
+} from './branch-services.js';
+/** Registered `PromptSources` loaders receive `(target, loadId)` and observe caller cancellation or owner close via `promptSources.cancelled(loadId)` while settling their returned result. */
+export type {
+  PromptEntry, PromptDelivery, PromptScope, PromptSourceTarget,
+  PromptSources, PromptLoadError, PromptLoadErrorThrown,
+  PromptRegistrationError, PromptRegistrationErrorThrown,
+} from './branch-services.js';
+/** `SessionLanguage.set` updates the in-memory session cell and returns `{ previous, version }`; callers persisting or adopting a language change must also write the session record and trigger `dim/language` prompt adoption with that version. */
+export type {
+  SessionLanguage, SessionLanguageReply, SessionLanguageChange, ReplyLanguage,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];

@@ -89,13 +89,6 @@ async fn start(home: &Path) -> RunningServer {
         .session_value(Arc::new(
             dim_agent_capabilities::permission::PermissionRules::empty(),
         ))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(
-                    dim_agent_capabilities::prompt_registry::PromptRegistryPlugin::new(names)?,
-                ))
-            }),
-        )
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .require_feature(
@@ -103,6 +96,7 @@ async fn start(home: &Path) -> RunningServer {
                 Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
             }),
         );
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
     defaults::install_compaction(
         &mut builder,
         Arc::new(ProductContextModel),

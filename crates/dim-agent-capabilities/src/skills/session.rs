@@ -7,8 +7,10 @@ use crate::{
     input_queue::{
         CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
-    prompt_registry::{PromptRegistry, targets},
-    prompt_sources::sha256_version,
+    prompt_sources::{
+        PromptRegistryReady, PromptSources, registry_ready_key, sha256_version, source_callback,
+        targets,
+    },
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
@@ -139,7 +141,8 @@ pub struct SkillsPlugin {
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
-    prompts: Key<PromptRegistry>,
+    prompts: Key<PromptSources>,
+    registry: Key<PromptRegistryReady>,
     tools: Key<ToolRegistry>,
     checks: Key<SubmitChecks>,
     skills: Key<SessionSkills>,
@@ -147,16 +150,18 @@ pub struct SkillsPlugin {
 }
 impl SkillsPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
+        let session = names.instance(SESSION_GROUP)?;
         Ok(Self {
-            session: names.instance(SESSION_GROUP)?,
+            session,
             catalog: management_key(),
             config: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
             prompts: names.key()?,
+            registry: registry_ready_key(session),
             tools: names.key()?,
             checks: names.key()?,
-            skills: Key::of().instance(names.instance(SESSION_GROUP)?),
+            skills: Key::of().instance(session),
             settings: names
                 .registered::<crate::prompt_settings::PromptSettings>()
                 .then(|| names.key::<crate::prompt_settings::PromptSettings>())
@@ -175,6 +180,7 @@ impl DynPlugin for SkillsPlugin {
             self.loader.erase(),
             self.lifecycle.erase(),
             self.prompts.erase(),
+            self.registry.erase(),
             self.tools.erase(),
             self.checks.erase(),
         ]
@@ -267,6 +273,13 @@ impl DynPlugin for SkillsPlugin {
                 config.skills.clone(),
                 instructions,
             ));
+            for source in [INSTRUCTIONS_SOURCE, LIST] {
+                prompts.register(
+                    ctx,
+                    source.into(),
+                    source_callback(&prompts, skills.clone()),
+                )?;
+            }
             let owner = skills.clone();
             let stopped = lifecycle.clone();
             let selection = config.skills.clone();
@@ -320,9 +333,6 @@ impl DynPlugin for SkillsPlugin {
                     stopped: lifecycle,
                 }),
             )?;
-            for source in [INSTRUCTIONS_SOURCE, LIST] {
-                prompts.register(ctx, source, skills.clone())?;
-            }
             ctx.provide_at(self.skills.clone(), skills)?;
             Ok(Effect::Done)
         })

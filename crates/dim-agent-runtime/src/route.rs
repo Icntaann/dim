@@ -160,7 +160,7 @@ impl SessionCall {
 
 const RELOADING: &str = "Reloading";
 
-pub const LIFECYCLE_METHODS: [(&str, &str); 15] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 17] = [
     ("agentLoop", "observe"),
     ("approval", "admit"),
     ("dispatcher", "consume"),
@@ -170,6 +170,8 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 15] = [
     ("permission", "advise"),
     ("permission", "decide"),
     ("permissionRules", "rules"),
+    ("promptSources", "load"),
+    ("promptSources", "register"),
     ("timelineStore", "commits"),
     ("timelineTree", "create"),
     ("toolHost", "execute"),
@@ -182,10 +184,9 @@ const NOT_CALLABLE: [&str; 1] = ["sessionScope"];
 
 const LIFECYCLE_SERVICES: [&str; 2] = ["sessionLifecycle", "branchLifecycle"];
 
-const REGISTRATION_POINTS: [&str; 5] = [
+const REGISTRATION_POINTS: [&str; 4] = [
     "sessionMethods",
     "toolRegistry",
-    "promptRegistry",
     "guideEntries",
     "submitChecks",
 ];
