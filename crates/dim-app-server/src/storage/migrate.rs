@@ -3,9 +3,10 @@ use super::{
     compact::{EventColumns, decode_hex32, encode_event_id},
     identities, members, reclaim,
     sqlite::{
-        DERIVED_INDEXES, FORMAT, LEGACY_V61_FORMAT, SCHEMA, UpgradeStage, WAL_LIMIT_BYTES, error,
-        functions, grew, known_format, markers, schema, single_marker, startup_note_path,
-        store_bytes, try_lock_database, upgrade_legacy_to_v61, violations, wal_path,
+        DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT, SCHEMA,
+        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers, schema,
+        single_marker, startup_note_path, store_bytes, try_lock_database,
+        upgrade_additive_format_in_place, upgrade_legacy_to_v61, violations, wal_path,
         write_startup_progress,
     },
     text,
@@ -624,6 +625,31 @@ fn migrate_store_inner(
         (from, fk)
     };
 
+    if from >= FORMAT_BEFORE_CONTENT_COMPRESSION {
+        let upgraded = Connection::open(&path).map_err(error)?;
+        functions(&upgraded)?;
+        upgraded
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(error)?;
+        upgraded.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
+        upgrade_additive_format_in_place(&upgraded, from)?;
+        upgraded.execute_batch("COMMIT").map_err(error)?;
+        if known_format(&schema(&upgraded)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
+            return Err(error(
+                "in-place migrated native store has an unexpected schema",
+            ));
+        }
+        let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        upgraded.close().map_err(|(_, failure)| error(failure))?;
+        return Ok(MigratedStore {
+            from,
+            to: FORMAT,
+            before_bytes,
+            after_bytes: store_bytes(&path),
+            backup: None,
+        });
+    }
+
     let staging_v61 = sibling_with_suffix(&path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(&path, ".migrate-staging");
     let commit_file = commit_path(&path);
@@ -753,7 +779,7 @@ fn migrate_store_inner(
     if known_format(&schema(&dest)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(&dest)? != [i64::from(FORMAT)]
     {
-        return Err(error("migrated native store has an unexpected v62 schema"));
+        return Err(error("migrated native store has an unexpected schema"));
     }
     if table_count(&dest, "timeline_events")? != events_copied
         || table_count(&dest, "timeline_content")? != content_copied

@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_encoding_fixture::stored_content_text;
 use crate::postgres_request_fixture as request_fixture;
 use crate::storage::{
     PostgresTimelineStore,
@@ -649,15 +650,39 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let content: Vec<(String, String, String, String)> = connection
-        .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+    let has_encoding = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('timeline_content') WHERE name='encoding'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
         .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+        .is_some();
+    let content: Vec<(String, String, String, rusqlite::types::Value, i64)> =
+        if has_encoding {
+            connection
+            .prepare(
+                "SELECT session_id, lower(hex(hash)), kind, body, encoding FROM timeline_content",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        } else {
+            connection
+                .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, 0))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
     let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
         .prepare(
             "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \
@@ -708,10 +733,11 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
              CREATE TABLE timeline_text_tails (session_id TEXT NOT NULL, branch_id TEXT NOT NULL, request_id TEXT NOT NULL, tail TEXT NOT NULL, PRIMARY KEY(session_id, branch_id, request_id));",
         )
         .unwrap();
-    for (session, hash, kind, body) in content {
+    for (session, hash, kind, body, encoding) in content {
+        let body = stored_content_text(body, encoding);
         connection
             .execute(
-                "INSERT INTO timeline_content VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![session, hash, kind, body],
             )
             .unwrap();

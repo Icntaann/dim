@@ -40,6 +40,9 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   const eventHubFixture = path.join(directory, 'event-hub-producer.mts');
   writeFileSync(eventHubFixture, readFileSync(path.join(root, 'runtime/fixtures/event-hub-producer.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const scheduleJobsFixture = path.join(directory, 'schedule-jobs.mts');
+  writeFileSync(scheduleJobsFixture, readFileSync(path.join(root, 'runtime/fixtures/schedule-jobs.ts'), 'utf8')
+    .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const dimAccountFixture = path.join(directory, 'dim-account.mts');
   writeFileSync(dimAccountFixture, readFileSync(path.join(root, 'runtime/fixtures/dim-account.ts'), 'utf8')
     .replace("'../../npm/plugin.js'", "'dimcode/plugin'"));
@@ -63,12 +66,20 @@ test('packed plugin service types compile the fixtures and enforce the public ca
   writeFileSync(routed, readFileSync(path.join(root, 'runtime/fixtures/branch-calls.ts'), 'utf8')
     .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
+  const uiResourcesFixture = path.join(directory, 'ui-resources.mts');
+  writeFileSync(uiResourcesFixture, readFileSync(path.join(root, 'runtime/fixtures/ui-resources.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'")
+    .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
+    .replace("'./part-row.ts'", "'./part-row.mjs'"));
+  const uiExtensionsFixture = path.join(directory, 'ui-extensions.mts');
+  writeFileSync(uiExtensionsFixture, readFileSync(path.join(root, 'runtime/fixtures/ui-extensions.ts'), 'utf8')
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, CallChannelErrorThrown, Connection, SessionPresencesReply, ListenAddresses, BoundAddresses, ListenAddressesErrorThrown, EventHub, EventHubDeclaration, EventHubDelivery, EventHubError, EventHubErrorThrown, EventHubFailedCode, EventHubGoneCode, EventHubPublishReply, EventHubSourcesReply, EventHubSubscribeReply, EventHubSubscriptionsReply, ScheduleDelivery, ScheduleJobDeleteReply, ScheduleJobHistoryReply, ScheduleJobListReply, ScheduleJobReply, ScheduleJobs, SchedulerError, SchedulerErrorThrown, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
-import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown } from 'dimcode/plugin';
+import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown, CodeModeLine, RunProgram, CodeModeErrorThrown, CodeModeSlots, CodeModeSlotsErrorThrown } from 'dimcode/plugin';
 import type { AccountErrorThrown, SessionScope } from 'dimcode/branch-services.js';
 declare const sources: PromptSources;
 declare const language: SessionLanguage;
@@ -94,6 +105,28 @@ const usageRead: Promise<ContextUsage> = contextPrep.usage();
 const routedUsage: Promise<ContextUsage> = sessionScope.lineCall({ lineId: 'main', service: 'contextPreparation', method: 'usage', args: [] });
 declare const configureErr: PromptConfigureErrorThrown;
 declare const usageErr: ContextUsageErrorThrown;
+declare const codeModeLine: CodeModeLine;
+declare const codeModeErr: CodeModeErrorThrown;
+const codeModeReq: RunProgram = { outerCallId: 'c1', code: 'return 1;', context: { turnId: 't1', requestId: 'r1', branchId: 'main' } };
+const codeModeDirect: Promise<import('dimcode/plugin').ToolResult> = codeModeLine.run(codeModeReq);
+const codeModeRouted: Promise<import('dimcode/plugin').ToolResult> = sessionScope.lineCall({ lineId: 'main', service: 'codeModeLine', method: 'run', args: [codeModeReq] });
+const codeModeErrCode: 'invalid_input' | 'closed' | 'cancelled' | 'runtime' = codeModeErr.code;
+declare const codeModeSlots: CodeModeSlots;
+declare const codeModeSlotsErr: CodeModeSlotsErrorThrown;
+const slotCancel = () => new Promise<void>(() => {});
+const slotValue: { ok: number } = await codeModeSlots.run(async () => ({ ok: 1 }), slotCancel);
+const slotVoid: null = await codeModeSlots.run(async () => {}, slotCancel);
+const slotSync: number = await codeModeSlots.run(() => 42, slotCancel);
+const slotSyncVoid: null = await codeModeSlots.run(() => {}, slotCancel);
+const slotErrCode: 'closed' | 'cancelled' | 'work_failed' = codeModeSlotsErr.code;
+const slotServiceFromMap: CodeModeSlots = (undefined as unknown as Services).codeModeSlots;
+// @ts-expect-error codeModeSlots.run requires a cancellation callback.
+void codeModeSlots.run(async () => 1);
+// @ts-expect-error codeModeSlots.run work returns BridgeJsonValue or void, not a Date.
+void codeModeSlots.run(async () => new Date(), slotCancel);
+// @ts-expect-error codeModeSlots.run sync work returns BridgeJsonValue or void, not a Date.
+void codeModeSlots.run(() => new Date(), slotCancel);
+void [codeModeDirect, codeModeRouted, codeModeErrCode, slotValue, slotVoid, slotSync, slotSyncVoid, slotErrCode, slotServiceFromMap];
 const configureErrCode: 'invalid_input' | 'source_failed' | 'closed' | 'reloading' | 'cancelled' | 'commit' = configureErr.code;
 const usageErrCode: 'not_configured' | 'not_ready' | 'model' | 'read' | 'closed' | 'reloading' = usageErr.code;
 // @ts-expect-error prompt.adoptSources was replaced by prompt.configure.
@@ -305,19 +338,74 @@ const declaration: EventHubDeclaration = { source: 'example', guide: 'Events.', 
 const declared: Promise<void> = hub.declare(declaration);
 void declared;
 const pingReply: Promise<EventHubPublishReply> = hub.publish({ source: 'example', type: 'example.ping', id: 'ping-1', body: 'hello', to: [{ sessionId: at.sessionId, branchId: 'main', mode: 'steer' }] });
-void pingReply;
+const hubSources: Promise<EventHubSourcesReply> = hub.sources();
+const hubSubscribed: Promise<EventHubSubscribeReply> = hub.subscribe({ origin: 'client', types: ['example.*'], match: { channel: 'ops' }, target: { sessionId: at.sessionId, branchId: 'main' }, mode: 'queue' });
+const hubListed: Promise<EventHubSubscriptionsReply> = hub.list({ sessionId: at.sessionId });
+const hubListedAll: Promise<EventHubSubscriptionsReply> = hub.list({});
+const hubUnsubscribed: Promise<void> = hub.unsubscribe({ sessionId: at.sessionId, subscriptionId: 'sub_1' });
+void [pingReply, hubSources, hubSubscribed, hubListed, hubListedAll, hubUnsubscribed];
+// @ts-expect-error eventHub.sources() crosses the bridge asynchronously.
+const syncHubSources: EventHubSourcesReply = hub.sources();
+// @ts-expect-error eventHub.list() crosses the bridge asynchronously.
+const syncHubList: EventHubSubscriptionsReply = hub.list({});
+// @ts-expect-error eventHub.subscribe requires an origin.
+void hub.subscribe({ types: ['example.*'], target: { sessionId: at.sessionId } });
+// @ts-expect-error eventHub.unsubscribe requires sessionId alongside subscriptionId.
+void hub.unsubscribe({ subscriptionId: 'sub_1' });
+void [syncHubSources, syncHubList];
 const delivery: EventHubDelivery = { status: 'failed', sessionId: at.sessionId, branchId: 'main', subscriptionIds: [], code: 'transport', message: 'unknown' };
-void delivery;
+const unresolvedDelivery: EventHubDelivery = { status: 'failed', sessionId: at.sessionId, subscriptionIds: [], code: 'branch_missing', message: 'unresolved' };
 declare const gone: Extract<EventHubDelivery, { status: 'gone' }>;
+declare const failedDelivery: Extract<EventHubDelivery, { status: 'failed' }>;
+declare const deliveredDelivery: Extract<EventHubDelivery, { status: 'delivered' }>;
+const goneCode: EventHubGoneCode = gone.code;
+const failedDeliveryCode: EventHubFailedCode = failedDelivery.code;
+const deliveredSequence: number | bigint = deliveredDelivery.sequence;
+void [delivery, unresolvedDelivery, goneCode, failedDeliveryCode, deliveredSequence];
+// @ts-expect-error delivered sequence values retain number | bigint across the bridge.
+const lossyDeliveredSequence: number = deliveredDelivery.sequence;
 // @ts-expect-error a gone receipt carries no inputId.
 void gone.inputId;
 // @ts-expect-error the mode is one of the three input modes.
 void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-2', body: 'hello', to: [{ sessionId: at.sessionId, mode: 'replace' }] });
-// @ts-expect-error a publish carries a body; only id is optional (design A.2).
+// @ts-expect-error a publish carries a body; only id is optional.
 void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-3' });
 declare const hubError: EventHubErrorThrown;
-const hubCode: 'invalid_params' | 'invalid_event' | 'invalid_declaration' | 'duplicate_source' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
-void hubCode;
+const hubCode: 'duplicate_source' | 'invalid_declaration' | 'invalid_event' | 'invalid_params' | 'limit_reached' | 'subscription_unknown' | 'service_reloading' | 'cancelled' | 'no_caller_row' | 'unknown_source' | 'unknown_type' | 'too_large' | 'storage' | 'transport' | 'failed' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'rejected' | 'ambiguous' | 'publication_unknown' = hubError.code;
+const hubErrorData: EventHubError = hubError.data;
+void [hubCode, hubErrorData];
+declare const scheduleJobs: ScheduleJobs;
+const jobList: ScheduleJobListReply = await scheduleJobs.list({}, neverCancel);
+const jobFetched: ScheduleJobReply = await scheduleJobs.get({ jobId: 'job-1' }, neverCancel);
+const jobCreated: ScheduleJobReply = await scheduleJobs.create({ caller: { sessionId: at.sessionId, branchId: at.branchId }, name: 'nightly', schedule: { at: '2030-01-01T00:00:00Z' }, prompt: 'run' });
+const jobUpdated: ScheduleJobReply = await scheduleJobs.update({ jobId: 'job-1', name: 'renamed' });
+const jobDeleted: ScheduleJobDeleteReply = await scheduleJobs.delete({ jobId: 'job-1' });
+const jobToggled: ScheduleJobReply = await scheduleJobs.setEnabled({ jobId: 'job-1', enabled: false });
+const jobRun: ScheduleDelivery = await scheduleJobs.runNow({ jobId: 'job-1' });
+const jobHistory: ScheduleJobHistoryReply = await scheduleJobs.history({ jobId: 'job-1', limit: 10 }, neverCancel);
+const jobRevision: number | bigint = jobFetched.job.revision;
+const jobListFlag: boolean = jobList.launch_model_overrides;
+const jobRunId: string = jobRun.run_id;
+const deletedJobId: string = jobDeleted.job_id;
+void [jobCreated, jobUpdated, jobToggled, jobHistory, jobRevision, jobListFlag, jobRunId, deletedJobId];
+// @ts-expect-error job revision retains number | bigint across the bridge.
+const lossyJobRevision: number = jobFetched.job.revision;
+// @ts-expect-error delete reply carries job_id, not job.
+void jobDeleted.job;
+// @ts-expect-error scheduleJobs.list requires a cancellation callback.
+void scheduleJobs.list({});
+// @ts-expect-error scheduleJobs.get requires a cancellation callback.
+void scheduleJobs.get({ jobId: 'job-1' });
+// @ts-expect-error scheduleJobs.history requires a cancellation callback.
+void scheduleJobs.history({ jobId: 'job-1' });
+// @ts-expect-error ScheduleJobCaller no longer carries cwd.
+void scheduleJobs.create({ caller: { sessionId: at.sessionId, branchId: at.branchId, cwd: '/workspace' }, name: 'bad', schedule: { at: '2030-01-01T00:00:00Z' }, prompt: 'run' });
+// @ts-expect-error scheduleJobs.call was retired in favor of typed methods.
+void scheduleJobs.call({ action: 'list' });
+declare const schedulerError: SchedulerErrorThrown;
+const schedulerCode: 'schedule_invalid' | 'schedule_not_found' | 'schedule_conflict' | 'invalid_data' | 'invalid_params' | 'loop_invalid' | 'loop_limit' | 'loop_not_found' | 'session_closed' | 'service_reloading' | 'service_unavailable' | 'io' | 'unsynced' | 'storage' | 'cancelled' = schedulerError.code;
+const schedulerErrorData: SchedulerError = schedulerError.data;
+void [schedulerCode, schedulerErrorData];
 const stored: Promise<{ revision: number | bigint; title?: { text: string; source: 'auto' | 'manual' } | null }> = store.metadata(at.sessionId);
 void stored;
 const created: Promise<{ worktree: WorktreeReply; result: unknown }> =
@@ -438,14 +526,25 @@ const notificationOrigin: MethodDeclaration = { name: 'example.status', mutating
   interruption: 'report', progress: false, notifications: ['example.changed'] };
 void notificationOrigin;
 declare const channel: CallChannel;
-const notification = await channel.notify({
+const serviceChannel: Services['callChannel'] = channel;
+const notification: void = await serviceChannel.notify({
   connectionId: 'connection', callId: 'call', method: 'example.changed', params: { step: 'done' } });
-const closedConnection: void = await channel.closed({ connectionId: 'connection' });
+const closedConnection: void = await serviceChannel.closed({ connectionId: 'connection' });
 void notification; void closedConnection;
-// @ts-expect-error a notification names its call, the declared method and JSON params.
+// @ts-expect-error a notification names its call and the declared method.
 void channel.notify({ connectionId: 'connection', method: 'example.changed' });
 const channelCode: 'undeclared' | 'gone' | 'too_large' = (undefined as unknown as CallChannelError).code;
-void channelCode;
+const channelThrownCode: 'undeclared' | 'gone' | 'too_large' = (undefined as unknown as CallChannelErrorThrown).code;
+void channelCode; void channelThrownCode;
+declare const connectionFace: Connection;
+const serviceConnection: Services['connection'] = connectionFace;
+const presences: SessionPresencesReply = await serviceConnection.presences({ sessionId: 'session' });
+void presences;
+declare const listenAddresses: ListenAddresses;
+const serviceAddresses: Services['listenAddresses'] = listenAddresses;
+const boundAddresses: BoundAddresses = await serviceAddresses.read();
+const addressErrorCode: 'invalid_path' = (undefined as unknown as ListenAddressesErrorThrown).code;
+void boundAddresses; void addressErrorCode;
 const result: ToolResult = { content: [{ type: 'text', text: 'handle: owned-id' }],
   structuredContent: { handle: 'owned-id' }, backgroundTask: { taskId: 'task', wakePolicy: 'manual' },
   blobRefs: [{ blobId: 'blob', sessionId: 'session', kind: 'text', path: '/files/result' }],
@@ -626,11 +725,53 @@ const lossyCut: number = cutoff;
 import type { PanelError, PanelModule, PanelServices, TimelinePage } from 'dimcode/ui';
 const isClosedBinding = (error: PanelError): boolean => error.name === 'PanelError' && error.code === 'binding_closed';
 void isClosedBinding;
-import type { UiResources, PublishFile, ResourceRef } from 'dimcode/plugin';
+import type {
+  UiResources, PublishFile, ResourceRef, ResourceStat, ResourcePage, ResourceErrorThrown,
+  UiExtensions, RegisterRequest, Directory, UiExtensionsErrorThrown,
+} from 'dimcode/plugin';
+import type { SessionScope } from 'dimcode/branch-services.js';
 declare const resources: UiResources;
+declare const extensions: UiExtensions;
+declare const scope: SessionScope;
 const input: PublishFile = { path: '/workspace/report.txt', mediaType: 'text/plain' };
 const reference: ResourceRef = await resources.publishFile(input);
+const stat: ResourceStat = await resources.stat({ id: reference.id });
+const page: ResourcePage = await resources.read({ id: reference.id, offset: 0, limit: 64 });
+const routedStat: ResourceStat = await scope.call({ service: 'uiResources', method: 'stat', args: [{ id: reference.id }] });
+const routedPage: ResourcePage = await scope.call({ service: 'uiResources', method: 'read', args: [{ id: reference.id, offset: 0, limit: 64 }] });
 await resources.withdraw(reference);
+// @ts-expect-error publishFile is bound to the caller lifecycle and not routable.
+void scope.call({ service: 'uiResources', method: 'publishFile', args: [input] });
+// @ts-expect-error withdraw is bound to the caller lifecycle and not routable.
+void scope.call({ service: 'uiResources', method: 'withdraw', args: [reference] });
+declare const resourceErr: ResourceErrorThrown;
+const resourceCode: 'invalid_params' | 'resource_gone' | 'resource_unavailable' | 'resource_closed' = resourceErr.code;
+const registerReq: RegisterRequest = {
+  plugin: 'preview',
+  name: 'Preview',
+  package: {
+    kind: 'supported',
+    root: '/workspace/preview/ui',
+    panels: [{
+      id: 'viewer',
+      title: { default: 'Preview' },
+      entry: 'panel.js',
+      placement: 'session-panel',
+      requires: ['resources'],
+      methods: [],
+    }],
+  },
+};
+await extensions.register(registerReq);
+const pluginsReply: string[] = await extensions.plugins();
+const directory: Directory = await extensions.directory();
+const refusal: string | null = await extensions.refusal({ plugin: 'preview' });
+const extStat: ResourceStat = await extensions.stat({ generation: 'gen', path: 'panel.js' });
+const extPage: ResourcePage = await extensions.read({ generation: 'gen', path: 'panel.js', offset: 0, limit: 64 });
+await extensions.withdraw({ plugin: 'preview' });
+declare const extErr: UiExtensionsErrorThrown;
+const extCode: 'invalid_params' | 'closed' | 'unsupported_version' | 'rejected' | 'resource_gone' | 'resource_unavailable' = extErr.code;
+void [stat, page, routedStat, routedPage, resourceCode, pluginsReply, directory, refusal, extStat, extPage, extCode];
 const panel: PanelModule<Required<PanelServices>> = {
   mount(root, context) {
     const link = document.createElement('a');
@@ -653,7 +794,7 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
+    sdkContract, extensionEvents, ...promptFixtures, waitToolHostFixture, collaborationDestinationFixture, routed, uiResourcesFixture, uiExtensionsFixture, calls, branchFixture, partRow, permissionsFixture, eventHubFixture, scheduleJobsFixture, dimAccountFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });
 

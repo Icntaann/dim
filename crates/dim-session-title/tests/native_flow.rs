@@ -888,3 +888,76 @@ async fn optional_title_generation_routes_falls_back_and_cancels_without_gating_
     server.join().await.unwrap();
     http.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_title_renames_and_falls_back_to_excerpt_without_provider_service() {
+    let store = Store::new();
+    let mut builder = title_builder("018ec73f-0000-7000-8000-00000000000c");
+    builder.plugin(|names| {
+        Ok(Box::new(dim_app_server::settings::SettingsPlugin::new(
+            names,
+            0,
+            vec![],
+        )?))
+    });
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(
+                PathBuf::from("/tmp")
+                    .join(format!("dim-title-{}/server.sock", uuid::Uuid::new_v4())),
+            ),
+            product_home: None,
+            file_roots: vec![store.0.clone()],
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !server
+            .diagnostics()
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == "Provider" || plugin.name == "Aimux"),
+        "ProviderService must be absent in this profile"
+    );
+    let mut client = client(&server).await;
+
+    let renamed_session = create(&mut client, &store.0, true).await;
+    let renamed = when_served(
+        &mut client,
+        "session.rename",
+        json!({"sessionId": renamed_session, "title": "Renamed without provider"}),
+    )
+    .await;
+    assert_eq!(renamed["title"], "Renamed without provider");
+    assert_eq!(renamed["titleSource"], "manual");
+    titled(
+        &mut client,
+        &renamed_session,
+        "Renamed without provider",
+        "manual",
+    )
+    .await;
+
+    let excerpt_session = create(&mut client, &store.0, true).await;
+    submit(
+        &mut client,
+        &excerpt_session,
+        "Fallback without provider service",
+    )
+    .await;
+    titled(
+        &mut client,
+        &excerpt_session,
+        "Fallback without provider service",
+        "auto",
+    )
+    .await;
+    idle(&mut client, &excerpt_session).await;
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

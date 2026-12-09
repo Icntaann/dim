@@ -220,6 +220,14 @@ impl ToolExecutor {
     pub fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
         self.binding.delegated_definitions(request_id)
     }
+    pub fn batch_cancel(&self, context: &ToolExecutionContext) -> Option<CancellationToken> {
+        let state = self.state.lock().unwrap();
+        state
+            .current
+            .as_ref()
+            .filter(|current| current.context == *context)
+            .map(|current| current.cancel.clone())
+    }
     pub fn open(
         self: &Arc<Self>,
         parent_call_id: String,

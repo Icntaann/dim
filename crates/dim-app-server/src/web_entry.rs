@@ -2,10 +2,9 @@ mod resources;
 mod uploads;
 
 use crate::{
-    connection::{ConnectionHub, Entry},
+    connection::{ConnectionHub, Entry, Reader, Writer},
     outbound::MAX_FRAME_BYTES,
     protocol::{SERVER_VERSION, WebOpened, WebStatus, WebToggled},
-    transport::run_ws,
 };
 use axum::{
     Router,
@@ -183,6 +182,7 @@ impl WebEntry {
         let stop = hub.closing().child_token();
         let staging = hub.upload_staging().await?.clone();
         let site = Arc::new(Site {
+            ctx: hub.ctx.clone(),
             staging,
             hub: hub.clone(),
             stopping: stop.clone(),
@@ -256,7 +256,7 @@ fn status(hub: &ConnectionHub, state: &Lifecycle) -> WebStatus {
         enabled: state.enabled,
         open: open.is_some(),
         address: open.map(|open| open.address),
-        connections: hub.entry_count(Entry::Web),
+        connections: hub.counts(Entry::Web),
     }
 }
 
@@ -383,6 +383,7 @@ impl Assets {
 }
 
 struct Site {
+    ctx: rutis::Ctx,
     staging: Arc<crate::connection::UploadStaging>,
     stopping: CancellationToken,
     hub: Arc<ConnectionHub>,
@@ -592,11 +593,10 @@ async fn upgrade(
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            let tracker = hub.tasks.clone();
-            let task = tracker.spawn(async move {
-                run_ws(hub, socket, Entry::Web, closing).await;
-            });
-            let _ = task.await;
+            let (sink, stream) = futures_util::StreamExt::split(socket);
+            let _ = hub
+                .accept(Reader::Ws(stream), Writer::Ws(sink), Entry::Web, closing)
+                .await;
         })
 }
 

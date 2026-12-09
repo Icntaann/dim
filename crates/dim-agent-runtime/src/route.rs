@@ -342,8 +342,8 @@ impl RoutedSession {
 pub struct Line(Arc<crate::BranchRuntime>);
 
 impl Line {
-    pub(crate) fn of(branch: crate::Branch) -> Self {
-        Self(branch.0)
+    pub(crate) fn of(branch: Arc<crate::BranchRuntime>) -> Self {
+        Self(branch)
     }
     pub fn get<S: Clone + Send + Sync + 'static>(&self) -> Option<S> {
         self.0.state_cell::<S>().map(|cell| cell.get())

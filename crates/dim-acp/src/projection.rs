@@ -1218,6 +1218,24 @@ mod tests {
             thoughts(&failed).is_empty(),
             "an uncommitted attempt's thought is not sent: {failed:?}"
         );
+        let delta: Progress = serde_json::from_value(json!({
+            "sessionId": "session",
+            "branchId": "main",
+            "requestId": "request",
+            "text": "",
+            "textOffset": 0,
+            "thinking": "",
+            "thinkingOffset": 0,
+            "thinkingDelta": "more",
+            "thinkingBaseLength": 10,
+            "thinkingStartedAt": null,
+            "retry": null,
+        }))
+        .unwrap();
+        assert!(
+            thoughts(&projection.progress(delta)).is_empty(),
+            "an uncommitted thinking delta is not sent"
+        );
         let cleared = projection.progress(progress("request", ""));
         assert!(cleared.is_empty(), "the cleared snapshot is not forwarded");
         let committed = projection.event(&event(json!({

@@ -22,16 +22,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 /// }
 /// ```
 /// ```compile_fail
-/// use dim_agent_runtime::{Branch, Dispatcher};
-/// fn invalid(branch: &Branch) {
-///     let _ = branch.service::<Dispatcher>();
+/// use dim_agent_runtime::{Dispatcher, Session};
+/// fn invalid(session: &Session) {
+///     let _ = session.line("main").and_then(|owner| owner.service::<Dispatcher>());
 /// }
 /// ```
 /// ```compile_fail
 /// use dim_agent_runtime::Branch;
-/// fn invalid(branch: &Branch) {
-///     let _ = branch.timeline();
-/// }
 /// ```
 pub trait PublicService: Send + Sync + 'static {}
 

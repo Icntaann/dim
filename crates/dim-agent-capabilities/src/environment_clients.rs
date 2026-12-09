@@ -99,16 +99,16 @@ pub struct SessionPresencesReply {
 
 pub type SessionPresences = Arc<dyn Fn(&str) -> Vec<ClientPresence> + Send + Sync>;
 
-pub struct SessionClientsHost(SessionPresences);
+pub struct Connection(SessionPresences);
 
-impl SessionClientsHost {
+impl Connection {
     pub fn new(presences: SessionPresences) -> Self {
         Self(presences)
     }
 }
 
 #[rutis::service]
-impl SessionClientsHost {
+impl Connection {
     pub fn presences(&self, request: SessionPresenceRequest) -> SessionPresencesReply {
         SessionPresencesReply {
             presences: (self.0)(&request.session_id),
@@ -178,7 +178,7 @@ fn input(body: String) -> InputMessageData {
 }
 
 struct ClientsBranchPlugin {
-    clients: Key<SessionClientsHost>,
+    clients: Key<Connection>,
     identity: Key<SessionScope>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,

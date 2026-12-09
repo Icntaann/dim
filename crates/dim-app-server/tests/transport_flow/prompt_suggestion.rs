@@ -945,10 +945,35 @@ async fn a_steered_turn_offers_and_input_after_its_end_refuses() {
     let (mut client, id) = create(&fixture, true).await;
     configure(&mut client, json!({"enabled":true})).await;
 
-    fixture.model.holds_next_main();
+    let release = fixture.model.holds_next_main();
     send(&mut client, &id, "start the work", None).await;
     fixture.model.wait_main_calls(1).await;
-    send(&mut client, &id, "and also this", Some("steer")).await;
+    let steered = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":&id,"branchId":"main","text":"and also this","mode":"steer"}),
+        )
+        .await;
+    assert_ok(&steered);
+    let steer_id = steered["result"]["event"]["id"]
+        .as_str()
+        .expect("steer event id")
+        .to_owned();
+    let session = fixture.server.agent().unwrap().get_session(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == steer_id)
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the steer input is applied before releasing the held model call");
+    release.notify_one();
     fixture.model.wait_main_calls(2).await;
     idle(&mut client, &id).await;
     let turn = latest_turn(&mut client, &id).await;

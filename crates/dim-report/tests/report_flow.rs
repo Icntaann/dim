@@ -1704,3 +1704,74 @@ async fn report_draft_holds_session_across_generation_cancel_until_report_ends()
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_methods_return_caller_required_without_a_live_client_connection() {
+    use dim_agent_capabilities::methods::SessionMethods;
+    use dim_app_server::methods::ManagementMethods;
+
+    let home = report_home();
+    let mut builder = report_builder(home.path());
+    defaults::mock_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            platform_home: Some(home.path().into()),
+            unix_path: Some(home.path().join("server.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let management = server.service::<ManagementMethods>().unwrap();
+    let accepted = ManagementMethods::call(
+        &management,
+        "report.prepare".into(),
+        json!({}),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let error = accepted.reply.await.unwrap().unwrap_err();
+    let _ = accepted.settled.await;
+    assert_eq!(
+        error.data.as_ref().map(|data| data.app_error.as_str()),
+        Some("caller_required")
+    );
+
+    let mut owner = connect(&server).await;
+    let created = owner
+        .rpc("session.create", json!({"cwd": home.path(), "tools":[]}))
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let session_methods = session.session_service::<SessionMethods>().unwrap();
+    let accepted = SessionMethods::call(
+        &session_methods,
+        "session.report.prepare".into(),
+        json!({"sessionId": id}),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let session_error = accepted.reply.await.unwrap().unwrap_err();
+    let _ = accepted.settled.await;
+    assert_eq!(
+        session_error
+            .data
+            .as_ref()
+            .map(|data| data.app_error.as_str()),
+        Some("caller_required")
+    );
+
+    let invalid = owner.rpc("report.prepare", json!({})).await.unwrap_err();
+    assert_eq!(app_error(&invalid), Some("invalid_params"));
+
+    drop(owner);
+    server.shutdown();
+    server.join().await.unwrap();
+}

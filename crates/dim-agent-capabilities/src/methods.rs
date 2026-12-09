@@ -287,7 +287,7 @@ pub struct Caller(Arc<CallerInner>);
 
 struct CallerInner {
     connection: Arc<dyn CallerConnection>,
-    notifications: Arc<HashSet<String>>,
+    provider: Weak<MethodProvider>,
     stopping: CancellationToken,
     call: Option<String>,
 }
@@ -313,7 +313,10 @@ impl Caller {
         if self.0.stopping.is_cancelled() {
             return Err(NotifyError::Gone);
         }
-        if !self.0.notifications.contains(method) {
+        let Some(provider) = self.0.provider.upgrade() else {
+            return Err(NotifyError::Gone);
+        };
+        if !provider.declares(method) {
             return Err(NotifyError::Undeclared);
         }
         self.0.connection.notify(method, params)
@@ -341,7 +344,7 @@ struct ConnectionEntry {
 
 #[derive(Default)]
 struct CallerIndex {
-    declared: HashMap<InstanceId, HashSet<String>>,
+    providers: HashMap<InstanceId, Vec<Weak<MethodProvider>>>,
     entries: HashMap<(InstanceId, String), ConnectionEntry>,
 }
 
@@ -376,16 +379,17 @@ impl Callers {
         connection: &Arc<dyn CallerConnection>,
         direct: Arc<dyn CallerConnection>,
         call: &str,
-        notifications: &HashSet<String>,
+        provider: &Arc<MethodProvider>,
         closed: &CancellationToken,
     ) -> CallRegistration {
         let connection_id = connection.id().to_owned();
         let mut index = self.0.lock().expect("caller index");
-        index
-            .declared
-            .entry(instance)
-            .or_default()
-            .extend(notifications.iter().cloned());
+        let weak = Arc::downgrade(provider);
+        let providers = index.providers.entry(instance).or_default();
+        providers.retain(|existing| existing.strong_count() > 0);
+        if !providers.iter().any(|existing| existing.ptr_eq(&weak)) {
+            providers.push(weak);
+        }
         if !closed.is_cancelled() {
             let entry = index
                 .entries
@@ -416,10 +420,24 @@ impl Callers {
     ) -> Result<(), NotifyError> {
         let target = {
             let index = self.0.lock().expect("caller index");
-            let Some(declared) = index.declared.get(&instance) else {
+            let Some(providers) = index.providers.get(&instance) else {
                 return Err(NotifyError::Gone);
             };
-            if !declared.contains(method) {
+            let mut live = false;
+            let mut declared = false;
+            for provider in providers {
+                if let Some(provider) = provider.upgrade() {
+                    live = true;
+                    if provider.declares(method) {
+                        declared = true;
+                        break;
+                    }
+                }
+            }
+            if !live {
+                return Err(NotifyError::Gone);
+            }
+            if !declared {
                 return Err(NotifyError::Undeclared);
             }
             let Some(entry) = index.entries.get(&(instance, connection.to_owned())) else {
@@ -432,17 +450,12 @@ impl Callers {
         };
         target.notify(method, params)
     }
-    pub fn closed(
-        &self,
-        instance: InstanceId,
-        connection: &str,
-    ) -> Result<BoxFuture<'static, ()>, NotifyError> {
+    pub fn closed(&self, instance: InstanceId, connection: &str) -> Option<BoxFuture<'static, ()>> {
         let index = self.0.lock().expect("caller index");
-        let entry = index
+        index
             .entries
             .get(&(instance, connection.to_owned()))
-            .ok_or(NotifyError::Gone)?;
-        Ok(entry.connection.closed())
+            .map(|entry| entry.connection.closed())
     }
     pub fn clear(&self) {
         *self.0.lock().expect("caller index") = CallerIndex::default();
@@ -456,7 +469,7 @@ impl Callers {
     }
     pub fn forget_instance(&self, instance: InstanceId) {
         let mut index = self.0.lock().expect("caller index");
-        index.declared.remove(&instance);
+        index.providers.remove(&instance);
         index.entries.retain(|(owner, _), _| *owner != instance);
     }
     #[cfg(test)]
@@ -546,7 +559,7 @@ impl MethodDecl {
 pub struct MethodProvider {
     declarations: Vec<MethodDecl>,
     handler: Handler,
-    notifications: Arc<HashSet<String>>,
+    notifications: HashSet<String>,
     instance: InstanceId,
     foreign: bool,
     index: Mutex<Option<Arc<Callers>>>,
@@ -588,7 +601,7 @@ impl MethodProvider {
         let provider = Arc::new(Self {
             declarations,
             handler,
-            notifications: Arc::new(notifications),
+            notifications,
             instance: ctx.instance(),
             foreign,
             index: Mutex::new(None),
@@ -616,8 +629,12 @@ impl MethodProvider {
         &self.declarations
     }
 
+    pub fn declares(&self, method: &str) -> bool {
+        self.notifications.contains(method)
+    }
+
     pub fn accept(
-        &self,
+        self: &Arc<Self>,
         method: String,
         params: Value,
         site: Option<CallSite>,
@@ -642,7 +659,7 @@ impl MethodProvider {
             let call = self.foreign.then(|| uuid::Uuid::new_v4().to_string());
             let caller = Caller(Arc::new(CallerInner {
                 connection: site.connection.clone(),
-                notifications: self.notifications.clone(),
+                provider: Arc::downgrade(self),
                 stopping: self.stopping.clone(),
                 call: call.clone(),
             }));
@@ -653,7 +670,7 @@ impl MethodProvider {
                     &site.connection,
                     site.direct,
                     &call,
-                    &self.notifications,
+                    self,
                     &site.closed,
                 ));
             }
@@ -1385,14 +1402,30 @@ mod tests {
             writes: writes.clone(),
         })
     }
-    fn names() -> HashSet<String> {
-        HashSet::from(["notes.changed".to_owned()])
+    fn provider(
+        ctx: &Ctx,
+        namespace: &str,
+        method: &str,
+        notification: &str,
+    ) -> Arc<MethodProvider> {
+        let mut declaration = MethodDecl::new(method, false, Interruption::Drain);
+        declaration.notifications = vec![notification.to_owned()];
+        MethodProvider::new(
+            ctx,
+            namespace,
+            vec![declaration],
+            Arc::new(|_, _, _| Box::pin(async { Ok(serde_json::json!({})) })),
+            true,
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn the_index_forgets_finished_calls_closed_connections_and_unloaded_rows() {
         let first = Ctx::root().unwrap();
         let second = Ctx::root().unwrap();
+        let first_provider = provider(&first, "notes", "notes.read", "notes.changed");
+        let second_provider = provider(&second, "notes", "notes.read", "notes.changed");
         let callers = Arc::new(Callers::default());
         let writes = Arc::new(Mutex::new(Vec::new()));
         let sink = channel("first", "held", &writes);
@@ -1401,7 +1434,7 @@ mod tests {
             &sink,
             channel("first", "direct", &writes),
             "call-1",
-            &names(),
+            &first_provider,
             &CancellationToken::new(),
         );
         assert_eq!(callers.count(), 1);
@@ -1467,7 +1500,7 @@ mod tests {
             &other,
             channel("second", "direct", &writes),
             "call-2",
-            &names(),
+            &second_provider,
             &CancellationToken::new(),
         );
         assert_eq!(callers.count(), 2);
@@ -1512,6 +1545,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_recorded_after_its_connection_closed_leaves_no_entry() {
         let root = Ctx::root().unwrap();
+        let generation = provider(&root, "notes", "notes.read", "notes.changed");
         let callers = Arc::new(Callers::default());
         let writes = Arc::new(Mutex::new(Vec::new()));
         let closed = CancellationToken::new();
@@ -1521,7 +1555,7 @@ mod tests {
             &channel("first", "held", &writes),
             channel("first", "direct", &writes),
             "call-1",
-            &names(),
+            &generation,
             &closed,
         );
         assert_eq!(callers.count(), 0);
@@ -1536,6 +1570,60 @@ mod tests {
             Err(NotifyError::Undeclared)
         );
         assert!(writes.lock().unwrap().is_empty());
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_row_with_multiple_namespaces_retains_all_declared_notifications() {
+        let root = Ctx::root().unwrap();
+        let alpha = provider(&root, "alpha", "alpha.read", "alpha.changed");
+        let beta = provider(&root, "beta", "beta.read", "beta.changed");
+        let callers = Arc::new(Callers::default());
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink = channel("conn", "held", &writes);
+        let direct = channel("conn", "direct", &writes);
+        let open = CancellationToken::new();
+        let _first = callers.record(
+            root.instance(),
+            &sink,
+            direct.clone(),
+            "call-1",
+            &alpha,
+            &open,
+        );
+        let _second = callers.record(root.instance(), &sink, direct, "call-2", &beta, &open);
+        callers
+            .notify(
+                root.instance(),
+                "conn",
+                "call-1",
+                "alpha.changed",
+                Default::default(),
+            )
+            .unwrap();
+        callers
+            .notify(
+                root.instance(),
+                "conn",
+                "call-2",
+                "beta.changed",
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            callers.notify(
+                root.instance(),
+                "conn",
+                "call-1",
+                "alpha.other",
+                Default::default()
+            ),
+            Err(NotifyError::Undeclared)
+        );
+        assert_eq!(
+            *writes.lock().unwrap(),
+            ["held:alpha.changed", "held:beta.changed"]
+        );
         root.shutdown().await.unwrap();
     }
 }

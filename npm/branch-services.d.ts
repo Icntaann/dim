@@ -115,7 +115,7 @@ export type SessionPresencesReply = {
   presences: ClientPresence[]
 }
 
-export interface SessionClientsHost {
+export interface Connection {
   presences(request: SessionPresenceRequest): Promise<SessionPresencesReply>
 }
 
@@ -2543,6 +2543,36 @@ export interface CollaborationSession {
   approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
 }
 
+export type NotifyRequest = {
+  connectionId: string
+  callId: string
+  method: string
+  params?: import('./plugin.js').BridgeJsonObject
+}
+
+export type CallChannelError =
+  | { code: "undeclared"; message: string }
+  | { code: "gone"; message: string }
+  | { code: "too_large"; message: string }
+
+export type ClosedRequest = {
+  connectionId: string
+}
+
+/** Process service `callChannel` for connection-bound notifications and close waiting. */
+export interface CallChannel {
+  /**
+   * Sends one notification to the calling row's connection after `request.callId`'s reply.
+   * @throws {CallChannelErrorThrown}
+   */
+  notify(request: NotifyRequest): Promise<void>
+  /**
+   * Resolves when the connection closes or its admitting RPC load unloads,
+   * or immediately if it is already closed.
+   */
+  closed(request: ClosedRequest): Promise<void>
+}
+
 export type ProcessActivityError =
   | { code: "paused"; message: string }
   | { code: "cancelled"; message: string }
@@ -3005,6 +3035,107 @@ export interface ListenAddresses {
   read(): Promise<BoundAddresses>
 }
 
+export type PluginRequest = {
+  plugin: string
+}
+
+export type PanelTitle = {
+  default: string
+  translations?: Record<string, string>
+}
+
+export type MethodScope = "session" | "branch"
+
+export type Method = {
+  name: string
+  scope: MethodScope
+}
+
+export type Panel = {
+  id: string
+  title: PanelTitle
+  icon?: string | null
+  entry: string
+  placement: string
+  requires: string[]
+  methods: Method[]
+}
+
+export type Extension = {
+  pluginName: string
+  generation: string
+  panels: Panel[]
+}
+
+export type Unavailable = {
+  pluginName: string
+  message: string
+}
+
+export type Directory = {
+  revision: number | bigint
+  extensions: Extension[]
+  errors: Unavailable[]
+}
+
+export type Package =
+  | { kind: "supported"; root: string; panels: Panel[] }
+  | { kind: "unsupported"; version: number | bigint }
+  | { kind: "rejected"; message: string }
+
+export type RegisterRequest = {
+  plugin: string
+  name: string
+  package?: Package | null
+}
+
+export type UiExtensionsError =
+  | { code: "invalid_params"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "unsupported_version"; version: number | bigint; message: string }
+  | { code: "rejected"; message: string }
+  | { code: "resource_gone"; message: string }
+  | { code: "resource_unavailable"; message: string }
+
+export type ExtensionResourceRequest = {
+  generation: string
+  path: string
+}
+
+export type ResourceStat = {
+  total: number | bigint
+  mediaType: string
+  attachment: boolean
+}
+
+export type ExtensionPageRequest = {
+  generation: string
+  path: string
+  offset?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type ResourcePage = {
+  offset: number | bigint
+  bytes: number | bigint
+  total: number | bigint
+  mediaType: string
+  data: string
+}
+
+export interface UiExtensions {
+  plugins(): Promise<string[]>
+  refusal(request: PluginRequest): Promise<string | null>
+  directory(): Promise<Directory>
+  /** @throws {UiExtensionsErrorThrown} */
+  register(request: RegisterRequest): Promise<void>
+  withdraw(request: PluginRequest): Promise<void>
+  /** @throws {UiExtensionsErrorThrown} */
+  stat(request: ExtensionResourceRequest): Promise<ResourceStat>
+  /** @throws {UiExtensionsErrorThrown} */
+  read(request: ExtensionPageRequest): Promise<ResourcePage>
+}
+
 export type PublishFile = {
   path: string
   mediaType: string
@@ -3015,9 +3146,20 @@ export type ResourceRef = {
   id: string
 }
 
-export type ResourceError = {
-  code: string
-  message: string
+export type ResourceError =
+  | { code: "invalid_params"; message: string }
+  | { code: "resource_gone"; message: string }
+  | { code: "resource_unavailable"; message: string }
+  | { code: "resource_closed"; message: string }
+
+export type ResourceRequest = {
+  id: string
+}
+
+export type ResourcePageRequest = {
+  id: string
+  offset?: number | bigint | null
+  limit?: number | bigint | null
 }
 
 export interface UiResources {
@@ -3025,6 +3167,37 @@ export interface UiResources {
   publishFile(request: PublishFile): Promise<ResourceRef>
   /** @throws {ResourceErrorThrown} */
   withdraw(reference: ResourceRef): Promise<void>
+  /** @throws {ResourceErrorThrown} */
+  stat(request: ResourceRequest): Promise<ResourceStat>
+  /** @throws {ResourceErrorThrown} */
+  read(request: ResourcePageRequest): Promise<ResourcePage>
+}
+
+export type RunProgram = {
+  outerCallId: string
+  code: string
+  context: ToolExecutionContext
+}
+
+export type CodeModeError =
+  | { code: "invalid_input"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "runtime"; message: string }
+
+export interface CodeModeLine {
+  /** @throws {CodeModeErrorThrown} */
+  run(request: RunProgram): Promise<import('./plugin.js').ToolResult>
+}
+
+export type CodeModeSlotsError =
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export interface CodeModeSlots {
+  /** @throws {CodeModeSlotsErrorThrown} */
+  run(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>, cancelled: () => void | Promise<void>): Promise<import('./plugin.js').BridgeJsonValue>
 }
 
 /** What a method returning `Err(AccountError)` throws. */
@@ -3038,6 +3211,15 @@ export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", A
 
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+
+/** What a method returning `Err(CallChannelError)` throws. */
+export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
+
+/** What a method returning `Err(CodeModeError)` throws. */
+export type CodeModeErrorThrown = RustError<"CodeModeError", "invalid_input" | "closed" | "cancelled" | "runtime", CodeModeError>
+
+/** What a method returning `Err(CodeModeSlotsError)` throws. */
+export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" | "cancelled" | "work_failed", CodeModeSlotsError>
 
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
@@ -3127,7 +3309,7 @@ export type PromptSuggestionSettingsErrorThrown = RustError<"PromptSuggestionSet
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
 
 /** What a method returning `Err(ResourceError)` throws. */
-export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceError>
+export type ResourceErrorThrown = RustError<"ResourceError", "invalid_params" | "resource_gone" | "resource_unavailable" | "resource_closed", ResourceError>
 
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
@@ -3165,6 +3347,9 @@ export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "close
 /** What a method returning `Err(ToolchainSourceError)` throws. */
 export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
 
+/** What a method returning `Err(UiExtensionsError)` throws. */
+export type UiExtensionsErrorThrown = RustError<"UiExtensionsError", "invalid_params" | "closed" | "unsupported_version" | "rejected" | "resource_gone" | "resource_unavailable", UiExtensionsError>
+
 /** What a method returning `Err(WaitCallError)` throws. */
 export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | "Reloading", undefined>
 
@@ -3179,7 +3364,7 @@ export interface Services {
   agentLoop: AgentLoop
   approval: Approval
   contextPreparation: ContextPreparation
-  sessionClientsHost: SessionClientsHost
+  connection: Connection
   executionSettings: ExecutionSettings
   worktreeAssociations: WorktreeAssociations
   fsHost: FileStorage
@@ -3223,6 +3408,7 @@ export interface Services {
   sessionPermissions: SessionPermissions
   sessions: Sessions
   collaborationSession: CollaborationSession
+  callChannel: CallChannel
   processActivity: ProcessActivity
   hooksService: HooksService
   mcpService: McpService
@@ -3232,7 +3418,10 @@ export interface Services {
   settings: Settings
   store: SessionStore
   listenAddresses: ListenAddresses
+  uiExtensions: UiExtensions
   uiResources: UiResources
+  codeModeLine: CodeModeLine
+  codeModeSlots: CodeModeSlots
 }
 
 /** The data faces a line reaches. */
@@ -3241,6 +3430,7 @@ export type LineFaces = {
   approval: Omit<Approval, 'admit'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
+  codeModeLine: CodeModeLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
@@ -3318,6 +3508,11 @@ export interface SessionScope {
 export interface ProcessActivity {
   keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>
   keep(work: () => void | Promise<void>): Promise<null>
+}
+
+export interface CodeModeSlots {
+  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>
+  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>
 }
 
 export interface ManagementMethods {

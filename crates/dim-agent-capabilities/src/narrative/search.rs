@@ -600,11 +600,13 @@ fn text_candidates(words: &[String]) -> Option<QueryFilter> {
     let word = words
         .iter()
         .filter(|word| {
-            (3..=200).contains(&word.len())
-                && word.bytes().all(|byte| byte.is_ascii_alphabetic())
+            (3..=200).contains(&word.chars().count())
+                && word.chars().all(|character| character.is_alphanumeric())
+                && !word.chars().any(|character| character.is_numeric())
                 && !LABELS.contains(word.as_str())
+                && !dim_agent_runtime::text_candidate_terms(std::slice::from_ref(*word)).is_empty()
         })
-        .max_by_key(|word| word.len())?;
+        .max_by_key(|word| word.chars().count())?;
     let text = |field: &str, partition_by: &[&str]| QueryFilter::TextCandidate {
         field: field.into(),
         partition_by: partition_by.iter().map(|field| (*field).into()).collect(),
