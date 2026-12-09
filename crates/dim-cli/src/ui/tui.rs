@@ -26709,6 +26709,18 @@ mod tests {
                 })).unwrap();
                 if outcome == "cancel" {
                     press(&mut app, KeyCode::Esc);
+                    // Cancelling drops both intents: the late matching
+                    // reply writes nothing and opens no draft.
+                    assert!(matches!(
+                        sent.borrow().last(),
+                        Some(Command::Report(crate::report::Request {
+                            action: crate::report::Action::Cancel {
+                                generation: true,
+                                ..
+                            },
+                            ..
+                        }))
+                    ));
                 }
                 if outcome == "close" {
                     for _ in 0..4 {
@@ -26837,6 +26849,74 @@ mod tests {
                     "https://github.com/arcships/dim/issues/new?title=Diagnostic"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn report_cancel_drops_pending_save_intent() {
+        use crate::report::{GeneratedReport, Reply, ReportFiles};
+
+        for fullscreen in [false, true] {
+            let (mut app, sent, home) = asked();
+            app.fullscreen = fullscreen;
+            app.session_id = "s1".into();
+            app.cwd_key = home.path().display().to_string();
+            let panel = open_test_report(&mut app);
+            let mut prepared = prepared_report("r1", "p1");
+            prepared.plan.files = Some(ReportFiles {
+                report: "reviewed".into(),
+                diagnostics: "{}".into(),
+            });
+            app.apply(Update::ReportReply {
+                panel,
+                reply: Reply::Prepared(Some("s1".into()), prepared),
+            });
+            // Save locally: 2 Downs reach GenerateSave.
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::Report(crate::report::Request {
+                    action: crate::report::Action::Generate(..),
+                    ..
+                }))
+            ));
+            // Esc during generation cancels and drops the save intent.
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(
+                sent.borrow().last(),
+                Some(Command::Report(crate::report::Request {
+                    action: crate::report::Action::Cancel {
+                        generation: true,
+                        ..
+                    },
+                    ..
+                }))
+            ));
+            // A late matching reply must not write the ZIP.
+            let generated: GeneratedReport = serde_json::from_value(serde_json::json!({
+                "title": "Test report",
+                "files": {
+                    "report.md": "reviewed",
+                    "diagnostics.json": "{}"
+                },
+                "archive": {"base64": "" },
+                "sharing": {
+                    "githubIssueUrl": "https://github.com/arcships/dim/issues/new",
+                    "discordUrl": "https://discord.gg/example",
+                    "description": "Test report"
+                }
+            }))
+            .unwrap();
+            app.report_reply(panel, Reply::Generated(generated), |_| {
+                panic!("cancelled save opened mail")
+            });
+            assert_eq!(
+                std::fs::read_dir(home.path()).unwrap().count(),
+                0,
+                "a cancelled save must not write the ZIP"
+            );
         }
     }
 

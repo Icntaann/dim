@@ -317,23 +317,27 @@ impl Panel {
             return Input::None;
         }
         if key.code == KeyCode::Esc {
-            // Only the draft panel showing the advanced area folds first;
-            // the result panel closes on the first Esc.
-            if self.expanded && self.generated.is_none() {
-                self.expanded = false;
-                self.focus = self.focus.min(self.draft_controls().len() - 1);
-                return Input::None;
-            }
+            // A pending generation is cancelled first: the intents (save
+            // locally / open email draft) are dropped together with the
+            // request, and the advanced area folds in the same stroke.
             if self.busy == Some(Busy::Generate)
                 && let Some(draft) = self.draft.clone()
             {
                 self.email_pending = false;
                 self.save_pending = false;
+                self.expanded = false;
                 self.note = t("Cancelling generation…").into();
                 return Input::Send(Action::Cancel {
                     draft,
                     generation: true,
                 });
+            }
+            // Only an idle draft showing the advanced area folds first;
+            // the result panel closes on the first Esc.
+            if self.expanded && self.generated.is_none() {
+                self.expanded = false;
+                self.focus = self.focus.min(self.draft_controls().len() - 1);
+                return Input::None;
             }
             return Input::Close;
         }
