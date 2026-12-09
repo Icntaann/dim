@@ -29,8 +29,9 @@ use windows_sys::{
         Security::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
             CreatePrivateObjectSecurityEx, DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity,
-            GENERIC_MAPPING, GetSecurityDescriptorControl, PROTECTED_DACL_SECURITY_INFORMATION,
-            PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED, SEF_DACL_AUTO_INHERIT,
+            GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetSecurityDescriptorControl,
+            OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SEF_DACL_AUTO_INHERIT,
             SetSecurityDescriptorControl, TOKEN_QUERY, UNPROTECTED_DACL_SECURITY_INFORMATION,
         },
         Storage::FileSystem::*,
@@ -646,16 +647,16 @@ pub(crate) fn workspace_security_revision(file: &File) -> io::Result<Vec<u8>> {
     }
     let security = SecurityDescriptor::read(
         file,
-        DACL_SECURITY_INFORMATION
-            | windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION
-            | windows_sys::Win32::Security::GROUP_SECURITY_INFORMATION,
+        DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION,
     )?;
     let length =
         unsafe { windows_sys::Win32::Security::GetSecurityDescriptorLength(security.pointer) };
-    Ok(
+    let mut bytes =
         unsafe { std::slice::from_raw_parts(security.pointer.cast::<u8>(), length as usize) }
-            .to_vec(),
-    )
+            .to_vec();
+    let control = u16::from_le_bytes([bytes[2], bytes[3]]) & !SE_DACL_AUTO_INHERITED;
+    bytes[2..4].copy_from_slice(&control.to_le_bytes());
+    Ok(bytes)
 }
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
@@ -754,7 +755,7 @@ pub(crate) fn create_temp(
     target: &OsString,
     _: Option<&FsPermissions>,
 ) -> io::Result<File> {
-    let security = match open(
+    let (security, sections) = match open(
         Some(business_parent),
         target,
         READ_CONTROL | FILE_READ_ATTRIBUTES,
@@ -762,10 +763,15 @@ pub(crate) fn create_temp(
         FILE_NON_DIRECTORY_FILE,
         null_mut(),
     ) {
-        Ok(file) => SecurityDescriptor::read(&file, DACL_SECURITY_INFORMATION)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            SecurityDescriptor::inherit(business_parent)?
+        Ok(file) => {
+            let sections =
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION;
+            (SecurityDescriptor::read(&file, sections)?, sections)
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (
+            SecurityDescriptor::inherit(business_parent)?,
+            DACL_SECURITY_INFORMATION,
+        ),
         Err(error) => return Err(error),
     };
     let protected = security.protected()?;
@@ -773,7 +779,7 @@ pub(crate) fn create_temp(
     let file = open(
         Some(parent),
         name,
-        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | DELETE,
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE,
         FILE_CREATE,
         FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH,
         security.pointer,
@@ -783,7 +789,7 @@ pub(crate) fn create_temp(
         nt_result(unsafe {
             NtSetSecurityObject(
                 file.as_raw_handle(),
-                DACL_SECURITY_INFORMATION
+                sections
                     | if protected {
                         PROTECTED_DACL_SECURITY_INFORMATION
                     } else {
