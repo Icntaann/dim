@@ -1230,6 +1230,14 @@ fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
 }
 
 fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
+    explore_spans(members, true)
+}
+
+fn explore_section_header(members: &[&Item<'_>]) -> Vec<Span> {
+    explore_spans(members, false)
+}
+
+fn explore_spans(members: &[&Item<'_>], names: bool) -> Vec<Span> {
     let count = |kind| {
         members
             .iter()
@@ -1256,11 +1264,13 @@ fn explore_header(members: &[&Item<'_>]) -> Vec<Span> {
         span(t(verb), Tone::Text),
         span(format!(" {}", parts.join(t(", "))), Tone::Muted),
     ];
-    let names = explore_file_names(members);
-    if !names.is_empty() {
-        spans.push(span(" (", Tone::Muted));
-        spans.extend(names.into_iter().map(|name| span(name, Tone::Path)));
-        spans.push(span(")", Tone::Muted));
+    if names {
+        let names = explore_file_names(members);
+        if !names.is_empty() {
+            spans.push(span(" (", Tone::Muted));
+            spans.extend(names.into_iter().map(|name| span(name, Tone::Path)));
+            spans.push(span(")", Tone::Muted));
+        }
     }
     spans
 }
@@ -1327,7 +1337,7 @@ fn append_section(lines: &mut Vec<Line>, section: Section, items: &[&Item<'_>], 
                 lines.push(header_line(
                     2,
                     state_mark(group_state(&states)),
-                    explore_header(&members),
+                    explore_section_header(&members),
                 ));
             }
             for item in &members {
@@ -2284,7 +2294,7 @@ fn lay_out_group(
     let lines = group.lines();
     let mut rows = Vec::new();
     let mut starts = Vec::with_capacity(lines.len());
-    for line in lines {
+    for (at, line) in lines.iter().enumerate() {
         starts.push(rows.len());
         let disclosure = line
             .disclosure
@@ -2299,7 +2309,7 @@ fn lay_out_group(
             };
         let rest_indent = line.indent + line.hang;
         let first_width = width.saturating_sub(lead).max(1);
-        let laid = if line.spans.iter().any(|span| span.tone == Tone::Path) {
+        let laid = if at == 0 && line.spans.iter().any(|span| span.tone == Tone::Path) {
             vec![layout_paths(&line.spans, first_width)]
         } else {
             layout(

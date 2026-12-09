@@ -756,6 +756,30 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_explore_section_header_keeps_the_plain_layout() {
+        let mut rows = vec![call("exec", json!({"command": "cargo test"}), Some("ok"))];
+        for path in ["result-4.json", "result-5.json", "result-7.json", "result-9.json"] {
+            rows.push(call("read", json!({"path": path}), Some("ok")));
+        }
+        assert!(
+            drawn(&rows, Detail::Expanded, 160)
+                .iter()
+                .any(|line| line.contains("Explored 4 files")),
+            "the nested explore header names the section"
+        );
+        let wide = drawn(&rows, Detail::Expanded, 160);
+        assert!(
+            !wide.iter().any(|line| line.contains("(result-4.json")),
+            "the nested section header carries no file names: {wide:?}"
+        );
+        let narrow = drawn(&rows, Detail::Expanded, 40);
+        assert!(
+            !narrow.iter().any(|line| line.contains(" more")),
+            "a section header after the first line keeps the plain layout: {narrow:?}"
+        );
+    }
+
+    #[test]
     fn a_call_waiting_on_approval_keeps_its_group_running() {
         let mut parked = call("bash", json!({ "command": "rm x" }), None);
         parked.pending = true;
