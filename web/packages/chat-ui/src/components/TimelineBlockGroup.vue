@@ -97,6 +97,7 @@ const activeToolBlock = computed(() => {
   for (let index = props.blocks.length - 1; index >= 0; index -= 1) {
     const block = props.blocks[index]!
     if (block.kind === 'notification') continue
+    if (block.kind === 'tool' && block.status !== 'running') continue
     return block.kind === 'tool' && block.status === 'running' ? block : undefined
   }
   return undefined

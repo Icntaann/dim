@@ -310,6 +310,18 @@ describe('agent / wait renderers', () => {
     }))).toEqual({ kind: 'text', text: 'Legacy title' })
   })
 
+  it('keeps the request title in the approval input preview', () => {
+    const lines = agentRenderer.getInputPreview!({
+      action: 'request',
+      title: 'Review parser',
+      prompt: 'Review the parser',
+      agentId: 'reviewer',
+    })
+
+    expect(lines).toContain('title: Review parser')
+    expect(lines).toContain('prompt: Review the parser')
+  })
+
   it('renders wait outcomes from the result and the joined task name while running', () => {
     expect(waitRenderer.getPrimaryParameter(block({
       toolName: 'wait',

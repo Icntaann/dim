@@ -1,7 +1,7 @@
 use agent_client_protocol::schema::v1 as acp;
 use dim_agent_types::{
-    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource, ToolContent,
-    ToolContentBlock, ToolResult, UserInput, markup,
+    CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
+    McpToolIdentity, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -282,15 +282,14 @@ fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn title_argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
     input
         .get(field)
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn number(input: &Value, field: &str) -> Option<u64> {
@@ -324,20 +323,12 @@ pub(crate) struct Presentation {
     pub(crate) locations: Vec<acp::ToolCallLocation>,
 }
 
-fn mcp_title(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("mcp_")?;
-    let rest = rest
-        .rsplit_once("_h")
-        .filter(|(_, hash)| hash.len() == 12 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|(rest, _)| rest)
-        .unwrap_or(rest);
-    Some(match rest.split_once('_') {
-        Some((server, tool)) => format!("{server} / {tool}"),
-        None => rest.to_owned(),
-    })
-}
-
-pub(crate) fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentation {
+pub(crate) fn presentation(
+    cwd: &Path,
+    name: &str,
+    input: &Value,
+    mcp: Option<&McpToolIdentity>,
+) -> Presentation {
     let path = argument(input, "path");
     let file = |line: Option<u32>| {
         path.and_then(|path| absolute(cwd, path))
@@ -496,12 +487,12 @@ pub(crate) fn presentation(cwd: &Path, name: &str, input: &Value) -> Presentatio
             acp::ToolKind::Other,
             Vec::new(),
         ),
-        _ if name.starts_with("mcp_") => (
-            mcp_title(name).unwrap_or_else(|| name.to_owned()),
+        _ => (
+            mcp.map(|identity| format!("{}/{}", identity.server_id, identity.tool_name))
+                .unwrap_or_else(|| name.to_owned()),
             acp::ToolKind::Other,
             Vec::new(),
         ),
-        _ => (name.to_owned(), acp::ToolKind::Other, Vec::new()),
     };
     Presentation {
         title,
@@ -515,8 +506,9 @@ pub(crate) fn approval_presentation(
     name: &str,
     input: &Value,
     reason: &str,
+    mcp: Option<&McpToolIdentity>,
 ) -> Presentation {
-    let mut presentation = presentation(cwd, name, input);
+    let mut presentation = presentation(cwd, name, input, mcp);
     if matches!(name, "exec" | "execute")
         && title_argument(input, "title").is_none()
         && !reason.trim().is_empty()
@@ -614,6 +606,7 @@ impl Projection {
             id,
             &task.description,
             Value::Null,
+            None,
             acp::ToolCallStatus::InProgress,
             ToolFields::default().lody(json!({"task":{"version":1,"taskId":task.task_id,"kind":"background","status":"in_progress","description":task.description,"parentToolCallId":tool_id(&self.branch, &task.request_id, &task.call_id),"startedAtEpochSeconds":task.started_at as f64 / 1000.}})),
             &mut messages,
@@ -626,11 +619,12 @@ impl Projection {
         id: String,
         name: &str,
         input: Value,
+        mcp: Option<&McpToolIdentity>,
         status: acp::ToolCallStatus,
         fields: ToolFields,
         messages: &mut Messages,
     ) {
-        let presentation = presentation(&self.cwd, name, &input);
+        let presentation = presentation(&self.cwd, name, &input, mcp);
         let meta = messages.meta(fields.lody);
         let announced = self
             .calls
@@ -798,6 +792,7 @@ impl Projection {
                 tool_id(&self.branch, &data.request_id, &data.call_id),
                 &data.name,
                 Value::Null,
+                data.mcp.as_ref(),
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
                 &mut messages,
@@ -806,6 +801,7 @@ impl Projection {
                 tool_id(&self.branch, &data.request_id, &data.call.id),
                 &data.call.name,
                 json!(data.call.input),
+                data.call.mcp.as_ref(),
                 acp::ToolCallStatus::Pending,
                 ToolFields::default(),
                 &mut messages,
@@ -816,6 +812,7 @@ impl Projection {
                         tool_id(&self.branch, &data.request_id, &call.id),
                         &call.name,
                         json!(call.input),
+                        call.mcp.as_ref(),
                         acp::ToolCallStatus::Pending,
                         ToolFields::default(),
                         &mut messages,
@@ -836,6 +833,7 @@ impl Projection {
                             id.clone(),
                             &call.call_id,
                             Value::Null,
+                            None,
                             acp::ToolCallStatus::Pending,
                             ToolFields::default(),
                             &mut messages,
@@ -871,6 +869,7 @@ impl Projection {
                     id.clone(),
                     &data.description,
                     Value::Null,
+                    None,
                     acp::ToolCallStatus::InProgress,
                     ToolFields::default().lody(json!({"task":{"version":1,"taskId":data.task_id,"kind":"background","status":"in_progress","description":data.description,"parentToolCallId":tool_id(&self.branch,&data.request_id,&data.call_id),"startedAtEpochSeconds":event.create_at as f64/1000.}})),
                     &mut messages,
@@ -888,6 +887,7 @@ impl Projection {
                     id,
                     "Background task",
                     Value::Null,
+                    None,
                     status,
                     ToolFields::default()
                         .content(vec![text_content(&summary)])
@@ -911,6 +911,7 @@ impl Projection {
                         compaction_id(event.sequence),
                         "Context compaction",
                         Value::Null,
+                        None,
                         acp::ToolCallStatus::InProgress,
                         ToolFields::default().lody(json!({"activity":{"version":1,"kind":"context_compaction","automatic":automatic}})),
                         &mut messages,
@@ -934,6 +935,7 @@ impl Projection {
                         compaction_id(start),
                         "Context compaction",
                         Value::Null,
+                        None,
                         acp::ToolCallStatus::Completed,
                         ToolFields::default().lody(json!({"activity":activity})),
                         &mut messages,
@@ -1007,6 +1009,7 @@ impl Projection {
                         compaction_id(start),
                         "Context compaction",
                         Value::Null,
+                        None,
                         status,
                         fields.lody(json!({"activity":activity})),
                         &mut messages,
@@ -1070,6 +1073,19 @@ mod tests {
             .into_iter()
             .map(|update| serde_json::to_value(update).expect("an ACP session update is JSON"))
             .collect()
+    }
+
+    #[test]
+    fn a_blank_parameter_is_absent_but_a_present_one_keeps_its_edges() {
+        let input = json!({"path":" src/parser.rs ","command":"  echo  hi  ","title":"   "});
+        assert_eq!(argument(&input, "path"), Some(" src/parser.rs "));
+        assert_eq!(argument(&input, "command"), Some("  echo  hi  "));
+        assert_eq!(title_argument(&input, "title"), None);
+        assert_eq!(
+            title_argument(&json!({"title":"  Run  tests  "}), "title"),
+            Some("  Run  tests  "),
+            "one_line normalizes a displayed title, so the raw argument keeps its edges"
+        );
     }
 
     #[test]

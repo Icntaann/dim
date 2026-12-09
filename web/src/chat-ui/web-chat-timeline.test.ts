@@ -216,6 +216,19 @@ describe("WebChatTimeline", () => {
     expect(after.querySelector("[data-testid='timeline-block-group-excerpt']")).toBeNull()
   })
 
+  it("translates a running tool parameter through the host", async () => {
+    const running = [
+      event(1, { kind: "input", text: "wait for the build", content: [{ type: "text", text: "wait for the build" }], blocks: [] }),
+      event(2, { kind: "thinking", requestId: "r1", delta: "check the build" }),
+      event(3, { kind: "tool-use", requestId: "r1", callId: "call-1", name: "wait", input: { taskId: "task-1" } }),
+    ]
+    const root = mount(project(running).rows, vi.fn())
+    await settle()
+    root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")!.click()
+    await settle()
+    expect(root.querySelector("[data-testid='timeline-block-group-excerpt-text']")?.textContent).toContain("Waiting for any task")
+  })
+
   it("renders a saved wakeup call, result and delivered reminder after retirement", async () => {
     const marker = '<dim-scheduler kind="wakeup">w1</dim-scheduler>'
     const page = readHistory({ through: 3, nextAfter: 3, done: true, events: [

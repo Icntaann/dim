@@ -15,6 +15,7 @@ import {
   buildTimelineToolTrace,
   classifyTimelineToolCategory,
   formatWorkDuration,
+  resolveInlineParameterText,
   useChatUiHost,
   useThinkingExcerpt,
   type ChatUiAssistantMessageBlock,
@@ -26,7 +27,6 @@ import {
   type ChatUiTimelineToolSummaryCategory,
   type ChatUiToolCallInlineIcons,
   type ChatUiTurnTerminalState,
-  type TimelineToolInlineParameter,
   type TimelineToolTrace,
 } from "@dimcode/chat-ui"
 import ChatMarkdown from "../features/chat/ChatMarkdown.vue"
@@ -239,11 +239,6 @@ const WebEditReplacementList = defineComponent({
   },
 })
 
-function parameterText(parameter: TimelineToolInlineParameter | null): string {
-  if (parameter === null) return ""
-  return parameter.kind === "text" ? parameter.text : toolTranslate(parameter.key, parameter.params)
-}
-
 const WebInlineSummary = defineComponent({
   name: "WebChatInlineSummary",
   inheritAttrs: false,
@@ -259,7 +254,7 @@ const WebInlineSummary = defineComponent({
           rawToolName: props.trace.rawToolName,
           rendererId: props.trace.rendererId,
           labelText: props.trace.toolLabelText ?? toolTranslate(props.trace.toolLabelKey),
-          parameterText: parameterText(parameter),
+          parameterText: resolveInlineParameterText(parameter, toolTranslate),
           parameterTitle: parameter?.title ?? null,
           displayTitle,
         },
@@ -372,7 +367,7 @@ function toolSummaryText(block: ChatUiAssistantMessageBlock): string {
   const trace = buildTimelineToolTrace(block)
   const label = trace.toolLabelText ?? toolTranslate(trace.toolLabelKey)
   const parameter = trace.primaryParameter
-  const text = parameterText(parameter)
+  const text = resolveInlineParameterText(parameter, toolTranslate)
   if (trace.rendererId === "command" && parameter?.title) return parameter.title
   return text === "" ? label : `${label} ${text}`
 }

@@ -711,6 +711,27 @@ describe('TimelineToolCallItem agent panel', () => {
     expect(events.openAgent).toEqual([{ subagentSessionId: 'child-session', title: 'Reviewer' }])
   })
 
+  it('shows a requested agent prompt and falls back to the profile name or agent id', async () => {
+    const profile = mount(block({
+      toolName: 'agent',
+      toolParams: { action: 'request', title: 'Review parser', prompt: 'Review the parser', profile: { name: 'Reviewer' } },
+      toolResult: { structuredContent: { childSessionId: 'child-session' } },
+    }), { expanded: true })
+    await nextTick()
+
+    expect(byTestId(profile.host, 'timeline-tool-agent-panel')?.textContent).toContain('Review the parser')
+    expect(byTestId(profile.host, 'agent-chip')?.textContent).toBe('Reviewer')
+
+    const byId = mount(block({
+      toolName: 'agent',
+      toolParams: { action: 'request', title: 'Review parser', prompt: 'Review the parser', agentId: 'reviewer-2' },
+    }), { expanded: true })
+    await nextTick()
+
+    expect(byTestId(byId.host, 'timeline-tool-agent-panel')?.textContent).toContain('Review the parser')
+    expect(byTestId(byId.host, 'agent-chip')?.textContent).toBe('reviewer-2')
+  })
+
   it('lists agents with their provider/model metadata', async () => {
     const { host } = mount(block({
       toolName: 'agent',

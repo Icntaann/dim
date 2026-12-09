@@ -288,6 +288,43 @@ describe('TimelineBlockGroup', () => {
     expect(host.querySelector('[data-testid="timeline-block-group-excerpt"]')).toBeNull()
   })
 
+  it('keeps the summary on an older running tool while a newer sibling finished', async () => {
+    const blocks = ref<ChatUiTimelineBlockGroupBlock[]>([
+      block('command-1', 'tool', { status: 'running' }),
+      block('read-1', 'tool'),
+      block('notice-1', 'notification'),
+    ])
+    const { host } = await mountGroup({
+      blocks,
+      expanded: false,
+      toolSummaryByBlockId: {
+        'command-1': 'Run the tests',
+        'read-1': 'Read a.ts',
+      },
+    })
+
+    expect(activityText(host)).toBe('Run the tests')
+
+    blocks.value = [
+      block('command-1', 'tool'),
+      block('read-1', 'tool', { status: 'running' }),
+      block('notice-1', 'notification'),
+    ]
+    await nextTick()
+    expect(activityText(host)).toBe('Read a.ts')
+
+    blocks.value = blocks.value.map(block => ({ ...block, status: 'complete' as const }))
+    await nextTick()
+    expect(host.querySelector('[data-testid="timeline-block-group-excerpt"]')).toBeNull()
+
+    const expanded = await mountGroup({
+      blocks: [block('command-1', 'tool', { status: 'running' })],
+      expanded: true,
+      toolSummaryByBlockId: { 'command-1': 'Run the tests' },
+    })
+    expect(activityText(expanded.host)).toBeNull()
+  })
+
   it('keeps the mounted thinking row when the run settles', async () => {
     const blocks = ref<ChatUiTimelineBlockGroupBlock[]>([
       block('thinking-1', 'thinking', { status: 'running', content: 'working' }),

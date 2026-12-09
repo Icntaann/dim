@@ -6095,23 +6095,31 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
         fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
         fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
         let calls = [
-            ("agent", "agent", json!({"action":"request","title":"Review parser","prompt":"Review the parser","agentId":"reviewer"})),
-            ("skill", "skill", json!({"skill_name":"test-audit"})),
-            ("codemode", "codemode", json!({"title":"Check the CLI","code":"return 1"})),
-            ("wait", "wait", json!({"taskId":"task-1"})),
-            ("exec_stop", "exec_stop", json!({"taskId":"task-2"})),
-            ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}})),
-            ("goal_update", "goal_update", json!({"status":"completed","summary":"done"})),
-            ("recall", "recall", json!({"about":"parser"})),
-            ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({})),
-            ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({})),
-            ("exec", "exec", json!({"command":"echo blank","title":"   "})),
-            ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"})),
-            ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"})),
+            ("agent", "agent", json!({"action":"request","title":"Review parser","prompt":"Review the parser","agentId":"reviewer"}), Value::Null),
+            ("skill", "skill", json!({"skill_name":"test-audit"}), Value::Null),
+            ("codemode", "codemode", json!({"title":"Check the CLI","code":"return 1"}), Value::Null),
+            ("wait", "wait", json!({"taskId":"task-1"}), Value::Null),
+            ("exec_stop", "exec_stop", json!({"taskId":"task-2"}), Value::Null),
+            ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}}), Value::Null),
+            ("goal_update", "goal_update", json!({"status":"completed","summary":"done"}), Value::Null),
+            ("recall", "recall", json!({"about":"parser"}), Value::Null),
+            ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({}), json!({"serverId":"ops","toolName":"disk_usage"})),
+            ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({}), json!({"serverId":"docs","toolName":"lookup/item"})),
+            ("mcp_offline_tool_habcdef123456", "mcp_offline_tool_habcdef123456", json!({}), Value::Null),
+            ("exec", "exec", json!({"command":"echo blank","title":"   "}), Value::Null),
+            ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"}), Value::Null),
+            ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"}), Value::Null),
+            ("read-spaces", "read", json!({"path":" src/parser.rs "}), Value::Null),
+            ("web-fetch-spaces", "web_fetch", json!({"url":" https://example.com/page "}), Value::Null),
+            ("exec-spaces", "exec", json!({"command":"  echo spaced  ","title":"   "}), Value::Null),
         ];
-        for (index, (id, name, input)) in calls.iter().enumerate() {
+        for (index, (id, name, input, mcp)) in calls.iter().enumerate() {
             let sequence = 12 + index as u64;
-            fact(wire, event(sequence, id, "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":{"id":id,"name":name,"input":input}})));
+            let mut call = json!({"id":id,"name":name,"input":input});
+            if !mcp.is_null() {
+                call["mcp"] = mcp.clone();
+            }
+            fact(wire, event(sequence, id, "step", "tool-use", json!({"turn_id":"turn","request_id":"model","call":call})));
         }
         let end = 12 + calls.len() as u64;
         fact(wire, event(end, "end", "turn", "end", json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
@@ -6157,7 +6165,7 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
     assert_eq!(announced("recall")["title"], "Recall parser");
     assert_eq!(
         announced("mcp_ops_disk_usage_h0123456789ab")["title"],
-        "ops / disk_usage"
+        "ops/disk_usage"
     );
     assert_eq!(
         announced("mcp_ops_disk_usage_h0123456789ab")["kind"],
@@ -6165,16 +6173,36 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
     );
     assert_eq!(
         announced("mcp_docs_lookup_item_hfedcba987654")["title"],
-        "docs / lookup_item"
+        "docs/lookup/item"
     );
     assert_eq!(
         announced("mcp_docs_lookup_item_hfedcba987654")["kind"],
         "other"
     );
+    assert_eq!(
+        announced("mcp_offline_tool_habcdef123456")["title"],
+        "mcp_offline_tool_habcdef123456",
+        "a call without MCP identity keeps the name it was announced with"
+    );
     assert_eq!(announced("exec")["title"], "echo blank");
     assert_eq!(announced("exec")["kind"], "execute");
     assert_eq!(announced("codemode-blank")["title"], "Run code");
     assert_eq!(announced("agent-blank")["title"], "request");
+    assert_eq!(
+        announced("read-spaces")["title"],
+        "Read  src/parser.rs ",
+        "a read path keeps its surrounding spaces"
+    );
+    assert_eq!(
+        announced("web-fetch-spaces")["title"],
+        " https://example.com/page ",
+        "a fetch URL keeps its surrounding spaces"
+    );
+    assert_eq!(
+        announced("exec-spaces")["title"],
+        "echo spaced",
+        "a blank exec title falls back to the command"
+    );
     peer.close();
     daemon.join().unwrap();
 }
@@ -6412,6 +6440,29 @@ fn acp_stdio_names_its_own_temporary_mcp_approval() {
     assert!(
         tool(user)["mcp"].get("owner").is_none(),
         "a configured entry carries no owner: {user}"
+    );
+    assert_eq!(
+        temporary["params"]["toolCall"]["title"], "ops/disk_usage",
+        "{temporary}"
+    );
+    assert_eq!(
+        user["params"]["toolCall"]["title"], "docs/lookup/item",
+        "{user}"
+    );
+    let announced = |title: &str| {
+        peer.updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["title"] == title)
+    };
+    assert!(
+        announced("ops/disk_usage"),
+        "the transcript names the temporary MCP tool: {:?}",
+        peer.updates
+    );
+    assert!(
+        announced("docs/lookup/item"),
+        "the transcript keeps the slash in the configured MCP tool name: {:?}",
+        peer.updates
     );
     peer.close();
 }

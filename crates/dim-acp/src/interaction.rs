@@ -67,6 +67,7 @@ pub(crate) async fn approval(
                     cwd,
                     &descriptor.call.name,
                     &Value::Object(descriptor.call.input.clone()),
+                    descriptor.call.mcp.as_ref(),
                 );
                 (
                     format!(
@@ -92,8 +93,13 @@ pub(crate) async fn approval(
                 false,
             ),
             None => {
-                let action =
-                    approval_presentation(cwd, &approval.call.name, &call_input, &approval.reason);
+                let action = approval_presentation(
+                    cwd,
+                    &approval.call.name,
+                    &call_input,
+                    &approval.reason,
+                    approval.call.mcp.as_ref(),
+                );
                 (
                     action.title,
                     call_input.clone(),
