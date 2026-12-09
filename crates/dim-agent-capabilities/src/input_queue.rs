@@ -1018,7 +1018,8 @@ impl DynPlugin for InputMethodsPlugin {
                 rutis_bridge::session::host_key_in("submitChecks", self.session),
                 checks.clone(),
             )?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 INPUT_METHODS,
                 vec![
@@ -1027,7 +1028,11 @@ impl DynPlugin for InputMethodsPlugin {
                     MethodDecl::new("session.input.pending", false, Interruption::Report),
                 ],
                 Arc::new(move |call, cancel, _| {
-                    let MethodCall { method, params: value, .. } = call;
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
                     let tree = tree.clone();
                     let scope = scope.clone();
                     let files = files.clone();
@@ -1076,7 +1081,11 @@ impl DynPlugin for InputMethodsPlugin {
                         }
                         let p: WithdrawParams = params(value)?;
                         let (user, web_search) = match (p.steer, p.steer_sequence) {
-                            (Some(_), Some(_)) => return Err(RpcError::invalid("steer and steerSequence are mutually exclusive")),
+                            (Some(_), Some(_)) => {
+                                return Err(RpcError::invalid(
+                                    "steer and steerSequence are mutually exclusive",
+                                ));
+                            }
                             (None, Some(sequence)) => {
                                 let original = tokio::select! {
                                     biased;
@@ -1091,8 +1100,12 @@ impl DynPlugin for InputMethodsPlugin {
                         };
                         if let Some(user) = &user {
                             SessionFiles::validate_uploads(
-                                files.as_deref(), &scope.session_id(), &user.content, &cancel,
-                            ).await?;
+                                files.as_deref(),
+                                &scope.session_id(),
+                                &user.content,
+                                &cancel,
+                            )
+                            .await?;
                         }
                         let steer = user.map(|user| InputMessageData {
                             user: Some(user),

@@ -102,7 +102,8 @@ impl DynPlugin for SettingsMethodsPlugin {
         Box::pin(async move {
             let service = ctx.require_at(&self.service)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "settings",
                 vec![

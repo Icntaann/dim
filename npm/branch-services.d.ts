@@ -778,6 +778,53 @@ export interface ReservedMethods {
   check(request: ReservedMethodsRequest): Promise<void>
 }
 
+export type Interruption = "report" | "drain"
+
+export type MethodDecl = {
+  name: string
+  mutating: boolean
+  interruption: Interruption
+  progress: boolean
+  notifications?: string[]
+}
+
+export type MethodCallOrigin = {
+  connectionId: string
+}
+
+export type ForeignMethodCall = {
+  callId: string
+  method: string
+  params: import('./plugin.js').BridgeJsonValue
+  origin?: MethodCallOrigin | null
+}
+
+export type DirectReply = "value"
+
+export type ForeignMethodReply =
+  | { kind: DirectReply; value?: import('./plugin.js').BridgeJsonValue }
+  | { code: string; message: string }
+
+export type MethodRegistrationError =
+  | { code: "invalid"; message: string }
+  | { code: "reserved"; message: string }
+  | { code: "duplicate"; namespace: string; message: string }
+  | { code: "closed"; message: string }
+
+export type MethodListed = {
+  name: string
+  mutating: boolean
+}
+
+export interface SessionMethods {
+  /** @throws {MethodRegistrationErrorThrown} */
+  register(namespace: string, declarations: MethodDecl[], call: (arg0: ForeignMethodCall) => ForeignMethodReply | Promise<ForeignMethodReply>): Promise<void>
+  cancelled(callId: string): Promise<boolean>
+  progress(callId: string, data: import('./plugin.js').BridgeJsonValue): Promise<void>
+  holds(name: string): Promise<boolean>
+  listed(): Promise<MethodListed[]>
+}
+
 export type ToolProgress = {
   callId: string
   name: string
@@ -2496,10 +2543,40 @@ export interface CollaborationSession {
   approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
 }
 
+export type ProcessActivityError =
+  | { code: "paused"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "work_failed"; message: string; causeCode?: string | null; causeData?: import('./plugin.js').BridgeJsonValue | null }
+
+export type ShutdownRequest = {
+  force?: boolean
+}
+
+export type ShutdownReply = {
+  success: boolean
+}
+
+export type ShutdownError = { code: "conflict"; message: string }
+
+export type ProcessFault = {
+  code: string
+  message: string
+}
+
 export interface ProcessActivity {
   activated(): Promise<boolean>
-  hold(): Promise<number | bigint | null>
-  release(id: number | bigint): Promise<boolean>
+  closing(): Promise<void>
+  /**
+   * Holds process admission while `work` runs and releases it on return,
+   * failure, panic, caller drop, or row unload. A paused or closing process
+   * rejects with `paused` without invoking `work`.
+   * @throws {ProcessActivityErrorThrown}
+   */
+  keep(work: () => import('./plugin.js').BridgeJsonValue | Promise<import('./plugin.js').BridgeJsonValue>): Promise<import('./plugin.js').BridgeJsonValue>
+  holds(): Promise<number | bigint>
+  /** @throws {ShutdownErrorThrown} */
+  shutdown(request: ShutdownRequest): Promise<ShutdownReply>
+  fault(fault: ProcessFault): Promise<void>
 }
 
 export type RegisterHooksPlugin = {
@@ -2618,6 +2695,15 @@ export interface McpSession {
   widget(published: string): Promise<McpWidgetResult>
   /** @throws {McpAppErrorThrown} */
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
+}
+
+export interface ManagementMethods {
+  /** @throws {MethodRegistrationErrorThrown} */
+  register(namespace: string, declarations: MethodDecl[], call: (arg0: ForeignMethodCall) => ForeignMethodReply | Promise<ForeignMethodReply>): Promise<void>
+  cancelled(callId: string): Promise<boolean>
+  progress(callId: string, data: import('./plugin.js').BridgeJsonValue): Promise<void>
+  holds(name: string): Promise<boolean>
+  listed(): Promise<MethodListed[]>
 }
 
 export type WithLock = {
@@ -3001,6 +3087,9 @@ export type McpFaceErrorThrown = RustError<"McpFaceError", "mcp_invalid_config" 
 /** What a method returning `Err(MetadataError)` throws. */
 export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_found" | "storage", MetadataError>
 
+/** What a method returning `Err(MethodRegistrationError)` throws. */
+export type MethodRegistrationErrorThrown = RustError<"MethodRegistrationError", "invalid" | "reserved" | "duplicate" | "closed", MethodRegistrationError>
+
 /** What a method returning `Err(ModelPortError)` throws. */
 export type ModelPortErrorThrown = RustError<"ModelPortError", "invalid_request" | "model_unavailable" | "cancelled" | "owner_closed" | "failed", ModelPortError>
 
@@ -3015,6 +3104,9 @@ export type PermissionUpdateErrorThrown = RustError<"PermissionUpdateError", "co
 
 /** What a method returning `Err(PluginFileError)` throws. */
 export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
+
+/** What a method returning `Err(ProcessActivityError)` throws. */
+export type ProcessActivityErrorThrown = RustError<"ProcessActivityError", "paused" | "cancelled" | "work_failed", ProcessActivityError>
 
 /** What a method returning `Err(PromptConfigureError)` throws. */
 export type PromptConfigureErrorThrown = RustError<"PromptConfigureError", "invalid_input" | "source_failed" | "closed" | "reloading" | "cancelled" | "commit", PromptConfigureError>
@@ -3058,6 +3150,9 @@ export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "invalid" |
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
 
+/** What a method returning `Err(ShutdownError)` throws. */
+export type ShutdownErrorThrown = RustError<"ShutdownError", "conflict", ShutdownError>
+
 /** What a method returning `Err(SkillsFaceError)` throws. */
 export type SkillsFaceErrorThrown = RustError<"SkillsFaceError", "closed" | "skills_unavailable" | "skills_write_failed" | "skills_conflict" | "skills_sync_failed", SkillsFaceError>
 
@@ -3095,6 +3190,7 @@ export interface Services {
   inputQueue: InputQueue
   submitChecksFace: SubmitChecksFace
   reservedMethods: ReservedMethods
+  sessionMethods: SessionMethods
   modelProvider: ModelProvider
   permissionRules: PermissionRules
   permission: Permission
@@ -3131,6 +3227,7 @@ export interface Services {
   hooksService: HooksService
   mcpService: McpService
   mcpSession: McpSession
+  managementMethods: ManagementMethods
   pluginFiles: PluginFiles
   settings: Settings
   store: SessionStore
@@ -3216,4 +3313,19 @@ export interface SessionScope {
   lineCall<C extends LineCall>(call: C): Promise<RoutedReply<C>>
   keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>
   keep(work: () => void | Promise<void>): Promise<null>
+}
+
+export interface ProcessActivity {
+  keep<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>): Promise<T>
+  keep(work: () => void | Promise<void>): Promise<null>
+}
+
+export interface ManagementMethods {
+  register<T extends import('./plugin.js').MethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: ForeignMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>
+  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>
+}
+
+export interface SessionMethods {
+  register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>
+  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>
 }

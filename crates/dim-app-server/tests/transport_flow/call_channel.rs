@@ -170,7 +170,9 @@ impl DynPlugin for ChannelMethods {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let state = self.state.clone();
-            ctx.require_at(&self.table)?.register(
+            let methods = ctx.require_at(&self.table)?;
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "channel",
                 vec![
@@ -235,7 +237,8 @@ impl DynPlugin for ChannelSession {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let state = self.state.clone();
-            self.methods.register(
+            SessionMethods::register_handler(
+                &self.methods,
                 ctx,
                 "session.channel",
                 vec![

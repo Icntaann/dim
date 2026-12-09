@@ -16,10 +16,12 @@ export const part = definePlugin({
   async apply(ctx) {
     const scope = ctx.use<Services['sessionScope']>('sessionScope')
     const toolHost = ctx.use<Services['toolHost']>('toolHost')
-    await ctx.use<SessionMethods>('sessionMethods').register(
+    const methods = ctx.use<SessionMethods>('sessionMethods')
+    await methods.register(
       'session.waitface',
       [{ name: 'session.waitface.call', mutating: true, interruption: 'report', progress: false }],
-      async (call, cancelled) => {
+      async (call) => {
+        const cancelled = () => methods.cancelled(call.callId).then(c => { if (!c) return new Promise<void>(() => {}) })
         const params = call.params as unknown as Params
         try {
           let value: BridgeJsonValue
@@ -57,14 +59,14 @@ export const part = definePlugin({
             case 'resolveWrite':
               value = (await toolHost.resolveWrite(
                 { id: 'c1', name: params.toolName, input: params.input },
-                () => cancelled,
+                cancelled,
               )) as unknown as BridgeJsonValue
               break
             case 'execute':
               value = (await toolHost.execute(
                 { id: 'c1', name: params.toolName, input: params.input },
                 { turnId: 'turn-1', requestId: 'req-1', branchId: 'main' },
-                () => cancelled,
+                cancelled,
               )) as unknown as BridgeJsonValue
               break
             default:

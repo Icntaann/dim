@@ -140,7 +140,7 @@ async fn create_and_run(
     shared.archive.create_run(&run, script, args)?;
     let _ = shared.archive.update_index(&run);
     shared.events.track(&run);
-    if !spawn(shared, &run.run_id, Arc::new(RunControl::new())) {
+    if !spawn(shared, &run.run_id, Arc::new(RunControl::new())).await {
         let mut failed = run.clone();
         failed.state = RunState::Failed;
         failed.error = Some(crate::run_archive::Failure {
@@ -156,7 +156,19 @@ async fn create_and_run(
     Ok(run)
 }
 
-fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
+async fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
+    let Some(slot) = shared.reserve_spawn().await else {
+        return false;
+    };
+    dispatch_reserved(shared, run_id, control, slot)
+}
+
+fn dispatch_reserved(
+    shared: &Arc<Shared>,
+    run_id: &str,
+    control: Arc<RunControl>,
+    slot: tokio::sync::oneshot::Sender<rutis::host::BoxFuture<'static, ()>>,
+) -> bool {
     shared
         .runs
         .lock()
@@ -164,29 +176,31 @@ fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
         .insert(run_id.to_string(), control.clone());
     let owner = shared.clone();
     let id = run_id.to_string();
-    let spawned = shared.spawn(async move {
-        let outcome = owner.engine.execute(&id, &control).await;
-        retire(&owner.archive, &owner.events, &owner.runs, &id);
-        match outcome {
-            Ok(RunOutcome::Completed { .. }) | Ok(RunOutcome::Failed { .. }) => {
-                if !owner.closing.is_cancelled() {
-                    owner.reports.schedule(&id);
+    let sent = slot
+        .send(Box::pin(async move {
+            let outcome = owner.engine.execute(&id, &control).await;
+            retire(&owner.archive, &owner.events, &owner.runs, &id);
+            match outcome {
+                Ok(RunOutcome::Completed { .. }) | Ok(RunOutcome::Failed { .. }) => {
+                    if !owner.closing.is_cancelled() {
+                        owner.reports.schedule(&id);
+                    }
+                }
+                Ok(_) => {}
+                Err(EngineError::RunNotActive { .. }) => {}
+                Err(error) => {
+                    tracing::warn!(run = %id, %error, "the workflow run did not execute");
                 }
             }
-            Ok(_) => {}
-            Err(EngineError::RunNotActive { .. }) => {}
-            Err(error) => {
-                tracing::warn!(run = %id, %error, "the workflow run did not execute");
+            if !owner.closing.is_cancelled() {
+                delete_stage_sessions(&owner.archive, owner.sessions.as_ref(), &id).await;
             }
-        }
-        if !owner.closing.is_cancelled() {
-            delete_stage_sessions(&owner.archive, owner.sessions.as_ref(), &id).await;
-        }
-    });
-    if !spawned {
+        }))
+        .is_ok();
+    if !sent {
         shared.runs.lock().expect("workflow runs").remove(run_id);
     }
-    spawned
+    sent
 }
 
 fn retire(archive: &RunArchive, events: &Events, runs: &RunControls, run_id: &str) {
@@ -248,6 +262,16 @@ pub(crate) async fn control(
     if action == Control::Resume && shared.closing.is_cancelled() {
         return Err(WorkflowError::service_reloading());
     }
+    let mut reserved = if action == Control::Resume {
+        Some(
+            shared
+                .reserve_spawn()
+                .await
+                .ok_or_else(WorkflowError::service_reloading)?,
+        )
+    } else {
+        None
+    };
     let run = shared.archive.with_run_lock(run_id, || {
         let run = apply(
             &shared.archive,
@@ -257,7 +281,9 @@ pub(crate) async fn control(
             seen.state,
             action,
         )?;
-        if action == Control::Resume && !spawn(shared, run_id, Arc::new(RunControl::new())) {
+        if let Some(slot) = reserved.take()
+            && !dispatch_reserved(shared, run_id, Arc::new(RunControl::new()), slot)
+        {
             return Err(WorkflowError::service_reloading());
         }
         Ok(run)

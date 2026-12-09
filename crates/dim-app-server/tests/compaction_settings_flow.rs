@@ -1,6 +1,5 @@
 use dim_agent_capabilities::compaction_settings::CompactionSettingsCell;
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
-use dim_agent_capabilities::methods::Owner as MethodOwner;
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_agent_types::compaction_settings::{
@@ -222,23 +221,19 @@ async fn the_compaction_source_is_listed_in_settings_sources() {
             .unwrap();
 
         let table = root.get::<ManagementMethods>().unwrap();
-        let provider = match table.owner("settings.sources") {
-            MethodOwner::Active(provider) => provider,
-            _ => panic!("settings.sources has no active provider"),
-        };
-        let listed = provider
-            .accept(
-                "settings.sources".to_owned(),
-                json!({}),
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap();
+        let listed = ManagementMethods::call(
+            &table,
+            "settings.sources".to_owned(),
+            json!({}),
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap();
         let compaction = listed["sources"]
             .as_array()
             .unwrap()

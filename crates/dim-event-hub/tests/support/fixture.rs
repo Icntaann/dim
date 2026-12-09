@@ -7,7 +7,7 @@ use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::host::{
     SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService, StoredSessionFile,
 };
-use dim_agent_capabilities::methods::{Owner, RpcError};
+use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Names, PartRegistry};
 use dim_agent_types::InputMode;
@@ -643,19 +643,14 @@ impl Fixture {
     }
 
     pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
-        let provider = match self.management.owner(method) {
-            Owner::Active(provider) => provider,
-            _ => panic!("{method} has no provider"),
-        };
-        let accepted = provider
-            .accept(
-                method.to_owned(),
-                params,
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap();
+        let accepted = ManagementMethods::call(
+            &self.management,
+            method.to_owned(),
+            params,
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )?;
         let reply = accepted.reply.await.unwrap();
         let _ = accepted.settled.await;
         reply
@@ -806,19 +801,14 @@ impl LoaderFixture {
     }
 
     pub async fn call(&self, method: &str, params: Json) -> Result<Json, RpcError> {
-        let provider = match self.management.owner(method) {
-            Owner::Active(provider) => provider,
-            _ => panic!("{method} has no provider"),
-        };
-        let accepted = provider
-            .accept(
-                method.to_owned(),
-                params,
-                None,
-                CancellationToken::new(),
-                |_| {},
-            )
-            .unwrap();
+        let accepted = ManagementMethods::call(
+            &self.management,
+            method.to_owned(),
+            params,
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )?;
         let reply = accepted.reply.await.unwrap();
         let _ = accepted.settled.await;
         reply

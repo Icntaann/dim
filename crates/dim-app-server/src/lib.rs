@@ -67,8 +67,11 @@ use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 pub use control::AssemblyProbe;
 #[cfg(feature = "testing")]
 pub use control::PublicationHold;
-pub use control::{ProcessActivity, ProcessHold};
-use control::{ServerControl, ServerControlPlugin};
+use control::ServerControlPlugin;
+pub use control::{
+    ProcessActivity, ProcessActivityError, ProcessFault, ShutdownError, ShutdownReply,
+    ShutdownRequest,
+};
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
@@ -260,15 +263,15 @@ pub struct RunningServer {
     root: Ctx,
     config: Arc<ServerConfig>,
     processes: Processes,
-    control: Arc<ServerControl>,
+    control: Arc<ProcessActivity>,
     task: Option<JoinHandle<Result<ShutdownReason>>>,
 }
 impl RunningServer {
     pub fn shutdown(&self) {
-        self.control.shutdown().cancel();
+        crate::control::request_shutdown(&self.control, false);
     }
     pub fn shutdown_signal(&self) -> CancellationToken {
-        self.control.shutdown().clone()
+        crate::control::closing_token(&self.control)
     }
     pub async fn restart(&self, plugin: &str) -> Result<()> {
         #[cfg(windows)]
@@ -433,7 +436,7 @@ impl RunningServer {
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        self.control.shutdown().cancel();
+        crate::control::request_shutdown(&self.control, false);
     }
 }
 
@@ -602,13 +605,13 @@ fn timed_out_message(root: &Ctx) -> String {
 
 struct Startup {
     root: Ctx,
-    control: Arc<ServerControl>,
+    control: Arc<ProcessActivity>,
     armed: bool,
 }
 impl Drop for Startup {
     fn drop(&mut self) {
         if self.armed {
-            self.control.shutdown().cancel();
+            crate::control::request_shutdown(&self.control, false);
             let shutdown = self.root.shutdown();
             self.root.handle().spawn(async move {
                 if let Err(error) = shutdown.await {
@@ -616,18 +619,6 @@ impl Drop for Startup {
                 }
             });
         }
-    }
-}
-
-struct LocalIdDispatch(rutis_bridge::PeerId);
-
-impl rutis_bridge::session::HostDispatch for LocalIdDispatch {
-    fn invoke(&self, _: &str, _: rutis_bridge::session::Value) -> rutis_bridge::session::Reply {
-        Ok(serde_json::json!({ "id": self.0.to_string() }).into())
-    }
-
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(serde_json::json!({ "get": "sync" }))
     }
 }
 
@@ -851,13 +842,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         armed: true,
     };
     let peer = rutis_bridge::PeerId::new("dim-daemon").expect("a peer id");
-    root.provide(rutis_bridge::LocalId(peer.clone()))
+    root.provide(rutis_bridge::LocalId(peer))
         .map_err(|error| ServerError::Runtime(error.into()))?;
-    root.provide_at(
-        rutis_bridge::session::host_key("localId"),
-        std::sync::Arc::new(LocalIdDispatch(peer)),
-    )
-    .map_err(|error| ServerError::Runtime(error.into()))?;
     root.provide(methods::reserved_for_sessions())
         .map_err(|error| ServerError::Runtime(error.into()))?;
     let mut builtins = Modules::new();
@@ -1386,7 +1372,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         Err(error) => {
             startup.armed = false;
-            handle.shutdown().cancel();
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1403,7 +1389,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(row) => row,
         Err(error) => {
             startup.armed = false;
-            handle.shutdown().cancel();
+            crate::control::request_shutdown(&handle, false);
             return Err(match root.shutdown().await {
                 Ok(()) => error,
                 Err(cleanup) => error.with_cleanup(cleanup.into()),
@@ -1571,7 +1557,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             }
         }
         startup.armed = false;
-        handle.shutdown().cancel();
+        crate::control::request_shutdown(&handle, false);
         let cleanup = root.shutdown().await;
         return Err(match cleanup {
             Ok(()) => error,
@@ -1592,7 +1578,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(assembly_progress) = &assembly_progress {
         assembly_progress.finish();
     }
-    handle.open();
+    crate::control::open(&handle);
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
@@ -1609,7 +1595,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     use dim_agent_runtime::{SESSION_GROUP, names::register};
-    register::<ServerControl>(catalog, None);
     register::<ProcessActivity>(catalog, None);
     register::<storage::SqliteStorage>(catalog, None);
     catalog.register_shared("sqliteStorage");
@@ -1677,7 +1662,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
@@ -1706,19 +1690,24 @@ fn create_private_directory(path: &Path) -> std::io::Result<()> {
     directory.create(path)
 }
 
-async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownReason> {
-    control.shutdown().cancelled().await;
+async fn coordinate(root: Ctx, control: Arc<ProcessActivity>) -> Result<ShutdownReason> {
+    crate::control::shutdown_requested(&control).await;
     let hub = root.get::<ConnectionHub>();
     let rpc = hub.as_ref().and_then(|hub| hub.take_rpc());
+    let replies = hub.as_ref().map(|hub| hub.replies.clone());
     if let Some(hub) = &hub {
         hub.shutdown_requests.close();
         hub.shutdown_requests.wait().await;
     }
-    if control.forced() {
+    if crate::control::forced(&control) {
         if let Some(hub) = hub {
             hub.close().await;
         }
-        control.complete_shutdown(false).await;
+        crate::control::settle_shutdown(&control, false);
+        if let Some(replies) = replies {
+            replies.close();
+            replies.wait().await;
+        }
         return Ok(ShutdownReason::Forced);
     }
     let mut errors = vec![];
@@ -1742,7 +1731,11 @@ async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownRe
         errors.push(error.into());
     }
     let cleanup = AgentError::aggregate(errors);
-    let result = if let Some(fault) = control.take_fault() {
+    let result = if let Some(fault) = crate::control::take_fault(&control) {
+        let fault = match fault.code.as_str() {
+            "io" => ServerError::Io(std::io::Error::other(fault.message)),
+            _ => ServerError::Runtime(AgentError::Build(fault.message)),
+        };
         Err(match cleanup {
             Ok(()) => fault,
             Err(cleanup) => ServerError::Cleanup {
@@ -1755,6 +1748,10 @@ async fn coordinate(root: Ctx, control: Arc<ServerControl>) -> Result<ShutdownRe
             .map(|()| ShutdownReason::Graceful)
             .map_err(ServerError::from)
     };
-    control.complete_shutdown(result.is_ok()).await;
+    crate::control::settle_shutdown(&control, result.is_ok());
+    if let Some(replies) = replies {
+        replies.close();
+        replies.wait().await;
+    }
     result
 }

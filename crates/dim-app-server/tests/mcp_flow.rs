@@ -2802,24 +2802,23 @@ async fn a_plugin_document_cannot_set_the_wrappers_members() {
 }
 
 async fn management(fixture: &Fixture, method: &str, params: Value) -> Value {
-    fixture
+    let methods = fixture
         .root
         .get::<dim_app_server::methods::ManagementMethods>()
-        .expect("management methods are installed")
-        .provider(method)
-        .expect("the method is registered")
-        .accept(
-            method.into(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .expect("the method is accepted")
-        .reply
-        .await
-        .expect("the method replies")
-        .expect("the method succeeds")
+        .expect("management methods are installed");
+    dim_app_server::methods::ManagementMethods::call(
+        &methods,
+        method.into(),
+        params,
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .expect("the method is accepted")
+    .reply
+    .await
+    .expect("the method replies")
+    .expect("the method succeeds")
 }
 
 #[tokio::test]

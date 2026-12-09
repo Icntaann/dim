@@ -1,6 +1,6 @@
 use crate::session_tree::{default_line, ended_head};
 use crate::{
-    ProcessActivity, ProcessHold, ServerConfig,
+    ProcessActivity, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::Settings,
     storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
@@ -274,7 +274,7 @@ pub(crate) struct SessionUse {
     pub host: Arc<AgentHost>,
     pub session: Session,
     slot: Arc<SessionSlot>,
-    activity: Arc<ProcessHold>,
+    _activity: Arc<tokio_util::sync::DropGuard>,
 }
 impl SessionUse {
     pub(crate) async fn admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -292,7 +292,7 @@ impl Clone for SessionUse {
             host: self.host.clone(),
             session: self.session.clone(),
             slot: self.slot.clone(),
-            activity: self.activity.clone(),
+            _activity: self._activity.clone(),
         }
     }
 }
@@ -411,6 +411,8 @@ pub(crate) struct AgentDirectory {
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
     finished: AtomicBool,
+    pub(crate) paused: Mutex<Vec<dim_agent_runtime::SessionPause>>,
+    ctx: Ctx,
     default_agent_id: OnceLock<String>,
     server_instance_id: String,
 }
@@ -528,6 +530,8 @@ impl Plugin for AgentDirectoryPlugin {
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
+            paused: Mutex::new(Vec::new()),
+            ctx: ctx.clone(),
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
@@ -972,12 +976,44 @@ impl AgentIndex {
             .count()
     }
 
-    pub(crate) fn pause_sessions(&self) -> Option<Vec<dim_agent_runtime::SessionPause>> {
-        self.hosts()
+    pub(crate) fn quiesce(&self) {
+        let paused: Vec<_> = self
+            .hosts()
             .iter()
             .flat_map(|host| host.agent.sessions())
-            .map(|session| session.pause_if_idle())
-            .collect()
+            .filter_map(|session| session.pause_if_idle())
+            .collect();
+        self.directory
+            .paused
+            .lock()
+            .expect("paused sessions")
+            .extend(paused);
+    }
+
+    pub(crate) fn admission_ctx(&self) -> &Ctx {
+        &self.directory.ctx
+    }
+
+    async fn hold_session_use(&self) -> dim_agent_runtime::Result<tokio_util::sync::DropGuard> {
+        let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel::<()>();
+        let release = CancellationToken::new();
+        let wait = release.clone();
+        let guard = release.drop_guard();
+        let activity = self.activity.clone();
+        let ctx = self.admission_ctx().clone();
+        let task = tokio::spawn(async move {
+            let _ = ProcessActivity::keep_typed(&activity, &ctx, move || async move {
+                let _ = admitted_tx.send(());
+                wait.cancelled().await;
+            })
+            .await;
+        });
+        if admitted_rx.await.is_err() {
+            drop(guard);
+            let _ = task.await;
+            return Err(AgentError::Reloading("process admission".into()));
+        }
+        Ok(guard)
     }
 
     pub fn list(&self) -> Vec<AgentInfo> {
@@ -1151,10 +1187,7 @@ impl AgentIndex {
         id: &str,
         expected_cwd: Option<&std::path::Path>,
     ) -> dim_agent_runtime::Result<SessionUse> {
-        let activity = self
-            .activity
-            .take_hold()
-            .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
+        let activity = Arc::new(self.hold_session_use().await?);
         if let Some(reason) = self.unavailable_session(id) {
             return Err(AgentError::Storage(reason));
         }
@@ -1283,57 +1316,58 @@ impl AgentIndex {
             host,
             session,
             slot: slot.clone(),
-            activity: Arc::new(activity),
+            _activity: activity,
         })
     }
     async fn unload_idle(&self, marks: &mut HashMap<String, (Arc<SessionSlot>, u64)>) {
-        let Some(_activity) = self.activity.take_hold() else {
-            return;
-        };
-        let mut next = HashMap::new();
-        for host in self.hosts() {
-            for session in host.agent.sessions() {
-                if self.stopping.is_cancelled() {
-                    return;
-                }
-                let id = session.id();
-                let Some(slot) = self
-                    .directory
-                    .inner
-                    .lock()
-                    .expect("agent index")
-                    .sessions
-                    .get(id)
-                    .cloned()
-                else {
-                    continue;
-                };
-                let acquired = slot.acquired.load(Ordering::Acquire);
-                if slot.closed.load(Ordering::Acquire) || slot.uses.load(Ordering::Acquire) > 0 {
-                    continue;
-                }
-                if marks.get(id).is_some_and(|(_, marked)| *marked == acquired)
-                    && let Ok(_gate) = slot.gate.try_lock()
-                    && slot.acquired.load(Ordering::Acquire) == acquired
-                {
-                    match session.unload_if_idle().await {
-                        Ok(true) => {
-                            tracing::debug!(session_id = id, "Idle Session unloaded");
-                            self.directory.settle(id, None);
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(session_id = id, %error, "Idle Session unload failed");
-                            continue;
+        let _ = ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            let mut next = HashMap::new();
+            for host in self.hosts() {
+                for session in host.agent.sessions() {
+                    if self.stopping.is_cancelled() {
+                        return;
+                    }
+                    let id = session.id();
+                    let Some(slot) = self
+                        .directory
+                        .inner
+                        .lock()
+                        .expect("agent index")
+                        .sessions
+                        .get(id)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let acquired = slot.acquired.load(Ordering::Acquire);
+                    if slot.closed.load(Ordering::Acquire) || slot.uses.load(Ordering::Acquire) > 0
+                    {
+                        continue;
+                    }
+                    if marks.get(id).is_some_and(|(_, marked)| *marked == acquired)
+                        && let Ok(_gate) = slot.gate.try_lock()
+                        && slot.acquired.load(Ordering::Acquire) == acquired
+                    {
+                        match session.unload_if_idle().await {
+                            Ok(true) => {
+                                tracing::debug!(session_id = id, "Idle Session unloaded");
+                                self.directory.settle(id, None);
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(session_id = id, %error, "Idle Session unload failed");
+                                continue;
+                            }
                         }
                     }
+                    next.insert(id.to_owned(), (slot, acquired));
                 }
-                next.insert(id.to_owned(), (slot, acquired));
             }
-        }
-        *marks = next;
-        self.directory.inner.lock().expect("agent index").sweep();
+            *marks = next;
+            self.directory.inner.lock().expect("agent index").sweep();
+        })
+        .await;
     }
 
     pub(crate) async fn session_catalog(
@@ -2057,30 +2091,29 @@ impl AgentIndex {
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
     ) -> dim_agent_runtime::Result<Session> {
-        let _activity = self
-            .activity
-            .take_hold()
-            .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
-        let mut config = config;
-        config.exclude_codemode_below(version);
-        match self
-            .prepare_session(host, &config, version, leader, origin, worktree, launch)
-            .await
-        {
-            Some((id, options, ownership)) => {
-                let creation = host.agent.create_session(config, options);
-                self.admit(&id, &host.agent_id, version, creation, ownership)
-                    .await
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            let mut config = config;
+            config.exclude_codemode_below(version);
+            match self
+                .prepare_session(host, &config, version, leader, origin, worktree, launch)
+                .await
+            {
+                Some((id, options, ownership)) => {
+                    let creation = host.agent.create_session(config, options);
+                    self.admit(&id, &host.agent_id, version, creation, ownership)
+                        .await
+                }
+                None => match host.agent.create_session(config, Default::default()).await {
+                    Ok(session) => {
+                        self.insert_version(session.id(), &host.agent_id, version);
+                        Ok(session)
+                    }
+                    Err(error) => Err(error),
+                },
             }
-            None => {
-                let session = host
-                    .agent
-                    .create_session(config, Default::default())
-                    .await?;
-                self.insert_version(session.id(), &host.agent_id, version);
-                Ok(session)
-            }
-        }
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
     pub(crate) async fn admit(
         &self,
@@ -2090,28 +2123,28 @@ impl AgentIndex {
         creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
         ownership: Option<ProjectOwnership>,
     ) -> dim_agent_runtime::Result<Session> {
-        let _activity = self
-            .activity
-            .take_hold()
-            .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
-        let slot = self.slot(id);
-        let gate = slot.gate.lock().await;
-        let created = creation.await;
-        match &created {
-            Ok(session) => {
-                self.insert_version(id, agent_id, version);
-                if let Some(ownership) = ownership {
-                    tokio::spawn(ownership.when_closed(session.closed()));
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let created = creation.await;
+            match &created {
+                Ok(session) => {
+                    self.insert_version(id, agent_id, version);
+                    if let Some(ownership) = ownership {
+                        tokio::spawn(ownership.when_closed(session.closed()));
+                    }
+                }
+                Err(_) => {
+                    drop(gate);
+                    drop(slot);
+                    drop(ownership);
+                    self.directory.inner.lock().expect("agent index").sweep();
                 }
             }
-            Err(_) => {
-                drop(gate);
-                drop(slot);
-                drop(ownership);
-                self.directory.inner.lock().expect("agent index").sweep();
-            }
-        }
-        created
+            created
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
     pub(crate) async fn call(
         &self,
@@ -2159,20 +2192,20 @@ impl AgentIndex {
         route_call(&scope, request).await
     }
     pub(crate) async fn delete(&self, id: &str) -> dim_agent_runtime::Result<bool> {
-        let _activity = self
-            .activity
-            .take_hold()
-            .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
-        dim_agent_runtime::check_session_id(id)?;
-        let slot = self.slot(id);
-        let gate = slot.gate.lock().await;
-        let removed = self.remove_locked(id, &slot).await?;
-        let deleted = removed.deleted;
-        drop(gate);
-        drop(slot);
-        self.directory.inner.lock().expect("agent index").sweep();
-        self.announce(removed).await;
-        Ok(deleted)
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let removed = self.remove_locked(id, &slot).await?;
+            let deleted = removed.deleted;
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            self.announce(removed).await;
+            Ok(deleted)
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
 
     pub(crate) async fn delete_if_inactive(
@@ -2575,11 +2608,6 @@ impl AgentIndex {
         profile: AgentProfile,
         owner: Option<String>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
-        let activity = Arc::new(
-            self.activity
-                .take_hold()
-                .ok_or_else(|| AgentError::Reloading("process admission".into()))?,
-        );
         let (loader, root) = self
             .loader
             .get()
@@ -2592,40 +2620,66 @@ impl AgentIndex {
             profile,
             owner,
         };
-        let creating = activity.clone();
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
         let creating_loader = loader.clone();
-        let mut creation = tokio::spawn(async move {
-            let _activity = creating;
-            #[cfg(test)]
-            tests::creation_held(&spec.agent_id, &root).await;
-            creating_loader
-                .create_instance(&root, AGENT_GROUP)
-                .with(spec)
-                .await
+        let activity = self.activity.clone();
+        let admission_ctx = self.admission_ctx().clone();
+        let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (created_tx, created_rx) =
+            tokio::sync::oneshot::channel::<Result<Instance, AgentOpError>>();
+        let finish = CancellationToken::new();
+        let finish_wait = finish.clone();
+        let finish_guard = finish.drop_guard();
+        let creation_task = tokio::spawn(async move {
+            let _ = ProcessActivity::keep_typed(&activity, &admission_ctx, move || async move {
+                let _ = admitted_tx.send(());
+                #[cfg(test)]
+                tests::creation_held(&spec.agent_id, &root).await;
+                let created = creating_loader
+                    .create_instance(&root, AGENT_GROUP)
+                    .with(spec)
+                    .await
+                    .map_err(|error| AgentOpError::Build(AgentError::Build(error.to_string())));
+                match created {
+                    Ok(instance) => {
+                        if let Err(Ok(late)) = created_tx.send(Ok(instance)) {
+                            let _ = late.view.shutdown().await;
+                        } else {
+                            finish_wait.cancelled().await;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = created_tx.send(Err(error));
+                    }
+                }
+            })
+            .await;
         });
-        let instance = match tokio::time::timeout_at(deadline, &mut creation).await {
+        if admitted_rx.await.is_err() {
+            drop(finish_guard);
+            let _ = creation_task.await;
+            return Err(AgentError::Reloading("process admission".into()).into());
+        }
+        let instance = match tokio::time::timeout_at(deadline, created_rx).await {
             Ok(Ok(Ok(instance))) => instance,
             Ok(Ok(Err(error))) => {
                 self.forget(&agent_id);
-                return Err(AgentOpError::Build(AgentError::Build(error.to_string())));
+                drop(finish_guard);
+                let _ = creation_task.await;
+                return Err(error);
             }
-            Ok(Err(error)) => {
+            Ok(Err(_)) => {
                 self.forget(&agent_id);
+                drop(finish_guard);
+                let _ = creation_task.await;
                 return Err(AgentOpError::Build(AgentError::fault(
                     "agent creation",
-                    error.to_string(),
+                    "agent creation task ended before reporting an instance",
                 )));
             }
             Err(_) => {
                 self.forget(&agent_id);
-                tokio::spawn(async move {
-                    let _activity = activity;
-                    if let Ok(Ok(instance)) = creation.await {
-                        let _ = instance.view.shutdown().await;
-                    }
-                });
                 return Err(timed_out().into());
             }
         };
@@ -2650,6 +2704,8 @@ impl AgentIndex {
             Err(error) => {
                 self.forget(&agent_id);
                 let _ = view.shutdown().await;
+                drop(finish_guard);
+                let _ = creation_task.await;
                 return Err(error.into());
             }
         };
@@ -2667,6 +2723,8 @@ impl AgentIndex {
                 .expect("agent index")
                 .instances
                 .remove(&agent_id);
+            drop(finish_guard);
+            let _ = creation_task.await;
             return Err(AgentOpError::Build(
                 AgentError::aggregate(
                     std::iter::once(error)
@@ -2689,6 +2747,8 @@ impl AgentIndex {
                     view,
                 },
             );
+        drop(finish_guard);
+        let _ = creation_task.await;
         Ok(host)
     }
     pub(crate) fn forget(&self, agent_id: &str) {

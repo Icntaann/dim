@@ -690,7 +690,8 @@ impl DynPlugin for HooksSettingsPlugin {
                 refused: Arc::default(),
                 reader: reader.clone(),
             }))?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "hooks",
                 ["hooks.catalog", "hooks.save", "hooks.set_enabled"]
