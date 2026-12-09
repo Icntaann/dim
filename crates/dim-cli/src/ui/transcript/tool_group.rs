@@ -494,11 +494,14 @@ fn project(
         }
     }
     let mut collapsed_header = expanded_header;
+    let titled_commands = roots
+        .iter()
+        .any(|item| matches!(item, Item::Command { call, .. } if call.title().is_some()));
     if title.is_some() {
         if let Some((program, _)) = programs.first() {
             collapsed_header.push(span(format!(" · {program}"), Tone::Muted));
         }
-    } else if !programs.is_empty() {
+    } else if !titled_commands && !programs.is_empty() {
         let names = programs
             .into_iter()
             .map(|(name, count)| {
@@ -1004,6 +1007,13 @@ fn explore_command(
 
 fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
     if let [section] = sections {
+        if *section == Section::Command && items.len() > 1 {
+            let mut spans = phrase(PhraseKey::Command, items);
+            if let Some(titles) = command_title_spans(items) {
+                spans.extend(titles);
+            }
+            return spans;
+        }
         return match section {
             Section::Explore => explore_header(items),
             _ => phrase(phrase_key(items[0]), items),
@@ -1027,8 +1037,46 @@ fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
             .filter(|item| phrase_key(item) == key)
             .collect();
         spans.extend(phrase(key, &members));
+        if key == PhraseKey::Command
+            && let Some(titles) = command_title_spans(&members)
+        {
+            spans.extend(titles);
+        }
     }
     spans
+}
+
+fn command_title_spans(members: &[&Item<'_>]) -> Option<Vec<Span>> {
+    let mut slots = Vec::new();
+    let mut titled = false;
+    for item in members {
+        let Item::Command { call, command } = item else {
+            return None;
+        };
+        match call.title() {
+            Some(title) => {
+                titled = true;
+                slots.push((title, Tone::Text));
+            }
+            None => {
+                let fallback = command_program(command)
+                    .unwrap_or_else(|| first_line(Some(&normalize(command))));
+                slots.push((fallback, Tone::Muted));
+            }
+        }
+    }
+    if !titled {
+        return None;
+    }
+    let mut spans = vec![span(" (", Tone::Muted)];
+    for (index, (text, tone)) in slots.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(span(" · ", Tone::Muted));
+        }
+        spans.push(span(text, tone));
+    }
+    spans.push(span(")", Tone::Muted));
+    Some(spans)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
