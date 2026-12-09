@@ -1,6 +1,6 @@
-mod auxiliary;
 mod drivers;
 mod editing;
+mod face;
 mod legacy;
 pub(crate) mod management;
 mod models;
@@ -18,6 +18,10 @@ pub(crate) mod scoped_routes;
 mod secrets;
 mod startup;
 mod view;
+use crate::protocol::optional_non_null;
+pub use dim_agent_capabilities::provider_service::{
+    AutoCompactWindow, AutoCompactWindowElevation, StartupConnectionInput, StartupInput,
+};
 pub use dim_agent_types::ModelPreferences;
 pub use editing::{
     ConnectionInput, CreateProvider, ManagementUpdateSummary, ProbeProvider, ProbeResult,
@@ -31,7 +35,7 @@ pub use legacy::{
 pub use models::{ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply};
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
-pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
+pub use startup::StartupSelection;
 pub use view::{
     ManagementInfo, ManagementModelPage, ManagementPage, ManagementPageRequest, ManagementProvider,
     ManagementView, ModelsListed,
@@ -413,14 +417,6 @@ pub enum StaticAuth {
     CustomHeader { header_name: String },
     Anonymous,
     AwsBedrock,
-}
-
-fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Deserialize)]
@@ -1550,10 +1546,12 @@ type AdoptionWaiter = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 pub struct ProviderService {
     db: Arc<SqliteStorage>,
     sessions: Option<Arc<crate::storage::SessionStore>>,
+    index: Option<Arc<crate::agents::AgentIndex>>,
     oauth: Arc<ManagedProviders>,
     codex: Arc<OpenAICodexOAuthService>,
     grok: Arc<GrokOAuthService>,
     secret_host: Option<Arc<ProviderSecretHost>>,
+    host: Arc<ModelHost>,
     bundled: Arc<BundledCatalog>,
     client: OnceCell<Client>,
     stop: CancellationToken,
@@ -1561,6 +1559,10 @@ pub struct ProviderService {
     admission: Mutex<()>,
     adoptions: Mutex<HashMap<AdoptionKey, AdoptionWaiter>>,
     startup: Mutex<startup::StartupBindings>,
+    #[cfg(feature = "testing")]
+    before_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
+    #[cfg(feature = "testing")]
+    after_retain_hold: Mutex<Option<Arc<testing::StartupRetainHold>>>,
 }
 fn failure(error: impl std::fmt::Display) -> HostError {
     HostError::failed(error.to_string())
@@ -3658,42 +3660,6 @@ impl ResolveModelConnection for ProductResolver {
         })
     }
 }
-impl ProductResolver {
-    pub(crate) fn resolve(
-        &self,
-        request: ModelSelectionRequest,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, ModelSelection> {
-        let owner = self.0.clone();
-        Box::pin(async move {
-            owner
-                .configuration_at_defaults(
-                    request.explicit,
-                    request.cwd.as_deref().map(Path::new),
-                    request.reasoning_effort,
-                    &cancel,
-                )
-                .await
-        })
-    }
-
-    pub(crate) fn selectable(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<ModelCapabilitySnapshot>> {
-        let owner = self.0.clone();
-        Box::pin(async move { owner.selectable_models(&cancel).await })
-    }
-
-    pub(crate) fn selectable_for_modality(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'static, Vec<ModalityModelSnapshot>> {
-        let owner = self.0.clone();
-        Box::pin(async move { owner.selectable_modality_models(&cancel).await })
-    }
-}
-
 impl ResolveModalityConnection for ProductResolver {
     fn resolve_for_modality(
         &self,
@@ -3983,10 +3949,12 @@ impl DynPlugin for ProviderPlugin {
                 Arc::new(ProviderService {
                     db,
                     sessions,
+                    index: index.clone(),
                     oauth,
                     codex,
                     grok,
                     secret_host,
+                    host: host.clone(),
                     bundled: Arc::new(BundledCatalog::load().map_err(|error| {
                         rutis::Error::from(ErrorKind::PluginFailed(error.into()))
                     })?),
@@ -3996,6 +3964,10 @@ impl DynPlugin for ProviderPlugin {
                     admission: Mutex::new(()),
                     adoptions: Mutex::new(HashMap::new()),
                     startup: Mutex::new(startup::StartupBindings::default()),
+                    #[cfg(feature = "testing")]
+                    before_retain_hold: Mutex::new(None),
+                    #[cfg(feature = "testing")]
+                    after_retain_hold: Mutex::new(None),
                 });
             let owner = service.clone();
             ctx.effect(move || async move {
@@ -4055,28 +4027,11 @@ impl DynPlugin for ProviderPlugin {
             })?;
             let resolver = Arc::new(ProductResolver(service.clone()));
             ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
-            let selection = resolver.clone();
-            dim_agent_capabilities::host::provide_model_selection(
-                ctx,
-                &ModelSelectionHost::new(Arc::new(move |request, cancel| {
-                    selection.resolve(request, cancel)
-                })),
-            )?;
-            ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-            let selectable = resolver.clone();
-            let modalities = resolver;
-            dim_agent_capabilities::host::provide_selectable_models(
-                ctx,
-                &SelectableModelsHost::new(
-                    Arc::new(move |cancel| selectable.selectable(cancel)),
-                    Arc::new(move |cancel| modalities.selectable_for_modality(cancel)),
-                ),
-            )?;
-            let auxiliary = Arc::new(auxiliary::AuxiliaryModel {
-                owner: service.clone(),
-                host,
-            });
-            dim_agent_capabilities::auxiliary_model::provide(ctx, auxiliary)?;
+            ctx.provide(ModalityConnectionHost(resolver))?;
+            let face = dim_agent_capabilities::provider_service::ProviderService::new(Arc::new(
+                face::Face(service.clone()),
+            ));
+            ctx.provide(face)?;
             management::provide(ctx, &methods, service.clone())?;
             ctx.provide_as::<ProviderService>(service)?;
             Ok(Effect::Done)
@@ -4129,6 +4084,33 @@ pub(crate) fn declared_reasoning_effort(
 #[cfg(feature = "testing")]
 pub mod testing {
     use super::*;
+
+    #[derive(Default)]
+    pub struct StartupRetainHold {
+        pub entered: tokio::sync::Notify,
+        pub release: tokio::sync::Notify,
+    }
+
+    pub fn hold_before_startup_retain(provider: &ProviderService) -> Arc<StartupRetainHold> {
+        let hold = Arc::new(StartupRetainHold::default());
+        *provider.before_retain_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub fn hold_after_startup_retain(provider: &ProviderService) -> Arc<StartupRetainHold> {
+        let hold = Arc::new(StartupRetainHold::default());
+        *provider.after_retain_hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub fn startup_binding_counts(provider: &ProviderService) -> (usize, usize) {
+        let bindings = provider.startup.lock().unwrap();
+        (bindings.connections.len(), bindings.owner_count())
+    }
+
+    pub fn cancel_provider_stop(provider: &ProviderService) {
+        provider.stop.cancel();
+    }
 
     pub fn catalog_client_initialized(provider: &ProviderService) -> bool {
         provider.client.get().is_some()

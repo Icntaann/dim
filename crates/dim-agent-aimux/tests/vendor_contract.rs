@@ -1,13 +1,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aimux_core::error::AiMuxError;
-use aimux_core::language_model::LanguageModel;
-use aimux_core::language_model_message::{FilePart, LanguageModelMessage, UserPart};
-use aimux_core::options::CallOptions;
-use aimux_core::shared::{FileBytes, FileData};
-use aimux_core::stream_part::StreamPart;
-use aimux_core::types::FinishReasonUnified;
+use aimux_provider::error::AiMuxError;
+use aimux_provider::language_model::LanguageModel;
+use aimux_provider::language_model_message::{FilePart, LanguageModelMessage, UserPart};
+use aimux_provider::options::CallOptions;
+use aimux_provider::shared::{FileBytes, FileData};
+use aimux_provider::stream_part::StreamPart;
+use aimux_provider::types::FinishReasonUnified;
 use aimux_provider_utils::Resolvable;
 use aimux_providers::bedrock::event_stream_decoder::encode_message;
 use aimux_providers::openai_compatible::{
@@ -123,7 +123,7 @@ fn chat_model(base: &str, name: &str) -> impl LanguageModel {
     .chat("gpt-4o")
 }
 
-fn finish_usage(parts: &[Outcome]) -> Option<aimux_core::types::Usage> {
+fn finish_usage(parts: &[Outcome]) -> Option<aimux_provider::types::Usage> {
     parts.iter().rev().find_map(|part| match part {
         Ok(StreamPart::Finish { usage, .. }) => Some(usage.clone()),
         _ => None,

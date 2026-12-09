@@ -82,33 +82,51 @@ export interface ManagedWorktrees {
   remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
 }
 export interface ModelId { providerId: string; modelId: string }
-export interface AuxiliaryRequest {
-  system?: string | null;
-  /** Serialized dim-agent-types Message values, validated by Provider. */
-  messages: JsonObject[];
-  maxOutputTokens?: number | null;
+export interface ProviderUsage {
+  promptTokens: number; completionTokens: number; totalTokens: number;
+  cacheReadTokens?: number; cacheWriteTokens?: number;
+  /** The part of `completionTokens` spent thinking, already inside it and
+   * in `totalTokens`. It is the count the protocol adapter gives: absent
+   * when the adapter gives none, and zero when Gemini or a Responses adapter
+   * reads a missing field as zero, as it does for the cached count. */
+  reasoningTokens?: number;
+  cost?: number; currency?: string;
 }
-export interface AuxiliaryReply {
-  text: string;
-  stopReason: 'end_turn' | 'max_tokens' | 'stop_sequence';
-  usage?: {
-    promptTokens: number; completionTokens: number; totalTokens: number;
-    cacheReadTokens?: number; cacheWriteTokens?: number;
-    /** The part of `completionTokens` spent thinking, already inside it and
-     * in `totalTokens`. It is the count the protocol adapter gives: absent
-     * when the adapter gives none, and zero when Gemini or a Responses adapter
-     * reads a missing field as zero, as it does for the cached count. */
-    reasoningTokens?: number;
-    cost?: number; currency?: string;
+export interface ProviderInvokeRequest {
+  request: {
+    providerId: string;
+    modelId: string;
+    system?: string | JsonObject | null;
+    messages: JsonObject[];
+    config?: JsonObject | null;
+    [key: string]: unknown;
   };
+  mode: 'once' | 'dialogue';
 }
-export interface AuxiliaryError extends Error {
-  code: 'invalid_request' | 'model_unavailable' | 'failed' | 'cancelled';
+export interface ProviderInvokeReply {
+  text: string;
+  stopReason: 'end_turn' | 'tool_use' | 'stop_sequence' | 'max_tokens';
+  usage?: ProviderUsage | null;
 }
-/** Provider-owned process service; credentials and request lifetime stay with Provider. */
-export interface AuxiliaryModel {
-  /** Resolving or rejecting cancelled cancels and joins the original model call. */
-  complete(call: { model: ModelId; request: AuxiliaryRequest }, cancelled?: () => Promise<void>): Promise<AuxiliaryReply>;
+/** The model owner's process service; credentials and request lifetime stay with it. */
+export interface ProviderService {
+  /** The model a request resolves to, with the model's declared defaults. */
+  resolve(request: { explicit?: ModelId | null; cwd?: string | null; reasoningEffort?: string | null }): Promise<JsonObject>;
+  /** Applies a per-field preference patch to an adopted configuration. */
+  preferences(request: { current: JsonObject; update: JsonObject }): Promise<JsonObject>;
+  /** One snapshot of the candidates, the default target and the modality candidates. */
+  selectable(request: Record<string, never>): Promise<JsonObject>;
+  /** Resolving or rejecting `cancelled` cancels and joins the original call. */
+  invoke(request: ProviderInvokeRequest, cancelled: () => void | Promise<void>): Promise<ProviderInvokeReply>;
+  /** Prepares a startup model, invokes `adopt` outside the owner's lock and retains any startup connection in one operation. */
+  adoptStartup(
+    request: JsonObject,
+    adopt: (model: JsonObject) => { sessionId: string; generation?: string | null } | Promise<{ sessionId: string; generation?: string | null }>,
+  ): Promise<{ model: JsonObject; autoCompactWindowElevation?: JsonObject | null; adopted: { sessionId: string; generation?: string | null } }>;
+  /** Keeps a startup connection for a Session generation that inherited `model`. */
+  retainStartup(request: { sessionId: string; generation?: string | null; model: JsonObject }): Promise<void>;
+  mediaRoute(request: JsonObject): Promise<JsonObject>;
+  credential(request: JsonObject): Promise<JsonObject>;
 }
 
 export type ModalityTargetReply =
@@ -116,11 +134,14 @@ export type ModalityTargetReply =
   { status: 'unavailable'; reasons: { dimension: string; detail: string }[] };
 export interface ModalityTargetError extends Error {
   code: 'invalid_params' | 'modality_unknown_operation' | 'modality_failed' |
-    'operation_interrupted' | 'service_reloading';
+    'operation_interrupted' | 'service_reloading' | 'bad-argument' | 'bad-value';
 }
 /** Process service `modalityTargets`; current operation selection, without credentials or execution. */
 export interface ModalityTargets {
-  resolve(request: { category: string; operation: string; model?: ModelId | null }): Promise<ModalityTargetReply>;
+  resolve(
+    request: { category: string; operation: string; model?: ModelId | null },
+    cancelled: () => void | Promise<void>,
+  ): Promise<ModalityTargetReply>;
 }
 
 /** Why an operation is unavailable, by dimension: `build`, `configuration` or `adapter`. */
@@ -332,6 +353,12 @@ export type {
   PromptSuggestionSettingsError, PromptSuggestionSettingsErrorThrown,
   PermissionRules, PermissionRulesReply, PermissionRulesError, PermissionRulesErrorThrown,
   CommandRule, CommandMatch, CommandRuleDecision,
+  SkillsCatalog, SkillRoot, PluginRoot, SkillsBranch, SkillSummary,
+  SkillsFaceError, SkillsFaceErrorThrown,
+  HooksService, RegisterHooksPlugin, HooksPluginRequest, HookRefusal, HookSourcesRequest,
+  HookSourcesSnapshot, HooksFaceError, HooksFaceErrorThrown,
+  McpService, RegisterMcpPlugin, McpPluginRequest, McpFaceError, McpFaceErrorThrown,
+  McpErrorThrown,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
@@ -698,12 +725,31 @@ export interface SessionFiles {
 }
 export interface StoredSessionFile { fileId: string; path: string; bytes: number }
 
-/** Process data face owned by the managed provider; credentials remain with the owner. */
-export interface ManagedSearch {
-  /** Rejects with unavailable or search_failed; abandoning the call cancels the request. */
-  search(request: { query: string; count: number }): Promise<{
+export type AccountTitleReply =
+  { kind: 'generated'; title: string } |
+  { kind: 'unavailable'; reason: 'unsupported_provider' | 'account_unavailable' | 'disabled' | 'not_entitled' | 'quota_exhausted' | 'service_reloading' } |
+  { kind: 'failed' } |
+  { kind: 'cancelled' };
+/** A route's credential value and generation; rejection names `generation`. */
+export interface AccountCredential {
+  generation: string;
+  protocol: string; baseUrl: string; headers: Record<string, string>; bearer: string;
+  account: JsonObject;
+}
+/** The Dim account owner's process data face; credentials remain with the owner. */
+export interface DimAccount {
+  availability(): Promise<{ available: boolean }>;
+  /** Resolves on the owner's next availability change. */
+  subscribe(cancelled: () => void | Promise<void>): Promise<{ available: boolean }>;
+  catalog(cancelled: () => void | Promise<void>): Promise<{ account: JsonObject; models: JsonObject[] }>;
+  credential(request: { providerId: string; modelId: string }, cancelled: () => void | Promise<void>): Promise<AccountCredential>;
+  /** A stale generation is a no-op, so it never signs out its successor. */
+  rejected(request: { generation: string }, cancelled: () => void | Promise<void>): Promise<void>;
+  /** Rejects with unavailable, search_failed, cancelled or reloading; abandoning the call cancels the request. */
+  search(request: { query: string; count: number }, cancelled: () => void | Promise<void>): Promise<{
     results: { title: string; url: string; snippet: string; publishedAt?: string }[]
-  }>
+  }>;
+  title(request: { providerId: string; text: string }, cancelled: () => void | Promise<void>): Promise<AccountTitleReply>;
 }
 
 export interface WorktreeDirectory { repository: string; root: string }
@@ -801,13 +847,6 @@ export type TimelineStore = import('./branch-services.js').TimelineStoreFace;
 
 export type FsEntryName = string | { Unix: number[] } | { Windows: number[] };
 
-/** One enabled Skill in the current Session view. */
-export type SkillSummary = { id: string; name: string; description: string; userInvocable: boolean };
-/** Branch service backed by its Session Skills owner. */
-export interface SkillsBranch {
-  list(request: Record<string, never>): SkillSummary[];
-}
-
 export type ApprovalDestination = {
   branchId: string;
   delegationId: string;
@@ -820,34 +859,19 @@ export interface CollaborationSession {
   approvalDestination(request: { memberSessionId: string }): ApprovalDestination | null;
 }
 
-/** Process MCP owner operations for PluginManager content; credentials and connections stay private. */
-export interface McpService {
-  register(request: { plugin: string; dir: string; document: JsonValue }): Promise<null>;
-  withdraw(request: { plugin: string }): Promise<null>;
-  plugins(request: Record<string, never>): Promise<string[]>;
-  refusal(request: { plugin: string }): [string, string | null] | null;
-}
-
 export type SkillIssue =
   | { kind: 'invalidManifest'; path: string; reason: string }
   | { kind: 'unreadable'; path: string; reason: string }
   | { kind: 'rootUnreadable'; root: string; reason: string }
   | { kind: 'scanLimitReached'; root: string };
-/** Process Skills owner operations for plugin content; discovery state stays private. */
-export interface SkillsCatalog {
-  register(request: { plugin: string; root: string }): Promise<SkillIssue[]>;
-  withdraw(request: { plugin: string }): Promise<null>;
-  plugins(request: Record<string, never>): Promise<string[]>;
-  issues(request: { plugin: string }): Promise<SkillIssue[]>;
-}
 
-/** Hooks-owned plugin content registration; see Hooks A.2. */
-export interface HooksService {
-  register(request: { plugin: string; dir: string; document: JsonValue }): Promise<null>;
-  withdraw(request: { plugin: string }): Promise<null>;
-  plugins(request: Record<string, never>): Promise<string[]>;
-  refusal(request: { plugin: string }): [error: string, reason: string | null] | null;
-}
+export type HookSourceSnapshot = {
+  id: string;
+  path: FsEntryName | null;
+  enabled: boolean;
+  state: 'ok' | 'missing' | { invalid: string };
+  document: BridgeJsonValue | null;
+};
 
 /** The ToolRegistry owner's read-only source status view. */
 export interface ToolSourceRejection { version: string; reason: string }

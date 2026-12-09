@@ -1,5 +1,5 @@
 use super::{
-    McpConnection, McpError, McpServerEntry, McpService, McpSource,
+    McpConnection, McpError, McpServerEntry, McpSource,
     server::{APP_MEDIA_TYPE, McpServerError, McpServerState, McpTool, ToolScope, ViewFailure},
 };
 use dim_agent_capabilities::{
@@ -18,7 +18,7 @@ use dim_agent_types::{
     ToolSource,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
-use rutis::{Ctx, Error};
+use rutis::{Ctx, Error, Event};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -84,6 +84,22 @@ pub struct McpSessionState {
     pub servers: BTreeMap<String, McpSourceState>,
     pub catalog_error: Option<String>,
     pub closed: bool,
+}
+
+pub fn state_changes(session_id: &str) -> String {
+    format!("mcp/session/{session_id}")
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpStateChanged {
+    channel: String,
+}
+impl Event for McpStateChanged {
+    const NAME: &'static str = "mcp.state_changed";
+    type Value = ();
+    fn name(&self) -> &str {
+        &self.channel
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -184,16 +200,27 @@ impl McpSession {
     pub fn state(&self) -> McpSessionState {
         self.state.get()
     }
-    #[service(skip)]
-    pub fn subscribe(&self) -> watch::Receiver<McpSessionState> {
-        self.state.subscribe()
-    }
     pub fn refresh(&self) -> Result<(), McpError> {
         if self.stopped.is_cancelled() {
             return Err(McpError::Closed);
         }
         self.refresh.send_replace(());
         Ok(())
+    }
+    fn update_state(&self, update: impl FnOnce(&mut McpSessionState)) {
+        self.state.update(update);
+        self.state_changed();
+    }
+    fn set_state(&self, state: McpSessionState) {
+        self.state.set(state);
+        self.state_changed();
+    }
+    fn state_changed(&self) {
+        if let Err(error) = self.ctx.emit(McpStateChanged {
+            channel: state_changes(&self.session_id),
+        }) {
+            tracing::warn!(%error, "failed to publish mcp.state_changed");
+        }
     }
     fn publish(
         &self,
@@ -225,7 +252,7 @@ impl McpSession {
                 entries.remove(id);
             }
         }
-        self.state.update(|state| {
+        self.update_state(|state| {
             state.servers.insert(id.to_owned(), status);
         });
         drop(names);
@@ -235,7 +262,7 @@ impl McpSession {
     fn remove(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap();
         entries.remove(id);
-        self.state.update(|state| {
+        self.update_state(|state| {
             state.servers.remove(id);
         });
         drop(entries);
@@ -383,7 +410,7 @@ pub struct McpSessionPlugin {
     identity: Key<dim_agent_runtime::SessionScope>,
     session: InstanceId,
     mcp: Key<McpSession>,
-    directory: Key<McpService>,
+    directory: Key<super::McpOperations>,
     config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
@@ -396,7 +423,7 @@ impl McpSessionPlugin {
             identity: names.key()?,
             session: names.instance(SESSION_GROUP)?,
             mcp: names.key()?,
-            directory: super::owner_key(),
+            directory: super::management_key(),
             config: names.key()?,
             loader: names.key()?,
             lifecycle: names.key()?,
@@ -432,14 +459,9 @@ impl DynPlugin for McpSessionPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
-            let project = directory
-                .settings
-                .authorized_projects()
-                .into_iter()
-                .find(|project| Path::new(&project.cwd) == Path::new(&config.cwd))
-                .map(|project| project.root);
+            let project = directory.project_root(Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
-            let applied = directory.publication.applied();
+            let applied = directory.applied();
             let stopped = ctx.cancellation_token();
             let owner = Arc::new(McpSession {
                 files: ctx.get_at(&self.files),
@@ -462,13 +484,13 @@ impl DynPlugin for McpSessionPlugin {
             let tasks = TaskTracker::new();
             let cleanup = owner.clone();
             let drain = tasks.clone();
-            let publication = directory.publication.clone();
+            let publication = directory.clone();
             ctx.effect(move || async move {
                 drain.close();
                 drain.wait().await;
                 cleanup.entries.lock().unwrap().clear();
                 cleanup.names.lock().unwrap().clear();
-                cleanup.state.set(McpSessionState {
+                cleanup.set_state(McpSessionState {
                     closed: true,
                     ..Default::default()
                 });
@@ -519,7 +541,7 @@ impl Lease {
 }
 
 fn start_discovery(
-    directory: &Arc<McpService>,
+    directory: &Arc<super::McpOperations>,
     owner: &Arc<McpSession>,
     project: Option<usize>,
     id: &str,
@@ -527,7 +549,7 @@ fn start_discovery(
     lease: &Arc<Lease>,
     tasks: &TaskTracker,
 ) {
-    owner.state.update(|state| {
+    owner.update_state(|state| {
         state
             .servers
             .insert(id.to_owned(), McpSourceState::Connecting);
@@ -543,7 +565,7 @@ fn start_discovery(
 }
 
 async fn reconcile(
-    directory: Arc<McpService>,
+    directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
     project: Option<usize>,
     session: &SessionLifecycle,
@@ -565,7 +587,7 @@ async fn reconcile(
         };
         match catalog {
             Ok(catalog) => {
-                owner.state.update(|state| state.catalog_error = None);
+                owner.update_state(|state| state.catalog_error = None);
                 let entries = catalog.servers;
                 active.retain(|id, active| {
                     let keep = !active.cancel.is_cancelled()
@@ -620,9 +642,7 @@ async fn reconcile(
                 }
             }
             Err(error) => {
-                owner
-                    .state
-                    .update(|state| state.catalog_error = Some(error.to_string()));
+                owner.update_state(|state| state.catalog_error = Some(error.to_string()));
             }
         }
         force = tokio::select! {
@@ -640,7 +660,7 @@ async fn reconcile(
 }
 
 async fn discover(
-    directory: Arc<McpService>,
+    directory: Arc<super::McpOperations>,
     owner: Arc<McpSession>,
     project: Option<usize>,
     id: String,

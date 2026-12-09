@@ -725,8 +725,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Empty draft: {keys} steer first queued" => {
             "Draf kosong: {keys} mengirim antrean pertama ke proses yang sedang berjalan"
         }
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O/Ctrl+P perintah · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
+        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+O perintah · Esc interupsi, pesan antrean kembali · Shift+← edit antrean terakhir"
         }
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter hentikan dan kirim sekarang: draf dan semua pesan tertahan sebagai satu pesan"

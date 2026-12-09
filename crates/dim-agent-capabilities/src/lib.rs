@@ -38,6 +38,7 @@ pub mod prompt_settings;
 pub mod prompt_sources;
 pub mod prompt_state;
 pub mod prompt_suggestion;
+pub mod provider_service;
 pub mod recall;
 pub mod session_broadcast;
 pub mod session_grants;
@@ -130,6 +131,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<permission::Permission>(catalog, branch);
     register::<approval::Approval>(catalog, branch);
     catalog.register_shared_instance("approval", BRANCH_GROUP);
+    register::<skills::SkillsBranch>(catalog, branch);
     catalog.register_shared_instance("skillsBranch", BRANCH_GROUP);
     register::<prompt_sources::PromptSourcesBranch>(catalog, branch);
     register::<workspace_tools::background::BackgroundExec>(catalog, branch);
@@ -146,11 +148,13 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared("fsHost");
     register::<host::ModelHost>(catalog, None);
     register::<host::ProviderConnectionResolver>(catalog, None);
-    catalog.register_shared(name_of::<host::ModelSelectionHost>());
+    register::<provider_service::ProviderService>(catalog, None);
+    catalog.register_shared("providerService");
     catalog.register_shared(name_of::<host::CredentialVariablesHost>());
     catalog.register_shared("sessionFiles");
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skill_settings::SkillSettingsHost>(catalog, None);
+    register::<skills::SkillsCatalog>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::SessionClientsHost>());
     catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());
     catalog.register_shared("skillsCatalog");
@@ -168,6 +172,7 @@ impl PublicService for timeline_tree::TimelineTree {}
 impl PublicService for prompt_sources::PromptSourcesBranch {}
 impl PublicService for wait::Wait {}
 impl PublicService for skills::SkillsBranch {}
+impl PublicService for skills::SkillsCatalog {}
 impl PublicService for prompt::Prompt {}
 impl PublicService for tool_registry::ToolSourcesView {}
 impl PublicService for methods::SessionMethods {}

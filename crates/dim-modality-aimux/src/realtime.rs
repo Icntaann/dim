@@ -1,6 +1,6 @@
 use crate::Secrets;
-use aimux_core::AbortSignal;
-use aimux_core::options::TimeoutConfiguration;
+use aimux_provider::AbortSignal;
+use aimux_provider::options::TimeoutConfiguration;
 use aimux_provider_utils::fetch::ProxyConfig;
 use aimux_provider_utils::ws::{
     TungsteniteConnector, WebSocketRequest, WsConnection, WsConnector, WsMessage, peer_close,
@@ -272,7 +272,7 @@ async fn serve(task: Task, mut socket: WsConnection, mut queue: mpsc::Receiver<O
 enum Step {
     Closed,
     Command(Outbound),
-    Read(Option<Result<WsMessage, aimux_core::AiMuxError>>),
+    Read(Option<Result<WsMessage, aimux_provider::AiMuxError>>),
 }
 
 async fn write(
@@ -280,7 +280,7 @@ async fn write(
     frame: RealtimeFrame,
     secrets: &Secrets,
 ) -> Result<(), AdapterError> {
-    let failed = |error: aimux_core::AiMuxError| {
+    let failed = |error: aimux_provider::AiMuxError| {
         AdapterError::provider_error(
             secrets.redact(&format!("The realtime frame was not sent: {error}")),
         )
@@ -352,8 +352,8 @@ fn connector(http: &HttpModelConnection) -> Option<Arc<dyn WsConnector>> {
     })
 }
 
-fn connect_error(secrets: &Secrets, error: &aimux_core::AiMuxError) -> AdapterError {
-    if let aimux_core::AiMuxError::ApiCall(call) = error
+fn connect_error(secrets: &Secrets, error: &aimux_provider::AiMuxError) -> AdapterError {
+    if let aimux_provider::AiMuxError::ApiCall(call) = error
         && let Some(status) = call.status_code
     {
         return AdapterError::provider_error(format!(

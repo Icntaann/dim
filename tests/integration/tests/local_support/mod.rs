@@ -19,7 +19,7 @@ use dim_agent_capabilities::{
     prompt_settings::PromptSettings,
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
-    skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
+    skills::{self, MemorySkillSettings, SkillsCatalogPlugin, SkillsManagement},
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -601,9 +601,9 @@ pub struct Env {
     pub settings: Arc<dyn SkillSettings>,
 }
 impl Env {
-    pub fn catalog(&self) -> Arc<SkillsCatalog> {
+    pub fn catalog(&self) -> Arc<SkillsManagement> {
         self.root
-            .get_at(&dim_agent_capabilities::skills::owner_key())
+            .get_at(&dim_agent_capabilities::skills::management_key())
             .unwrap()
     }
     pub async fn session(&self, cwd: &Path, system_prompt: &str) -> Result<Session> {
@@ -733,9 +733,6 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
     if options.missing_settings_hosts {
         dim_agent_runtime::names::register::<PromptSettings>(builder.catalog_mut(), None);
     }
-    if let Some(prompt_settings) = &options.prompt_settings {
-        builder.process_value(prompt_settings.clone());
-    }
     builder
         .session_value(Arc::new(HistoryRenderer::default()))
         .process_value(Arc::new(ModelHost(model.clone())))
@@ -786,12 +783,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             builder.require_part(part);
         }
     } else if let Some(instructions) = options.instructions {
-        skills::install_with_config(
-            &mut builder,
-            skills::SkillsConfig {
-                instructions: Some(instructions),
-            },
-        );
+        skills::install_with_config(&mut builder, skills::SkillsConfig::new(Some(instructions)));
     } else {
         skills::install(&mut builder);
     }
@@ -837,9 +829,13 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
     builder.plugin(|names| Ok(Box::new(SkillsCatalogPlugin::new(names)?)));
     let clients = options.clients.clone();
     let execution = options.execution.clone();
+    let prompt_settings = options.prompt_settings.clone();
     let agent = MinimalHost::start_with(&builder, move |root, _| {
         root.provide_as::<HostPlatform>(Arc::new(host))?;
         root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(settings)))?;
+        if let Some(prompt_settings) = prompt_settings {
+            root.provide_as::<PromptSettings>(prompt_settings)?;
+        }
         if let Some(clients) = clients {
             root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(clients)))?;
         }

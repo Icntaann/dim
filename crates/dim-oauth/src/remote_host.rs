@@ -182,7 +182,7 @@ async fn operation(
                 .map_err(|_| "The account service is unavailable.")?;
             if res.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
                 grant = store
-                    .resolve(Some(&grant))
+                    .resolve(Some(&grant.reference()))
                     .await
                     .map_err(|err| format!("Dim account: {err:?}"))?;
                 continue;

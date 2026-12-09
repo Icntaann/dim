@@ -853,8 +853,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "运行中有草稿：Enter {default} · Ctrl+S {alternate}"
         }
         "Empty draft: {keys} steer first queued" => "草稿为空时按 {keys} steer 第一条排队消息",
-        "Ctrl+O or Ctrl+P commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
-            "Ctrl+O 或 Ctrl+P 命令 · Esc 中断，排队消息回到输入框 · Shift+← 编辑最后一条排队消息"
+        "Ctrl+O commands · Esc interrupt, queued messages return · Shift+← edit last queued" => {
+            "Ctrl+O 命令 · Esc 中断，排队消息回到输入框 · Shift+← 编辑最后一条排队消息"
         }
         "Ctrl+Enter interrupt and send now: the draft and every held message, as one message" => {
             "Ctrl+Enter 中断并立即发送：草稿与所有暂存消息合成一条发出"

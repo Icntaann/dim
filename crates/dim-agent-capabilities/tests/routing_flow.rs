@@ -559,17 +559,24 @@ async fn routing_resolves_only_data_faces_of_the_scope_it_reaches() {
             "{service} is a lifecycle service"
         );
     }
-    assert_eq!(
-        scope
-            .line_call(LineCall::new("main", "permission", "check", vec![]))
-            .await
-            .unwrap_err(),
-        RouteError::MethodNotRoutable {
-            service: "permission".into(),
-            method: "check".into()
-        },
-        "an operation that needs a caller-side cancellation is not routed"
-    );
+    for (service, method) in [
+        ("approval", "admit"),
+        ("permission", "admitDecision"),
+        ("permission", "advise"),
+        ("permission", "decide"),
+    ] {
+        assert_eq!(
+            scope
+                .line_call(LineCall::new("main", service, method, vec![]))
+                .await
+                .unwrap_err(),
+            RouteError::MethodNotRoutable {
+                service: service.into(),
+                method: method.into(),
+            },
+            "{service}.{method} is a lifecycle-bound branch operation and not routed"
+        );
+    }
     for method in ["execute", "resolveWrite"] {
         assert_eq!(
             scope

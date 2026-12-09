@@ -1419,7 +1419,7 @@ async fn an_oversized_response_record_fails_and_is_not_truncated() {
 
 #[tokio::test]
 async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch() {
-    use aimux_core::{
+    use aimux_provider::{
         LanguageModel as _,
         options::CallOptions,
         shared::provider_namespace,
@@ -1434,7 +1434,7 @@ async fn the_locked_provider_rejects_the_legacy_web_search_tool_with_the_switch(
     .unwrap();
     let model = provider.responses("deepseek-flash");
     let mut options = CallOptions::new(vec![
-        aimux_core::language_model_message::LanguageModelMessage::user_text("q"),
+        aimux_provider::language_model_message::LanguageModelMessage::user_text("q"),
     ]);
     options.provider_options =
         Some(provider_namespace("deepseek", json!({"deepseekWebSearch": true})).unwrap());
@@ -1603,4 +1603,106 @@ async fn a_suggestion_request_after_a_search_turn_declares_no_search_tool() {
             "stream": true
         })
     );
+}
+
+#[tokio::test]
+async fn a_request_started_while_polling_the_stream_is_recorded_once() {
+    use aimux_provider::language_model_message::LanguageModelMessage;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider_utils::observe_leaf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFetch {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Fetch for CountingFetch {
+        async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchResponse::from_bytes(
+                http::StatusCode::OK,
+                http::HeaderMap::new(),
+                request.url,
+                Bytes::from_static(b"{}"),
+            ))
+        }
+    }
+
+    struct Recording {
+        directory: std::path::PathBuf,
+    }
+
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = crate::recording::set_request_recording(None);
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    let recording = Recording {
+        directory: std::env::temp_dir()
+            .join(format!("dim-recording-lazy-{}", uuid::Uuid::new_v4())),
+    };
+    crate::recording::set_request_recording(Some(&recording.directory)).unwrap();
+    let capture =
+        crate::recording::capture("lazy-call".into(), false).expect("recording is enabled");
+    capture.input(
+        &CallOptions::new(vec![LanguageModelMessage::user_text("recorded")]),
+        "recording.test",
+        "test-model",
+    );
+    let mut pending = capture.pending();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let fetch: FetchFunction = Arc::new(CountingFetch {
+        calls: calls.clone(),
+    });
+    let fetch = observe_leaf(Some(fetch));
+    let url = url::Url::parse("http://recording.test/v1/chat/completions").unwrap();
+    let lazy = futures_util::stream::once(async move {
+        let mut response = fetch
+            .fetch(FetchRequest::new(http::Method::POST, url))
+            .await
+            .expect("the counted exchange succeeds");
+        while let Some(chunk) = response.body.next().await {
+            chunk.expect("the counted response body reads");
+        }
+        Ok::<_, AiMuxError>(response.status.as_u16())
+    })
+    .boxed();
+    let mut stream = capture.scope_stream(lazy);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the request must start only when the stream is polled"
+    );
+    assert_eq!(stream.next().await.unwrap().unwrap(), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    pending.cancelled();
+    drop(pending);
+    drop(stream);
+    capture.recorder.try_flush().unwrap();
+    drop(capture);
+
+    let content = std::fs::read_to_string(recording.directory.join("recordings.jsonl")).unwrap();
+    let lines: Vec<Value> = content
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["callId"] == "lazy-call")
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one cancelled lazy call keeps one line: {content}"
+    );
+    assert_eq!(lines[0]["callId"], "lazy-call");
+    assert_eq!(lines[0]["outcome"]["status"], "cancelled");
+    assert_eq!(lines[0]["exchanges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        lines[0]["exchanges"][0]["request"]["url"],
+        "http://recording.test/v1/chat/completions"
+    );
+    assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 200);
+    assert!(lines[0]["complete"].as_bool().unwrap());
 }

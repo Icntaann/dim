@@ -10,8 +10,9 @@ use std::{
     time::Duration,
 };
 
-use aimux_core::result::Source;
-use aimux_core::types::{FinishReason, InputTokenUsage, OutputTokenUsage};
+use aimux_provider::result::Source;
+use aimux_provider::shared::provider_namespace;
+use aimux_provider::types::{FinishReason, InputTokenUsage, OutputTokenUsage};
 use futures_util::{FutureExt, Stream};
 use serde_json::json;
 
@@ -207,7 +208,7 @@ async fn native_content_and_tools_convert_in_order_to_agent_chunks() {
             }],
         }),
         Ok(StreamPart::ResponseMetadata(
-            aimux_core::types::ResponseMetadata {
+            aimux_provider::types::ResponseMetadata {
                 id: Some("provider-id".into()),
                 timestamp: None,
                 model_id: None,
@@ -220,9 +221,7 @@ async fn native_content_and_tools_convert_in_order_to_agent_chunks() {
         Ok(StreamPart::ReasoningDelta {
             id: "reasoning".into(),
             delta: "thinking".into(),
-            provider_metadata: Some(
-                aimux_core::shared::provider_namespace("openai", json!({"new_key":true})).unwrap(),
-            ),
+            provider_metadata: Some(provider_namespace("openai", json!({"new_key":true})).unwrap()),
         }),
         Ok(StreamPart::ReasoningEnd {
             id: "reasoning".into(),
@@ -542,12 +541,12 @@ async fn cancellation_wins_ready_output_and_releases_pending_transport() {
 #[tokio::test]
 async fn errors_release_transport_and_do_not_expose_request_or_tool_input() {
     let secret = "private input text";
-    let mut api_error = aimux_core::error::ApiCallError::new(
+    let mut api_error = aimux_provider::error::ApiCallError::new(
         "Rate limited",
         "https://test.invalid",
         json!({"secret":secret}),
     )
-    .with_origin(aimux_core::ApiCallErrorOrigin::HttpResponse);
+    .with_origin(aimux_provider::ApiCallErrorOrigin::HttpResponse);
     api_error.status_code = Some(429);
     api_error.provider_code = Some("rate_limit_exceeded".into());
     api_error.response_body = Some(secret.into());
@@ -1032,10 +1031,10 @@ async fn cancelling_a_cut_tool_call_wins_a_ready_part() {
 async fn a_strict_responses_stream_delivers_a_cut_call_next_to_its_filter() {
     use std::sync::Mutex;
 
-    use aimux_core::language_model::LanguageModel;
-    use aimux_core::language_model_message::convert_to_language_model_prompt;
-    use aimux_core::message::ModelMessage;
-    use aimux_core::options::CallOptions;
+    use aimux_core::prompt::convert_to_language_model_prompt;
+    use aimux_provider::language_model::LanguageModel;
+    use aimux_provider::options::CallOptions;
+    use aimux_provider_utils::message::ModelMessage;
     use aimux_providers::openai::{OpenAIProviderSettings, create_openai};
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
@@ -1209,7 +1208,9 @@ async fn a_text_block_can_reopen_after_its_end() {
 
 #[test]
 fn a_failure_kind_follows_one_precedence_rule() {
-    use aimux_core::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event, Transport};
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
 
     let cases: [(ApiCallErrorOrigin, Option<u16>, &[&str], ModelFailureKind); 22] = [
         (
@@ -1343,22 +1344,26 @@ fn a_timeout_is_unknown_and_not_retried() {
 
 #[test]
 fn a_deep_transport_chain_keeps_its_innermost_frame_as_the_reason() {
-    let mut cause = aimux_core::SourceError {
+    let mut cause = aimux_provider::SourceError {
         message: "frame 8".into(),
         cause: None,
     };
     for frame in (1..8).rev() {
-        cause = aimux_core::SourceError {
+        cause = aimux_provider::SourceError {
             message: format!("frame {frame}"),
             cause: Some(Box::new(cause)),
         };
     }
-    let detail = aimux_core::ApiCallError {
+    let detail = aimux_provider::ApiCallError {
         status_code: None,
         is_retryable: true,
         cause: Some(ErrorCause::Source(cause)),
-        origin: aimux_core::ApiCallErrorOrigin::Transport,
-        ..aimux_core::ApiCallError::new("frame 0", "http://example.test/v1", serde_json::json!({}))
+        origin: aimux_provider::ApiCallErrorOrigin::Transport,
+        ..aimux_provider::ApiCallError::new(
+            "frame 0",
+            "http://example.test/v1",
+            serde_json::json!({}),
+        )
     };
     let failure = error(
         AiMuxError::ApiCall(Box::new(detail)),
@@ -1412,7 +1417,7 @@ fn a_repair_failure_classifies_as_its_inner_failure() {
     let inner = AiMuxError::InvalidToolInput {
         tool_name: "lookup".into(),
         tool_input: "private tool input".into(),
-        cause: ErrorCause::Source(aimux_core::SourceError {
+        cause: ErrorCause::Source(aimux_provider::SourceError {
             message: "expected value".into(),
             cause: None,
         }),
@@ -1450,7 +1455,7 @@ fn a_repair_failure_classifies_as_its_inner_failure() {
 
 #[test]
 fn provider_codes_and_request_ids_are_one_bounded_line() {
-    let mut detail = aimux_core::ApiCallError::new(
+    let mut detail = aimux_provider::ApiCallError::new(
         "request rejected",
         "https://test.invalid",
         serde_json::json!({}),
@@ -1632,12 +1637,12 @@ async fn an_idle_deadline_outranks_a_part_that_is_ready_at_the_same_time() {
 }
 
 fn call_failure(
-    origin: aimux_core::ApiCallErrorOrigin,
+    origin: aimux_provider::ApiCallErrorOrigin,
     status: Option<u16>,
     data: serde_json::Value,
     provider_code: Option<&str>,
 ) -> AiMuxError {
-    let mut detail = aimux_core::ApiCallError::new(
+    let mut detail = aimux_provider::ApiCallError::new(
         "request failed",
         "https://test.invalid",
         serde_json::json!({}),
@@ -1663,7 +1668,9 @@ fn classified(failure: AiMuxError) -> (HostErrorKind, ModelFailureFacts) {
 
 #[test]
 fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
-    use aimux_core::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event, Transport};
+    use aimux_provider::ApiCallErrorOrigin::{
+        HttpResponse as Http, StreamEvent as Event, Transport,
+    };
 
     type Case = (
         ApiCallErrorOrigin,
@@ -1776,7 +1783,7 @@ fn a_stream_event_status_decides_after_a_condition_and_a_response_status() {
 
 #[test]
 fn a_stream_event_status_written_as_a_number_is_a_class_label() {
-    use aimux_core::ApiCallErrorOrigin::StreamEvent as Event;
+    use aimux_provider::ApiCallErrorOrigin::StreamEvent as Event;
 
     let (kind, facts) = classified(call_failure(
         Event,
@@ -1839,7 +1846,7 @@ fn a_stream_event_status_written_as_a_number_is_a_class_label() {
 
 #[test]
 fn a_response_status_outranks_the_status_code_in_its_body() {
-    use aimux_core::ApiCallErrorOrigin::HttpResponse as Http;
+    use aimux_provider::ApiCallErrorOrigin::HttpResponse as Http;
 
     let (kind, facts) = classified(call_failure(
         Http,
@@ -1867,7 +1874,7 @@ fn a_response_status_outranks_the_status_code_in_its_body() {
 
 #[test]
 fn a_numeric_type_or_provider_code_is_not_a_status() {
-    use aimux_core::ApiCallErrorOrigin::StreamEvent as Event;
+    use aimux_provider::ApiCallErrorOrigin::StreamEvent as Event;
 
     for label in ["502", "504"] {
         let (kind, facts) = classified(call_failure(
@@ -1906,7 +1913,7 @@ fn a_numeric_type_or_provider_code_is_not_a_status() {
 
 #[test]
 fn a_stream_event_status_written_as_a_string_is_a_class_label() {
-    use aimux_core::ApiCallErrorOrigin::StreamEvent as Event;
+    use aimux_provider::ApiCallErrorOrigin::StreamEvent as Event;
 
     for (code, want) in [
         ("502", ModelFailureKind::ServerError),
@@ -1934,7 +1941,7 @@ fn a_stream_event_status_written_as_a_string_is_a_class_label() {
 
 #[test]
 fn a_string_code_is_a_status_only_when_it_is_exactly_three_digits_in_range() {
-    use aimux_core::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event};
+    use aimux_provider::ApiCallErrorOrigin::{HttpResponse as Http, StreamEvent as Event};
 
     for code in ["399", "600", "0502"] {
         let (kind, facts) = classified(call_failure(

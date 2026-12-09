@@ -1,10 +1,12 @@
-use aimux_core::image_model::{
+use aimux_provider::image_model::{
     ImageCallOptions, ImageFile, ImageFileData, ImageOutputs, ImageResult,
 };
-use aimux_core::shared::{AspectRatio, SharedProviderOptions, Size};
-use aimux_core::speech_model::{AudioData, SpeechCallOptions, SpeechResult};
-use aimux_core::transcription_model::{AudioInput, TranscriptionCallOptions, TranscriptionResult};
-use aimux_core::video_model::{
+use aimux_provider::shared::{AspectRatio, SharedProviderOptions, Size};
+use aimux_provider::speech_model::{AudioData, SpeechCallOptions, SpeechResult};
+use aimux_provider::transcription_model::{
+    AudioInput, TranscriptionCallOptions, TranscriptionResult,
+};
+use aimux_provider::video_model::{
     VideoCallOptions, VideoData, VideoFile, VideoFileData, VideoFrameImage, VideoFrameType,
     VideoResult,
 };
@@ -576,7 +578,7 @@ fn video_extension(media_type: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aimux_core::transcription_model::TranscriptionSegment;
+    use aimux_provider::transcription_model::TranscriptionSegment;
 
     #[test]
     fn transcription_segments_round_to_milliseconds() {
@@ -598,7 +600,7 @@ mod tests {
             duration_in_seconds: Some(2.5),
             warnings: Vec::new(),
             request: None,
-            response: aimux_core::transcription_model::TranscriptionResponse::default(),
+            response: aimux_provider::transcription_model::TranscriptionResponse::default(),
             provider_metadata: None,
         };
         let data = transcription_data(&result);

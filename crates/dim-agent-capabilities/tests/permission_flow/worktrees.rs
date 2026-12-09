@@ -103,7 +103,7 @@ impl Probes {
     }
     async fn entered(
         &self,
-        decision: &mut tokio::task::JoinHandle<std::result::Result<Decision, HostError>>,
+        decision: &mut tokio::task::JoinHandle<std::result::Result<Decision, DecisionError>>,
     ) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while !self.root.join("entered").exists() {
@@ -174,26 +174,26 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         .and_then(|owner| owner.service::<Permission>())
         .unwrap();
     assert!(matches!(
-        permission
-            .decide(
-                &probes.call("denied.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("denied.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Deny { .. }
     ));
     let version = permission.update(0, writable()).await.unwrap();
     assert_eq!(
-        permission
-            .decide(
-                &probes.call("granted.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("granted.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Allow
     );
     assert_eq!(probes.count(), 0);
@@ -203,38 +203,43 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         let permission = permission.clone();
         let call = probes.call("cancelled.txt");
         let cancel = cancel.clone();
-        tokio::spawn(async move {
-            permission
-                .decide(&call, Some("write_filesystem"), &cancel)
-                .await
-        })
+        tokio::spawn(
+            async move { judge(&permission, &call, Some("write_filesystem"), &cancel).await },
+        )
     };
     probes.entered(&mut first).await;
     let second = {
         let permission = permission.clone();
         let call = probes.call("kept.txt");
         tokio::spawn(async move {
-            permission
-                .decide(&call, Some("write_filesystem"), &CancellationToken::new())
-                .await
+            judge(
+                &permission,
+                &call,
+                Some("write_filesystem"),
+                &CancellationToken::new(),
+            )
+            .await
         })
     };
     cancel.cancel();
-    assert!(matches!(first.await.unwrap(), Err(HostError::Cancelled(_))));
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(DecisionError::Cancelled { .. })
+    ));
     assert!(!second.is_finished());
     std::fs::remove_file(probes.root.join("pause")).unwrap();
     assert_eq!(second.await.unwrap().unwrap(), Decision::Allow);
     assert_eq!(probes.count(), 6);
     assert_eq!(associations.0.load(Ordering::SeqCst), 1);
     assert_eq!(
-        permission
-            .decide(
-                &probes.call("another/new.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("another/new.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Allow
     );
     permission
@@ -248,14 +253,14 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         .await
         .unwrap();
     assert!(matches!(
-        permission
-            .decide(
-                &probes.call("readonly.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("readonly.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Deny { .. }
     ));
     assert_eq!(probes.count(), 6);
@@ -264,17 +269,17 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         .await
         .unwrap();
     assert_eq!(
-        other
-            .line("main")
-            .and_then(|owner| owner.service::<Permission>())
-            .unwrap()
-            .decide(
-                &probes.call("other.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &other
+                .line("main")
+                .and_then(|owner| owner.service::<Permission>())
+                .unwrap(),
+            &probes.call("other.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap(),
         Decision::Allow
     );
     assert_eq!(probes.count(), 12);
@@ -309,9 +314,13 @@ async fn a_policy_tightened_during_git_discovery_decides_the_waiting_call() {
         let permission = permission.clone();
         let call = probes.call("waiting.txt");
         tokio::spawn(async move {
-            permission
-                .decide(&call, Some("write_filesystem"), &CancellationToken::new())
-                .await
+            judge(
+                &permission,
+                &call,
+                Some("write_filesystem"),
+                &CancellationToken::new(),
+            )
+            .await
         })
     };
     probes.entered(&mut pending).await;
@@ -355,13 +364,14 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .unwrap();
     std::fs::remove_file(probes.root.join("bin/git")).unwrap();
     assert!(
-        matches!(permission.decide(&probes.call("missing.txt"), Some("write_filesystem"), &CancellationToken::new()).await.unwrap(), Decision::Ask { reason } if reason.contains("Worktree discovery unavailable"))
+        matches!(judge(&permission, &probes.call("missing.txt"), Some("write_filesystem"), &CancellationToken::new()).await.unwrap(), Decision::Ask { reason } if reason.contains("Worktree discovery unavailable"))
     );
     probes.wrapper();
     std::fs::write(probes.root.join("pause"), "").unwrap();
     let timed = tokio::time::timeout(
         Duration::from_secs(5),
-        permission.decide(
+        judge(
+            &permission,
             &probes.call("timeout.txt"),
             Some("write_filesystem"),
             &CancellationToken::new(),
@@ -376,9 +386,13 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         let permission = permission.clone();
         let call = probes.call("closing.txt");
         tokio::spawn(async move {
-            permission
-                .decide(&call, Some("write_filesystem"), &CancellationToken::new())
-                .await
+            judge(
+                &permission,
+                &call,
+                Some("write_filesystem"),
+                &CancellationToken::new(),
+            )
+            .await
         })
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -392,9 +406,16 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(pending.await.unwrap(), Err(DecisionError::Closed)));
     assert!(matches!(
-        pending.await.unwrap(),
-        Err(HostError::Cancelled(_))
+        judge(
+            &permission,
+            &probes.call("after-close.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new(),
+        )
+        .await,
+        Err(DecisionError::Closed)
     ));
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     let restored = agent
@@ -410,9 +431,13 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         let permission = permission.clone();
         let call = probes.call("reloading.txt");
         tokio::spawn(async move {
-            permission
-                .decide(&call, Some("write_filesystem"), &CancellationToken::new())
-                .await
+            judge(
+                &permission,
+                &call,
+                Some("write_filesystem"),
+                &CancellationToken::new(),
+            )
+            .await
         })
     };
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -431,7 +456,7 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
     .unwrap();
     assert!(matches!(
         pending.await.unwrap(),
-        Err(HostError::Cancelled(_))
+        Err(DecisionError::Cancelled { .. })
     ));
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     std::fs::remove_file(probes.root.join("pause")).unwrap();
@@ -445,14 +470,14 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
     .await
     .unwrap();
     assert_eq!(
-        permission
-            .decide(
-                &probes.call("retry.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("retry.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Allow
     );
     agent.close().await.unwrap();
@@ -480,27 +505,27 @@ async fn a_source_that_becomes_a_git_worktree_is_rechecked_after_a_negative_prob
         .unwrap();
     std::fs::rename(probes.repo.join(".git"), probes.repo.join("saved-git")).unwrap();
     assert!(matches!(
-        permission
-            .decide(
-                &probes.call("new.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("new.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Ask { .. }
     ));
     assert_eq!(associations.0.load(Ordering::SeqCst), 0);
     std::fs::rename(probes.repo.join("saved-git"), probes.repo.join(".git")).unwrap();
     assert_eq!(
-        permission
-            .decide(
-                &probes.call("new.txt"),
-                Some("write_filesystem"),
-                &CancellationToken::new()
-            )
-            .await
-            .unwrap(),
+        judge(
+            &permission,
+            &probes.call("new.txt"),
+            Some("write_filesystem"),
+            &CancellationToken::new()
+        )
+        .await
+        .unwrap(),
         Decision::Allow
     );
     assert_eq!(associations.0.load(Ordering::SeqCst), 1);

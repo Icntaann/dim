@@ -146,6 +146,8 @@ fn apply_jump(full: &mut FullScreen, app: &App, jump: Jump) {
 const NOTICE_TTL: Duration = Duration::from_millis(2500);
 const PULSE: Duration = Duration::from_millis(250);
 const PULSE_FRAMES: [&str; 4] = ["·", "•", "●", "•"];
+const TASK_PULSE: Duration = Duration::from_millis(120);
+const TASK_PULSE_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn is_interactive() -> bool {
     use std::io::IsTerminal;
@@ -1388,6 +1390,7 @@ struct App {
     exit_armed_until: Option<Instant>,
     run_started: Option<Instant>,
     last_pulse: u64,
+    task_pulse: (Instant, usize),
     queue_rows: usize,
     side_rows: usize,
     history: std::collections::VecDeque<Block>,
@@ -1783,6 +1786,7 @@ impl App {
             queue_rows: 0,
             side_rows: 0,
             last_pulse: 0,
+            task_pulse: (Instant::now(), 0),
             history: Default::default(),
             member_history: Default::default(),
             member_choices: HashMap::new(),
@@ -1948,9 +1952,7 @@ impl App {
     }
 
     fn command_entry_open(&self) -> bool {
-        (self.composer.skill_draft
-            || self.composer.palette_open()
-            || (self.composer.shell().is_none() && self.composer.text().starts_with('/')))
+        (self.composer.skill_draft || self.composer.palette_open() || self.composer.command_entry())
             && self.decision_allows_commands()
     }
 
@@ -1971,7 +1973,8 @@ impl App {
         if let Some(draft) = self.composer.take_draft() {
             self.palette_stash = Some(draft);
         }
-        self.set_draft("/");
+        self.dismiss_suggestion();
+        self.composer.set_command_draft("/");
     }
 
     fn command_panel(prompt: &Prompt) -> bool {
@@ -2518,6 +2521,15 @@ impl App {
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
             self.settle_pending_attachment();
+            changed = true;
+        }
+        if now.duration_since(self.task_pulse.0) >= TASK_PULSE
+            && self.failure.is_none()
+            && self
+                .activity_snapshot()
+                .is_some_and(|snapshot| snapshot.tasks.iter().any(|task| task.finished.is_none()))
+        {
+            self.task_pulse = (now, (self.task_pulse.1 + 1) % TASK_PULSE_FRAMES.len());
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -3902,14 +3914,14 @@ impl App {
             return Outcome::Continue;
         }
         if self.failure.is_some() {
-            if key.code == KeyCode::Enter && self.composer.text().trim() == "/devices" {
+            let command = (key.code == KeyCode::Enter && self.composer.command_entry())
+                .then(|| self.composer.text().trim());
+            if command == Some("/devices") {
                 self.composer.clear();
                 self.open_devices(false);
                 return Outcome::Continue;
             }
-            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')))
-                || (key.code == KeyCode::Enter && self.composer.text().trim() == "/exit")
-            {
+            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd'))) || command == Some("/exit") {
                 return Outcome::Exit(0);
             }
             if key.code == KeyCode::Enter {
@@ -3940,7 +3952,7 @@ impl App {
                 return self.composer_key(key);
             }
             if (key.code == KeyCode::Char('/') && key.mods.0 & !Modifiers::SHIFT.0 == 0)
-                || (ctrl && matches!(key.code, KeyCode::Char('o' | 'p')))
+                || (ctrl && key.code == KeyCode::Char('o'))
             {
                 self.open_palette();
                 return Outcome::Continue;
@@ -4070,7 +4082,7 @@ impl App {
                     .send(self.permission_change(crate::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
-            KeyCode::Char('o' | 'p') if ctrl && !self.composer.palette_open() => {
+            KeyCode::Char('o') if ctrl && !self.composer.palette_open() => {
                 self.open_palette();
                 return Outcome::Continue;
             }
@@ -4329,7 +4341,7 @@ impl App {
         let Some(initial) = self.initial.take() else {
             return Outcome::Continue;
         };
-        self.composer.set_draft(&initial.text);
+        self.composer.set_command_draft(&initial.text);
         for image in &initial.images {
             let _ = self.composer.attach_image(image.clone());
         }
@@ -6458,7 +6470,8 @@ impl App {
                 Outcome::Continue
             }
             "branch" if args.is_empty() => {
-                self.set_draft("/branch ");
+                self.dismiss_suggestion();
+                self.composer.set_command_draft("/branch ");
                 Outcome::Continue
             }
             "branch" => {
@@ -6467,7 +6480,7 @@ impl App {
                         self.line_draft = Some(draft);
                         self.open_line(args);
                     }
-                    None => self.composer.set_draft(&format!("/branch {args}")),
+                    None => self.composer.set_command_draft(&format!("/branch {args}")),
                 }
                 Outcome::Continue
             }
@@ -6989,7 +7002,9 @@ impl App {
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + if !self.fullscreen && self.composer.palette_open() {
+                    + if self.composer.palette_open()
+                        && (!self.fullscreen || !self.composer.slash_palette_open())
+                    {
                         3
                     } else {
                         0
@@ -7086,7 +7101,7 @@ impl App {
         };
         let command_entry = self.command_entry_open();
         let palette_overlay = self.fullscreen
-            && self.composer.palette_open()
+            && self.composer.slash_palette_open()
             && (self.prompt.is_none() || command_entry);
         let (cursor_row, cursor_col) = if self.composer.is_empty() || palette_overlay {
             let offer = self
@@ -9627,14 +9642,18 @@ impl App {
         }
     }
 
-    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+    fn activity_snapshot(&self) -> Option<&ViewSnapshot> {
         let task_list_open = self.fullscreen
             && matches!(&self.prompt, Some(Prompt::Tasks(panel)) if panel.shows_list());
-        let Some(snapshot) = self.snapshot.as_ref().filter(|_| {
+        self.snapshot.as_ref().filter(|_| {
             (self.prompt.is_none() || task_list_open)
                 && !self.composer.palette_open()
                 && !self.composer.mention_open()
-        }) else {
+        })
+    }
+
+    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+        let Some(snapshot) = self.activity_snapshot() else {
             return String::new();
         };
         let (mut tasks, mut members) = (0, 0);
@@ -9646,18 +9665,19 @@ impl App {
         }
         let mut row = String::new();
         let mut column = MARGIN + 1;
+        let pulse = TASK_PULSE_FRAMES[self.task_pulse.1];
         for (kind, count, mark, single, plural) in [
             (
                 ActivityChip::Tasks,
                 LoopCount::Known(tasks),
-                "◐",
+                pulse,
                 "1 task",
                 "{count} tasks",
             ),
             (
                 ActivityChip::Subagents,
                 LoopCount::Known(members),
-                "◉",
+                pulse,
                 "1 subagent",
                 "{count} subagents",
             ),
@@ -10828,7 +10848,7 @@ mod tests {
                         drawn
                             .app
                             .composer
-                            .set_draft(&format!("/{}", "abcdefghij".repeat(4)));
+                            .set_command_draft(&format!("/{}", "abcdefghij".repeat(4)));
                         let frame = drawn.app.frame(size);
                         let bytes = FullScreen::new(size, true).render(
                             &frame,
@@ -13529,7 +13549,7 @@ mod tests {
         app.composer.set_draft("keep this draft");
         let size = (90, 32);
         let key = |code| InputEvent::Key(KeyEvent::new(code, Modifiers::NONE));
-        let chips = "◐ 2 tasks · ◉ 1 subagent · ↻ 1 loop";
+        let chips = "⠋ 2 tasks · ⠋ 1 subagent · ↻ 1 loop";
         for fullscreen in [false, true] {
             app.fullscreen = fullscreen;
             let frame = app.frame(size);
@@ -13605,7 +13625,7 @@ mod tests {
             assert_eq!(app.composer.text(), "keep this draft");
 
             let tight = app.frame((20, 20));
-            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "◐ 2 tasks");
+            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "⠋ 2 tasks");
             assert_eq!(tight.activity_chips.len(), 1);
             app.open_tasks(Some(ActivityChip::Tasks));
             app.handle_input(key(KeyCode::Char('x')));
@@ -24206,9 +24226,9 @@ mod tests {
             let (mut app, sent, home) = session_with_queue(true, &[]);
             match state {
                 State::Draft => typed(&mut app, "draft"),
-                State::Hidden => app.composer.set_draft("/fast"),
-                State::Row => app.composer.set_draft("/"),
-                State::NoRow => app.composer.set_draft("/zzz"),
+                State::Hidden => app.composer.set_command_draft("/fast"),
+                State::Row => app.composer.set_command_draft("/"),
+                State::NoRow => app.composer.set_command_draft("/zzz"),
                 State::Picker => app.composer.set_draft("look @/"),
             }
             (app, sent, home)
@@ -24312,9 +24332,9 @@ mod tests {
                 assert!(app.send_now.is_some(), "{which:?}: the gesture is pending");
                 match which {
                     State::Draft => {}
-                    State::Hidden => app.composer.set_draft("/fast"),
-                    State::Row => app.composer.set_draft("/"),
-                    State::NoRow => app.composer.set_draft("/zzz"),
+                    State::Hidden => app.composer.set_command_draft("/fast"),
+                    State::Row => app.composer.set_command_draft("/"),
+                    State::NoRow => app.composer.set_command_draft("/zzz"),
                     State::Picker => app.composer.set_draft("look @/"),
                 }
                 let during = describe(&sent.borrow());

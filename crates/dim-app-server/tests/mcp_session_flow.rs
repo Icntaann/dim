@@ -10,7 +10,7 @@ use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
-    approval::{Approval, ApprovalToolMetas},
+    approval::{Approval, ApprovalToolMetas, DecideRequest},
     defaults,
     history::HistoryRenderer,
     host::*,
@@ -23,8 +23,8 @@ use dim_agent_runtime::{testing::MinimalHost, *};
 use dim_agent_types::*;
 use dim_app_server::{
     mcp::{
-        self, McpAppError, McpChange, McpPlugin, McpPublication, McpService, McpSession, McpSource,
-        McpSourceState,
+        self, McpAppError, McpChange, McpOperations, McpPlugin, McpPublication, McpService,
+        McpSession, McpSessionState, McpSource, McpSourceState,
     },
     settings::{Settings, SettingsPlugin, SettingsScope},
 };
@@ -481,7 +481,7 @@ struct Env {
     home: PathBuf,
     agent: MinimalHost,
     model: Arc<Model>,
-    directory: Arc<McpService>,
+    directory: Arc<McpOperations>,
     remote: Arc<Remote>,
     url: String,
     stop: CancellationToken,
@@ -678,7 +678,7 @@ impl Env {
         .await
         .unwrap();
         authorize_project(&agent, &home).await;
-        let directory = agent.root().get_at(&mcp::owner_key()).unwrap();
+        let directory = agent.root().get_at(&mcp::management_key()).unwrap();
         Self {
             home,
             agent,
@@ -810,7 +810,7 @@ impl Env {
             .unwrap()
             .service::<Approval>()
             .unwrap()
-            .decide(approval_id.into(), ApprovalDecision::Allow)
+            .decide(DecideRequest::new(approval_id, ApprovalDecision::Allow))
             .await
             .unwrap();
         tokio::time::timeout(FLOW_GUARD, session.idle("main"))
@@ -862,24 +862,52 @@ impl DynPlugin for FailAfterMcp {
 fn configuration(url: &str, generation: &str) -> Value {
     json!({"type":"http","url":url,"headers":{"X-Generation":generation}})
 }
-async fn ready(session: &Session) -> String {
-    ready_server(session, "docs").await
-}
-async fn ready_server(session: &Session, server: &str) -> String {
+async fn wait_mcp_state<T>(
+    root: &Ctx,
+    session: &Session,
+    timeout: Duration,
+    mut pick: impl FnMut(&McpSessionState) -> Option<T>,
+) -> T {
     let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    let version = tokio::time::timeout(FLOW_GUARD, async {
+    let (tx, mut rx) = tokio::sync::watch::channel(());
+    let listener = root
+        .listen::<mcp::McpStateChanged>()
+        .name(mcp::session_state_changes(session.id()))
+        .on(move |_, _| {
+            tx.send_replace(());
+            async { Ok(None) }
+        })
+        .unwrap();
+    let result = tokio::time::timeout(timeout, async {
         loop {
-            if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get(server)
-            {
-                return version.clone();
+            rx.borrow_and_update();
+            if let Some(value) = pick(&mcp.state()) {
+                return value;
             }
-            changed.changed().await.unwrap();
+            rx.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
+    let _ = listener.dispose().await;
+    result
+}
+
+async fn until(root: &Ctx, session: &Session, mut done: impl FnMut(&McpSessionState) -> bool) {
+    wait_mcp_state(root, session, FLOW_GUARD, |state| done(state).then_some(())).await;
+}
+
+async fn ready(root: &Ctx, session: &Session) -> String {
+    ready_server(root, session, "docs").await
+}
+async fn ready_server(root: &Ctx, session: &Session, server: &str) -> String {
+    let version = wait_mcp_state(root, session, FLOW_GUARD, |state| {
+        match state.servers.get(server) {
+            Some(McpSourceState::Ready { version }) => Some(version.clone()),
+            _ => None,
+        }
+    })
+    .await;
     adopted_server(session, server, Some(&version)).await;
     version
 }
@@ -962,23 +990,16 @@ async fn adopted_binding(session: &Session, binding: &str, server: &str) -> Stri
     .unwrap();
     version
 }
-async fn refreshed_server(session: &Session, server: &str, previous: &str) -> String {
+async fn refreshed_server(root: &Ctx, session: &Session, server: &str, previous: &str) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
     mcp.refresh().unwrap();
-    let mut changed = mcp.subscribe();
-    let version = tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get(server)
-                && version != previous
-            {
-                return version.clone();
-            }
-            changed.changed().await.unwrap();
+    let version = wait_mcp_state(root, session, FLOW_GUARD, |state| {
+        match state.servers.get(server) {
+            Some(McpSourceState::Ready { version }) if version != previous => Some(version.clone()),
+            _ => None,
         }
     })
-    .await
-    .unwrap();
+    .await;
     adopted_server(session, server, Some(&version)).await;
     version
 }
@@ -1030,21 +1051,14 @@ fn write_hooks(home: &Path, groups: Value) {
     )
     .unwrap();
 }
-async fn ready_id(session: &Session, id: &str) -> String {
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get(id)
-            {
-                return version.clone();
-            }
-            changed.changed().await.unwrap();
+async fn ready_id(root: &Ctx, session: &Session, id: &str) -> String {
+    wait_mcp_state(root, session, FLOW_GUARD, |state| {
+        match state.servers.get(id) {
+            Some(McpSourceState::Ready { version }) => Some(version.clone()),
+            _ => None,
         }
     })
     .await
-    .unwrap()
 }
 async fn adopted_key(session: &Session, key: &str, version: Option<&str>) {
     let registry = session.session_service::<ToolSourcesView>().unwrap();
@@ -1094,38 +1108,24 @@ async fn results(session: &Session) -> Vec<String> {
         .collect()
 }
 
-async fn failure(session: &Session) -> String {
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if let Some(McpSourceState::Failed { message }) =
-                changed.borrow_and_update().servers.get("docs")
-            {
-                return message.clone();
-            }
-            changed.changed().await.unwrap();
+async fn failure(root: &Ctx, session: &Session) -> String {
+    wait_mcp_state(root, session, FLOW_GUARD, |state| {
+        match state.servers.get("docs") {
+            Some(McpSourceState::Failed { message }) => Some(message.clone()),
+            _ => None,
         }
     })
     .await
-    .unwrap()
 }
 
-async fn disconnected(session: &Session) -> String {
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if let Some(McpSourceState::Disconnected { message }) =
-                changed.borrow_and_update().servers.get("docs")
-            {
-                return message.clone();
-            }
-            changed.changed().await.unwrap();
+async fn disconnected(root: &Ctx, session: &Session) -> String {
+    wait_mcp_state(root, session, FLOW_GUARD, |state| {
+        match state.servers.get("docs") {
+            Some(McpSourceState::Disconnected { message }) => Some(message.clone()),
+            _ => None,
         }
     })
     .await
-    .unwrap()
 }
 
 fn declared(tools: &[ToolDefinition], original: &str) -> ToolDefinition {
@@ -1194,8 +1194,8 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
     let env = Env::new().await;
     let first = env.session(false, PermissionPreset::FullAccess).await;
     let second = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&first).await;
-    ready(&second).await;
+    ready(env.agent.root(), &first).await;
+    ready(env.agent.root(), &second).await;
     let findings = env.agent.check_assembly().unwrap();
     assert!(findings.is_empty(), "{findings:?}");
     let settings = std::fs::read(env.home.join("mcp.json")).unwrap();
@@ -1380,7 +1380,7 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
 async fn a_real_mcp_tool_read_names_its_identity() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Text).await;
     let tool = env
         .model
@@ -1445,7 +1445,7 @@ async fn a_real_mcp_tool_read_names_its_identity() {
 async fn a_temporary_binding_read_keeps_identity_after_expiry() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let binding = uuid::Uuid::new_v4().to_string();
     temporary(
         &session,
@@ -1543,7 +1543,7 @@ async fn a_temporary_binding_read_keeps_identity_after_expiry() {
 async fn temporary_mcp_failed_setup_cleans_up_and_an_abandoned_binding_expires() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let failed_id = uuid::Uuid::new_v4().to_string();
     let refused = temporary(&session,"session.mcp_temporary.attach",json!({"bindingId":failed_id,"servers":{"client":configuration("http://127.0.0.1:1/mcp","unused")}})).await.unwrap_err();
     assert_eq!(refused.data.unwrap().app_error, "mcp_binding_failed");
@@ -1608,7 +1608,7 @@ async fn hinted_mcp_tools_of_one_batch_overlap_and_an_unhinted_one_runs_alone() 
     let env = Env::new().await;
     env.remote.ordering.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Batch(vec!["peek/a", "peek/b"]))
         .await;
     let settled = results(&session).await;
@@ -1627,7 +1627,7 @@ async fn an_unhinted_mcp_tool_orders_its_calls_beside_the_hinted_ones() {
     let env = Env::new().await;
     env.remote.ordering.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Batch(vec!["peek/c", "peek/d", "peek/a"]))
         .await;
     let settled = results(&session).await;
@@ -1640,15 +1640,11 @@ async fn an_unhinted_mcp_tool_orders_its_calls_beside_the_hinted_ones() {
     env.close().await;
 }
 
-async fn state(session: &Session, expected: McpSourceState) {
-    let mut state = session.session_service::<McpSession>().unwrap().subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        while state.borrow_and_update().servers.get("docs") != Some(&expected) {
-            state.changed().await.unwrap();
-        }
+async fn state(root: &Ctx, session: &Session, expected: McpSourceState) {
+    wait_mcp_state(root, session, FLOW_GUARD, |state| {
+        (state.servers.get("docs") == Some(&expected)).then_some(())
     })
-    .await
-    .unwrap();
+    .await;
 }
 
 #[tokio::test]
@@ -1665,7 +1661,7 @@ async fn project_discovery_does_not_connect_until_the_user_enables_it() {
     let file = env.home.join("project/.mcp.json");
     let written = std::fs::read(&file).unwrap();
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    state(&session, McpSourceState::Disabled).await;
+    state(env.agent.root(), &session, McpSourceState::Disabled).await;
     assert_eq!(
         env.remote.initializes.load(Ordering::SeqCst),
         0,
@@ -1678,7 +1674,7 @@ async fn project_discovery_does_not_connect_until_the_user_enables_it() {
         McpChange::SetEnabled(true),
     )
     .await;
-    let enabled = ready(&session).await;
+    let enabled = ready(env.agent.root(), &session).await;
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 1);
     assert_eq!(std::fs::read(&file).unwrap(), written);
     env.update(
@@ -1687,16 +1683,10 @@ async fn project_discovery_does_not_connect_until_the_user_enables_it() {
         McpChange::Put(serde_json::from_value(configuration(&env.url, "edited")).unwrap()),
     )
     .await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut state = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if matches!(state.borrow_and_update().servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &enabled) { break; }
-            state.changed().await.unwrap();
-        }
+    until(env.agent.root(), &session, |state| {
+        matches!(state.servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &enabled)
     })
-    .await
-    .unwrap();
+    .await;
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 2);
     env.close().await;
 }
@@ -1717,7 +1707,7 @@ async fn enabled_project_entry_serves_tools_and_disabling_stops_it_in_every_sess
     )
     .await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -1734,7 +1724,7 @@ async fn enabled_project_entry_serves_tools_and_disabling_stops_it_in_every_sess
             .contains("project:8")
     );
     let other = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&other).await;
+    ready(env.agent.root(), &other).await;
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 2);
 
     *env.model.actions.lock().unwrap() = VecDeque::from([
@@ -1762,7 +1752,7 @@ async fn enabled_project_entry_serves_tools_and_disabling_stops_it_in_every_sess
         2,
         "disabling returned before every Session's generation closed"
     );
-    state(&other, McpSourceState::Disabled).await;
+    state(env.agent.root(), &other, McpSourceState::Disabled).await;
     adopted(&other, None).await;
     env.model.release.notify_one();
     tokio::time::timeout(FLOW_GUARD, session.idle("main"))
@@ -1775,7 +1765,7 @@ async fn enabled_project_entry_serves_tools_and_disabling_stops_it_in_every_sess
         "a disabled server received a call"
     );
     assert!(results(&session).await.last().unwrap().contains("isError"));
-    state(&session, McpSourceState::Disabled).await;
+    state(env.agent.root(), &session, McpSourceState::Disabled).await;
     env.close().await;
 }
 
@@ -1797,7 +1787,7 @@ async fn expansion_from_the_daemon_environment_at_connect() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let seen = env.remote.seen();
     assert!(
         seen.iter()
@@ -1824,7 +1814,7 @@ async fn expansion_in_the_user_document_is_not_guarded() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     assert!(
         env.remote
             .seen
@@ -1866,7 +1856,7 @@ async fn expansion_in_a_workspace_document_is_guarded() {
     )
     .await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let seen = env.remote.seen();
     assert!(
         seen.iter().any(|(generation, _)| generation.is_empty()),
@@ -1886,7 +1876,7 @@ async fn a_type_array_tool_registers_calls_and_stores_the_canonical_form() {
     let env = Env::new().await;
     env.remote.nullable.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let canonical = json!({
         "type": "object",
         "properties": {"space_id": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
@@ -1937,7 +1927,7 @@ async fn a_refused_tool_schema_names_the_tool_and_the_path_and_publishes_no_tool
     let env = Env::new().await;
     env.remote.broken.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let message = failure(&session).await;
+    let message = failure(env.agent.root(), &session).await;
     for part in [
         "invalid MCP server response:",
         "tool broken",
@@ -1999,8 +1989,8 @@ async fn closing_one_session_drains_only_its_connections_with_retained_requests(
     let env = Env::new().await;
     let first = env.session(false, PermissionPreset::FullAccess).await;
     let second = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&first).await;
-    ready(&second).await;
+    ready(env.agent.root(), &first).await;
+    ready(env.agent.root(), &second).await;
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 2);
     env.turn(
         &first,
@@ -2037,7 +2027,7 @@ async fn closing_one_session_drains_only_its_connections_with_retained_requests(
 async fn bound_model_request_keeps_old_connection_while_next_request_uses_replacement() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let v1 = ready(&session).await;
+    let v1 = ready(env.agent.root(), &session).await;
     env.model.actions.lock().unwrap().extend([
         Action::Call {
             pause: true,
@@ -2067,15 +2057,11 @@ async fn bound_model_request_keeps_old_connection_while_next_request_uses_replac
         McpChange::Put(serde_json::from_value(configuration(&env.url, "two")).unwrap()),
     )
     .await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut state = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if matches!(state.borrow_and_update().servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &v1) { break; }
-            state.changed().await.unwrap();
-        }
-    }).await.unwrap();
-    ready(&session).await;
+    until(env.agent.root(), &session, |state| {
+        matches!(state.servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &v1)
+    })
+    .await;
+    ready(env.agent.root(), &session).await;
     assert_eq!(
         env.remote.deletes.load(Ordering::SeqCst),
         0,
@@ -2122,30 +2108,23 @@ async fn project_visibility_disable_refresh_failure_and_permission_use_real_sour
     )
     .await;
     let user = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&user).await;
+    ready(env.agent.root(), &user).await;
     let project = env.session(true, PermissionPreset::FullAccess).await;
     let view = project.session_service::<McpSession>().unwrap();
-    let mut state = view.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if state.borrow_and_update().servers.get("docs") == Some(&McpSourceState::Disabled) {
-                break;
-            }
-            state.changed().await.unwrap();
-        }
+    until(env.agent.root(), &project, |state| {
+        state.servers.get("docs") == Some(&McpSourceState::Disabled)
     })
-    .await
-    .unwrap();
+    .await;
     env.update(SettingsScope::Project(1), "docs", McpChange::Remove)
         .await;
-    ready(&project).await;
+    ready(env.agent.root(), &project).await;
     assert_eq!(
         env.remote.initializes.load(Ordering::SeqCst),
         2,
         "Sessions own distinct user connections"
     );
     let denied = env.session(false, PermissionPreset::ReadOnly).await;
-    ready(&denied).await;
+    ready(env.agent.root(), &denied).await;
     env.turn(
         &denied,
         Action::Call {
@@ -2216,7 +2195,7 @@ async fn project_visibility_disable_refresh_failure_and_permission_use_real_sour
     );
     env.update(SettingsScope::User, "docs", McpChange::SetEnabled(true))
         .await;
-    ready(&user).await;
+    ready(env.agent.root(), &user).await;
     env.remote.invalid.store(true, Ordering::SeqCst);
     user.session_service::<McpSession>()
         .unwrap()
@@ -2235,7 +2214,7 @@ async fn project_visibility_disable_refresh_failure_and_permission_use_real_sour
         .unwrap()
         .refresh()
         .unwrap();
-    ready(&user).await;
+    ready(env.agent.root(), &user).await;
     env.turn(
         &user,
         Action::Call {
@@ -2272,7 +2251,7 @@ async fn a_refresh_during_a_failed_start_keeps_its_cooldown() {
     env.remote.refuse_start.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
     let view = session.session_service::<McpSession>().unwrap();
-    failure(&session).await;
+    failure(env.agent.root(), &session).await;
     assert_eq!(
         env.remote.initializes.load(Ordering::SeqCst),
         1,
@@ -2311,7 +2290,7 @@ async fn a_refresh_after_a_failed_discovery_starts_a_new_generation() {
     let env = Env::new().await;
     env.remote.fail_listing.store(true, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let message = failure(&session).await;
+    let message = failure(env.agent.root(), &session).await;
     assert!(
         message.contains("request failed"),
         "the listing failed on a connected server: {message}"
@@ -2334,7 +2313,7 @@ async fn a_refresh_after_a_failed_discovery_starts_a_new_generation() {
     })
     .await
     .expect("the refresh starts a new generation");
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.close().await;
 }
 
@@ -2343,25 +2322,18 @@ async fn unreadable_catalog_preserves_adopted_tools_until_a_valid_update() {
     let env = Env::new().await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
     let view = session.session_service::<McpSession>().unwrap();
-    let mut version = ready(&session).await;
+    let mut version = ready(env.agent.root(), &session).await;
     for (path, disconnect) in [
         (env.home.join("mcp.json"), false),
         (env.home.join("project/.mcp.json"), true),
     ] {
         let original = std::fs::read(&path).ok();
         std::fs::write(&path, "{ invalid json").unwrap();
-        let mut state = view.subscribe();
         view.refresh().unwrap();
-        tokio::time::timeout(FLOW_GUARD, async {
-            loop {
-                if state.borrow_and_update().catalog_error.is_some() {
-                    break;
-                }
-                state.changed().await.unwrap();
-            }
+        until(env.agent.root(), &session, |state| {
+            state.catalog_error.is_some()
         })
-        .await
-        .unwrap();
+        .await;
         assert_eq!(
             view.state().servers.get("docs"),
             Some(&McpSourceState::Ready {
@@ -2403,19 +2375,15 @@ async fn unreadable_catalog_preserves_adopted_tools_until_a_valid_update() {
             std::fs::remove_file(&path).unwrap();
         }
         view.refresh().unwrap();
-        tokio::time::timeout(FLOW_GUARD, async {
-            loop {
-                if state.borrow_and_update().catalog_error.is_none()
-                    && matches!(view.state().servers.get("docs"), Some(McpSourceState::Ready { version: current }) if current != &version)
-                {
-                    break;
-                }
-                state.changed().await.unwrap();
-            }
+        until(env.agent.root(), &session, |state| {
+            state.catalog_error.is_none()
+                && matches!(
+                    state.servers.get("docs"),
+                    Some(McpSourceState::Ready { version: current }) if current != &version
+                )
         })
-        .await
-        .unwrap();
-        version = ready(&session).await;
+        .await;
+        version = ready(env.agent.root(), &session).await;
     }
     std::fs::write(env.home.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
     view.refresh().unwrap();
@@ -2444,21 +2412,17 @@ async fn disabling_an_entry_whose_project_file_is_unreadable_withdraws_it() {
     let granted = std::fs::read(&record).unwrap();
     let session = env.session(true, PermissionPreset::FullAccess).await;
     let view = session.session_service::<McpSession>().unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
 
     let file = env.home.join("project/.mcp.json");
     let written = std::fs::read(&file).unwrap();
     std::fs::write(&file, "{ invalid json").unwrap();
-    let mut changes = view.subscribe();
     view.refresh().unwrap();
-    tokio::time::timeout(FLOW_GUARD, async {
-        while changes.borrow_and_update().catalog_error.is_none() {
-            changes.changed().await.unwrap();
-        }
+    until(env.agent.root(), &session, |state| {
+        state.catalog_error.is_some()
     })
-    .await
-    .unwrap();
-    ready(&session).await;
+    .await;
+    ready(env.agent.root(), &session).await;
     env.directory
         .update(
             SettingsScope::Project(1),
@@ -2474,7 +2438,7 @@ async fn disabling_an_entry_whose_project_file_is_unreadable_withdraws_it() {
         1,
         "a disabled server kept running while its project file was unreadable"
     );
-    state(&session, McpSourceState::Disabled).await;
+    state(env.agent.root(), &session, McpSourceState::Disabled).await;
     adopted(&session, None).await;
     assert_eq!(std::fs::read(&file).unwrap(), b"{ invalid json");
 
@@ -2484,7 +2448,7 @@ async fn disabling_an_entry_whose_project_file_is_unreadable_withdraws_it() {
         .catalog(Some(1), &CancellationToken::new())
         .await
         .unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     assert!(view.state().catalog_error.is_none());
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 2);
     env.close().await;
@@ -2500,7 +2464,7 @@ async fn a_closing_session_starts_no_connection() {
     )
     .await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    state(&session, McpSourceState::Disabled).await;
+    state(env.agent.root(), &session, McpSourceState::Disabled).await;
     *env.model.actions.lock().unwrap() = VecDeque::from([Action::Hold]);
     session
         .submit("hold".into(), InputMode::Queue, "main")
@@ -2546,7 +2510,7 @@ async fn slow_source_isolated_notifications_adopt_and_disconnect_withdraws_witho
     )
     .await
     .unwrap();
-    let v1 = ready(&session).await;
+    let v1 = ready(env.agent.root(), &session).await;
     tokio::time::timeout(FLOW_GUARD, env.remote.listing.notified())
         .await
         .unwrap();
@@ -2564,20 +2528,13 @@ async fn slow_source_isolated_notifications_adopt_and_disconnect_withdraws_witho
 
     env.update(SettingsScope::User, "slow", McpChange::SetEnabled(false))
         .await;
-    let mut status = view.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if status.borrow_and_update().servers.get("slow") == Some(&McpSourceState::Disabled) {
-                break;
-            }
-            status.changed().await.unwrap();
-        }
+    until(env.agent.root(), &session, |state| {
+        state.servers.get("slow") == Some(&McpSourceState::Disabled)
     })
-    .await
-    .unwrap();
+    .await;
     env.remote.release.notify_one();
     assert_eq!(
-        ready(&session).await,
+        ready(env.agent.root(), &session).await,
         v1,
         "another source's configuration must not replace docs"
     );
@@ -2594,11 +2551,14 @@ async fn slow_source_isolated_notifications_adopt_and_disconnect_withdraws_witho
         .events
         .send(json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}).to_string())
         .unwrap();
-    tokio::time::timeout(FLOW_GUARD, async { loop {
-        if matches!(status.borrow_and_update().servers.get("docs"), Some(McpSourceState::Ready { version }) if version != &v1) { break; }
-        status.changed().await.unwrap();
-    }}).await.unwrap();
-    ready(&session).await;
+    until(env.agent.root(), &session, |state| {
+        matches!(
+            state.servers.get("docs"),
+            Some(McpSourceState::Ready { version }) if version != &v1
+        )
+    })
+    .await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -2635,7 +2595,7 @@ async fn slow_source_isolated_notifications_adopt_and_disconnect_withdraws_witho
     ));
     assert_eq!(env.remote.calls.lock().unwrap().len(), calls);
     view.refresh().unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -2698,7 +2658,7 @@ async fn null_optional_members_from_a_file_load_and_run() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -2735,7 +2695,7 @@ async fn a_broken_project_entry_shadows_no_user_server() {
         McpSource::Project(1)
     );
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -2783,7 +2743,7 @@ async fn a_broken_user_entry_shadows_no_project_server() {
         McpSource::User
     );
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -2836,7 +2796,7 @@ async fn two_broken_entries_with_one_id_list_two_rows() {
 async fn a_shadowed_user_server_closes_its_unused_connection() {
     let env = Env::new().await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Text).await;
     assert_eq!(env.remote.initializes.load(Ordering::SeqCst), 1);
     let mut shadow = configuration(&env.url, "project");
@@ -2847,17 +2807,10 @@ async fn a_shadowed_user_server_closes_its_unused_connection() {
         McpChange::Put(serde_json::from_value(shadow).unwrap()),
     )
     .await;
-    let mut state = session.session_service::<McpSession>().unwrap().subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        while !matches!(
-            state.borrow_and_update().servers.get("docs"),
-            Some(McpSourceState::Disabled)
-        ) {
-            state.changed().await.unwrap();
-        }
+    until(env.agent.root(), &session, |state| {
+        matches!(state.servers.get("docs"), Some(McpSourceState::Disabled))
     })
-    .await
-    .unwrap();
+    .await;
     env.turn(&session, Action::Text).await;
     tokio::time::timeout(FLOW_GUARD, async {
         while env.remote.deletes.load(Ordering::SeqCst) < 1 {
@@ -3053,7 +3006,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
             .create_session(session.id(), &default)
             .await
             .unwrap();
-        ready(&session).await;
+        ready(agent.root(), &session).await;
         let mut ran = false;
         for _ in 0..3 {
             session
@@ -3177,7 +3130,7 @@ async fn a_view_mounts_its_document_and_calls_the_entry_it_came_from() {
     let env = Env::new().await;
     env.remote.widgets.store(1, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::ReadOnly).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let tools = offered(&env, &session).await;
     let chart = declared(&tools, "chart").name.clone();
     assert!(
@@ -3310,7 +3263,7 @@ async fn a_mount_refuses_an_unsupported_document_and_an_unusable_entry() {
     let env = Env::new().await;
     env.remote.widgets.store(1, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let tools = offered(&env, &session).await;
     let chart = declared(&tools, "chart").name.clone();
     let mcp = session.session_service::<McpSession>().unwrap();
@@ -3359,7 +3312,7 @@ async fn a_replaced_connection_generation_re_reads_the_document() {
     let env = Env::new().await;
     env.remote.widgets.store(1, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let version = ready(&session).await;
+    let version = ready(env.agent.root(), &session).await;
     let tools = offered(&env, &session).await;
     let chart = declared(&tools, "chart").name.clone();
     let mcp = session.session_service::<McpSession>().unwrap();
@@ -3375,7 +3328,7 @@ async fn a_replaced_connection_generation_re_reads_the_document() {
 
     env.update(SettingsScope::User, "docs", McpChange::SetEnabled(true))
         .await;
-    let next = ready(&session).await;
+    let next = ready(env.agent.root(), &session).await;
     assert_ne!(
         version, next,
         "a replaced generation is a new discovery for a client's cache"
@@ -3392,7 +3345,7 @@ async fn a_view_call_the_connection_took_but_did_not_answer_is_unknown() {
     let env = Env::new().await;
     env.remote.widgets.store(1, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.remote.app_hold.store(true, Ordering::SeqCst);
     let mcp = session.session_service::<McpSession>().unwrap();
     let worker = tokio::spawn({
@@ -3418,7 +3371,7 @@ async fn a_view_call_the_connection_took_but_did_not_answer_is_unknown() {
 async fn a_stdio_exit_is_disconnected_with_its_reason() {
     let env = Env::with_stdio(|_, _| {}).await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -3428,7 +3381,7 @@ async fn a_stdio_exit_is_disconnected_with_its_reason() {
     )
     .await;
     assert!(results(&session).await.last().unwrap().contains("ok"));
-    let message = disconnected(&session).await;
+    let message = disconnected(env.agent.root(), &session).await;
     assert!(message.contains("first-exit"), "{message}");
     assert!(message.contains("exit status: 7"), "{message}");
     env.close().await;
@@ -3438,7 +3391,7 @@ async fn a_stdio_exit_is_disconnected_with_its_reason() {
 async fn a_cooldown_error_reaches_the_tool_result_without_stderr() {
     let env = Env::with_stdio(|_, _| {}).await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -3448,7 +3401,7 @@ async fn a_cooldown_error_reaches_the_tool_result_without_stderr() {
     )
     .await;
     assert!(results(&session).await.last().unwrap().contains("ok"));
-    disconnected(&session).await;
+    disconnected(env.agent.root(), &session).await;
     env.turn(
         &session,
         Action::Call {
@@ -3500,9 +3453,7 @@ async fn a_cooldown_error_reaches_the_tool_result_without_stderr() {
 async fn an_expired_session_is_a_new_generation_with_a_new_tool_list() {
     let env = Env::new().await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    let before = ready(&session).await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
+    let before = ready(env.agent.root(), &session).await;
     env.remote.session_check.store(true, Ordering::SeqCst);
     env.remote.grown.store(true, Ordering::SeqCst);
     env.remote.expire_once.store(true, Ordering::SeqCst);
@@ -3515,19 +3466,14 @@ async fn an_expired_session_is_a_new_generation_with_a_new_tool_list() {
     )
     .await;
     assert!(results(&session).await.last().unwrap().contains("one:8"));
-    let after = tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get("docs")
-                && version != &before
-            {
-                return version.clone();
-            }
-            changed.changed().await.unwrap();
-        }
+    let after = wait_mcp_state(env.agent.root(), &session, FLOW_GUARD, |state| match state
+        .servers
+        .get("docs")
+    {
+        Some(McpSourceState::Ready { version }) if version != &before => Some(version.clone()),
+        _ => None,
     })
-    .await
-    .expect("a new connection republishes the tool list");
+    .await;
     assert_ne!(before, after);
     adopted(&session, Some(&after)).await;
     env.turn(&session, Action::Text).await;
@@ -3582,7 +3528,7 @@ async fn a_temporary_binding_expands_references_unguarded() {
         std::env::set_var("MCP_TEST_952_TEMP_TOKEN", "made-up-temp-value");
     }
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let binding = uuid::Uuid::new_v4().to_string();
     temporary(
         &session,
@@ -3655,7 +3601,7 @@ async fn expansion_guards_a_configured_api_key_env() {
     )
     .await;
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let seen = env.remote.seen();
@@ -3798,7 +3744,7 @@ async fn mcp_configuration_names_references_from_the_overlay_but_keeps_file_guar
     assert_eq!(configuration["configuration"]["unsetVariables"], json!([]));
 
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let seen = env.remote.seen();
@@ -3894,20 +3840,14 @@ async fn an_unset_reference_keeps_its_text_and_the_catalog_names_it() {
     );
 
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if let Some(McpSourceState::Failed { .. }) =
-                changed.borrow_and_update().servers.get("unset")
-            {
-                return;
-            }
-            changed.changed().await.unwrap();
-        }
+    wait_mcp_state(env.agent.root(), &session, FLOW_GUARD, |state| {
+        matches!(
+            state.servers.get("unset"),
+            Some(McpSourceState::Failed { .. })
+        )
+        .then_some(())
     })
-    .await
-    .expect("the unset reference fails its connection");
+    .await;
     env.close().await;
 }
 
@@ -4017,7 +3957,7 @@ async fn a_probe_runs_a_project_cwd_where_the_published_connection_runs() {
     assert_eq!(probe["status"], "connected", "{probe}");
 
     let session = env.session(true, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.close().await;
     std::fs::remove_dir_all(tools).unwrap();
 }
@@ -4237,7 +4177,7 @@ async fn a_tool_call_deadline_is_shared_by_its_404_retry() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.remote.expire_once.store(true, Ordering::SeqCst);
     env.remote.session_check.store(true, Ordering::SeqCst);
     env.remote.hold_retry.store(true, Ordering::SeqCst);
@@ -4290,27 +4230,19 @@ async fn a_stdio_entry_starts_a_command_the_toolchain_source_provides() {
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     let env = Env::with_stdio_toolchain(bin.clone(), archive.clone()).await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    let version = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            match changed.borrow_and_update().servers.get("docs") {
-                Some(McpSourceState::Ready { version }) => return version.clone(),
-                Some(McpSourceState::Failed { message }) => {
-                    panic!("the entry did not start: {message}")
-                }
-                _ => {}
+    let version = wait_mcp_state(
+        env.agent.root(),
+        &session,
+        Duration::from_secs(30),
+        |state| match state.servers.get("docs") {
+            Some(McpSourceState::Ready { version }) => Some(version.clone()),
+            Some(McpSourceState::Failed { message }) => {
+                panic!("the entry did not start: {message}")
             }
-            changed.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "the stdio entry did not become ready: {:?}",
-            changed.borrow().servers
-        )
-    });
+            _ => None,
+        },
+    )
+    .await;
     adopted(&session, Some(&version)).await;
     env.turn(&session, Action::Text).await;
     let names: Vec<String> = env
@@ -4416,7 +4348,7 @@ async fn mcp_session_face_answers_as_the_typed_service() {
     .await;
     env.remote.widgets.store(1, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::ReadOnly).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let tools = offered(&env, &session).await;
     let chart = declared(&tools, "chart").name.clone();
     let ctx = slot.lock().unwrap().take().expect("the Session probe");
@@ -4554,7 +4486,7 @@ async fn a_stdio_entry_with_a_relative_cwd_starts() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.close().await;
 }
 
@@ -4562,7 +4494,7 @@ async fn a_stdio_entry_with_a_relative_cwd_starts() {
 async fn contribution_names_carry_server_and_tool_within_limits() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let configured = declared(request.tools.as_deref().unwrap(), "lookup/item");
@@ -4636,7 +4568,7 @@ async fn a_configured_entry_that_looks_temporary_keeps_its_whole_display_name() 
     .await;
     env.remote.variants.store(4, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready_server(&session, "temporary:x:y").await;
+    ready_server(env.agent.root(), &session, "temporary:x:y").await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let configured = request
@@ -4715,8 +4647,8 @@ async fn same_tool_name_in_two_servers_does_not_collide() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
-    ready_server(&session, "mirror").await;
+    ready(env.agent.root(), &session).await;
+    ready_server(env.agent.root(), &session, "mirror").await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let tools = request.tools.as_deref().unwrap();
@@ -4774,21 +4706,13 @@ async fn a_malformed_repeated_original_name_is_refused_as_a_duplicate() {
     let env = Env::new().await;
     env.remote.variants.store(3, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    let mcp = session.session_service::<McpSession>().unwrap();
-    let mut changed = mcp.subscribe();
-    tokio::time::timeout(FLOW_GUARD, async {
-        loop {
-            if matches!(
-                changed.borrow_and_update().servers.get("docs"),
-                Some(McpSourceState::Failed { .. })
-            ) {
-                return;
-            }
-            changed.changed().await.unwrap();
-        }
+    until(env.agent.root(), &session, |state| {
+        matches!(
+            state.servers.get("docs"),
+            Some(McpSourceState::Failed { .. })
+        )
     })
-    .await
-    .expect("a repeated original name fails the source");
+    .await;
     adopted(&session, None).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
@@ -4819,7 +4743,7 @@ async fn truncation_keeps_the_tool_name_readable() {
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     env.remote.variants.store(1, Ordering::SeqCst);
-    ready_server(&session, &long_key).await;
+    ready_server(env.agent.root(), &session, &long_key).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let long_tool = declared(request.tools.as_deref().unwrap(), &"t".repeat(60));
@@ -4848,7 +4772,7 @@ async fn unsanitary_names_are_cleaned() {
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     env.remote.variants.store(2, Ordering::SeqCst);
-    ready_server(&session, "my server!").await;
+    ready_server(env.agent.root(), &session, "my server!").await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let tools = request.tools.as_deref().unwrap();
@@ -4900,7 +4824,7 @@ async fn a_legacy_permission_rule_still_denies_the_same_tool() {
             )]),
         )
         .await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let minted = declared(request.tools.as_deref().unwrap(), "lookup/item").name;
@@ -4960,7 +4884,7 @@ async fn a_legacy_allowed_rule_still_grants_the_same_tool() {
         )
         .await
         .unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let minted = declared(request.tools.as_deref().unwrap(), "lookup/item").name;
@@ -5012,8 +4936,8 @@ async fn colliding_truncations_stay_distinct_and_the_server_keeps_its_share() {
     )
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready_server(&session, &format!("{prefix}-a")).await;
-    ready_server(&session, &format!("{prefix}-b")).await;
+    ready_server(env.agent.root(), &session, &format!("{prefix}-a")).await;
+    ready_server(env.agent.root(), &session, &format!("{prefix}-b")).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     let tools = request.tools.as_deref().unwrap();
@@ -5064,7 +4988,7 @@ async fn a_widget_resolves_through_its_former_name() {
     let env = Env::new().await;
     env.remote.widgets.store(1, Ordering::SeqCst);
     let session = env.session(false, PermissionPreset::ReadOnly).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let tools = offered(&env, &session).await;
     let chart = declared(&tools, "chart").name.clone();
     let former = dim_agent_capabilities::mcp_names::legacy("docs", "chart");
@@ -5182,7 +5106,7 @@ async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
         )
         .await
         .unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let before = env.remote.calls.lock().unwrap().len();
     env.turn(
         &session,
@@ -5277,7 +5201,7 @@ async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() 
         )
         .await
         .unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let before = env.remote.calls.lock().unwrap().len();
     env.turn(
         &session,
@@ -5332,7 +5256,7 @@ async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() 
 async fn a_miscopied_minted_suffix_still_suggests_the_declared_name() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
     let (readable, hex) = minted.rsplit_once('h').unwrap();
     let mut corrupted: Vec<char> = hex.chars().collect();
@@ -5444,7 +5368,7 @@ async fn a_tool_the_hook_removed_is_not_suggested() {
     })
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     env.turn(&session, Action::Text).await;
     let request = env.model.requests.lock().unwrap().last().unwrap().clone();
     assert!(
@@ -5508,13 +5432,14 @@ async fn call(env: &Env, session: &Session, name: &str) -> usize {
         let answered = answered.clone();
         tokio::spawn(async move {
             loop {
-                let mut pending = Vec::new();
-                approval.replay(|request, _| pending.push(request.approval_id.clone()));
-                for id in pending {
+                for request in approval.pending() {
+                    let id = request.approval_id;
                     if answered.lock().unwrap().contains(&id) {
                         continue;
                     }
-                    let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                    let _ = approval
+                        .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
+                        .await;
                     answered.lock().unwrap().push(id);
                 }
                 tokio::task::yield_now().await;
@@ -5810,7 +5735,7 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
     let env = Env::with_config_protected(
         |builder, _| {
             builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
-            install_hook_sources(builder, None);
+            install_hook_sources(builder);
             dim_agent_capabilities::hooks::install(builder);
         },
         move |url, _| {
@@ -5859,7 +5784,7 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
         .and_then(|line| line.service::<Permission>())
         .unwrap();
     let mut version = 0;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
 
     let docs_old = mcp_names::legacy("docs", "lookup/item");
     let docs_name = mcp_names::mint("docs", "docs", "lookup/item");
@@ -5881,7 +5806,7 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
             group(&docs_old, vec![context(base_failed_candidate)]),
         ],
     }));
-    let docs_version = ready(&session).await;
+    let docs_version = ready(env.agent.root(), &session).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &docs_name).await,
@@ -5939,7 +5864,7 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
         )
         .await
         .unwrap();
-    refreshed_server(&session, "docs", &docs_version).await;
+    refreshed_server(env.agent.root(), &session, "docs", &docs_version).await;
     let before = env.remote.calls.lock().unwrap().len();
     assert_eq!(
         call(&env, &session, &docs_name).await,
@@ -5957,7 +5882,7 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
         2,
         "the success Hook survives a re-publication"
     );
-    ready_server(&session, &shared).await;
+    ready_server(env.agent.root(), &session, &shared).await;
 
     temporary(
         &session,
@@ -6290,7 +6215,7 @@ async fn a_shared_legacy_mcp_identity_stays_with_its_original_handler() {
         .unwrap()
         .refresh()
         .unwrap();
-    ready_server(&session, &later).await;
+    ready_server(env.agent.root(), &session, &later).await;
     adopted_binding(&session, second_binding, "alpha").await;
 
     let (later_pre, later_mark) = (
@@ -6539,7 +6464,7 @@ async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
     let env = Env::with_config_protected(
         move |builder, _| {
             builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
-            install_hook_sources(builder, None);
+            install_hook_sources(builder);
             dim_agent_capabilities::hooks::install(builder);
             let open = configure_open.clone();
             let identity = configure_identity.clone();
@@ -6589,14 +6514,14 @@ async fn a_legacy_mcp_identity_first_seen_with_two_handlers_never_restores() {
         .line("main")
         .and_then(|line| line.service::<Permission>())
         .unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     tokio::time::timeout(FLOW_GUARD, env.remote.listing.notified())
         .await
         .unwrap();
     rival_open.store(true, Ordering::SeqCst);
     env.remote.hold.store(false, Ordering::SeqCst);
     env.remote.release.notify_one();
-    ready_server(&session, &shared).await;
+    ready_server(env.agent.root(), &session, &shared).await;
 
     let configured_name = mcp_names::mint(&shared, &shared, "lookup/item");
     let rival_name = mcp_names::mint("rival", &shared, "lookup/item");
@@ -6820,7 +6745,7 @@ async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
     let env = Env::with_config_protected_store(
         move |builder, _| {
             builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
-            install_hook_sources(builder, None);
+            install_hook_sources(builder);
             dim_agent_capabilities::hooks::install(builder);
         },
         move |url, _| json!({"mcpServers":{"docs":configuration(url, "one")}}),
@@ -6845,7 +6770,7 @@ async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
         )
         .await
         .unwrap();
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     temporary(
         &session,
         "session.mcp_temporary.attach",
@@ -6867,7 +6792,7 @@ async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
         .unwrap()
         .refresh()
         .unwrap();
-    ready_server(&session, &later).await;
+    ready_server(env.agent.root(), &session, &later).await;
     temporary(
         &session,
         "session.mcp_temporary.detach",
@@ -6882,8 +6807,8 @@ async fn a_legacy_mcp_identity_keeps_its_original_handler_across_restore() {
         .restore_session(id, Default::default())
         .await
         .unwrap();
-    ready(&restored).await;
-    ready_server(&restored, &later).await;
+    ready(env.agent.root(), &restored).await;
+    ready_server(env.agent.root(), &restored, &later).await;
 
     let later_configured = mcp_names::mint(&later, &later, "lookup/item");
     let (pre, post_control, post_candidate) = (
@@ -7044,7 +6969,7 @@ async fn quiet_env_with(
     Env::with_config_protected_store(
         move |builder, remote| {
             builder.plugin(|names| Ok(Box::new(HooksSettingsPlugin::new(names, None)?)));
-            install_hook_sources(builder, None);
+            install_hook_sources(builder);
             dim_agent_capabilities::hooks::install(builder);
             configure(builder, remote);
         },
@@ -7246,13 +7171,14 @@ async fn call_on(env: &Env, session: &Session, branch: &str, name: &str) -> usiz
         let answered = answered.clone();
         tokio::spawn(async move {
             loop {
-                let mut pending = Vec::new();
-                approval.replay(|request, _| pending.push(request.approval_id.clone()));
-                for id in pending {
+                for request in approval.pending() {
+                    let id = request.approval_id;
                     if answered.lock().unwrap().contains(&id) {
                         continue;
                     }
-                    let _ = approval.respond(&id, ApprovalDecision::Allow).await;
+                    let _ = approval
+                        .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
+                        .await;
                     answered.lock().unwrap().push(id);
                 }
                 tokio::task::yield_now().await;
@@ -7400,7 +7326,7 @@ async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
         .restore_session(id, Default::default())
         .await
         .unwrap();
-    let docs_version = ready(&restored).await;
+    let docs_version = ready(env.agent.root(), &restored).await;
     adopted_on(&restored, "main", "docs", &docs_version).await;
 
     let minted = mcp_names::mint("docs", "docs", "lookup/item");
@@ -7449,12 +7375,14 @@ async fn a_pre_rename_session_keeps_its_saved_rule_across_upgrade() {
         .and_then(|line| line.service::<Permission>())
         .unwrap();
     let unpinned = permission
-        .check(
-            ApprovalCallData {
-                name: minted.clone(),
-                input: serde_json::Map::new(),
+        .decide(
+            dim_agent_capabilities::permission::DecisionRequest {
+                call: ApprovalCallData {
+                    name: minted.clone(),
+                    input: serde_json::Map::new(),
+                },
+                risk: None,
             },
-            None,
             Arc::new(|| {
                 Box::pin(async {
                     std::future::pending::<std::result::Result<(), rutis::Error>>().await
@@ -7586,7 +7514,7 @@ async fn a_pre_rename_session_with_two_holders_keeps_its_saved_rule_inactive() {
         .restore_session(id, Default::default())
         .await
         .unwrap();
-    let temporary_version = ready_server(&restored, &temporary).await;
+    let temporary_version = ready_server(env.agent.root(), &restored, &temporary).await;
     adopted_on(&restored, "main", &temporary, &temporary_version).await;
 
     let minted = mcp_names::mint(&temporary, &temporary, "lookup/item");
@@ -7759,7 +7687,7 @@ async fn a_pre_rename_session_with_a_later_source_keeps_the_earlier_holder_inact
         .restore_session(id, Default::default())
         .await
         .unwrap();
-    let temporary_version = ready_server(&restored, &temporary).await;
+    let temporary_version = ready_server(env.agent.root(), &restored, &temporary).await;
     adopted_on(&restored, "main", &temporary, &temporary_version).await;
 
     let minted = mcp_names::mint(&temporary, &temporary, "lookup/item");
@@ -7980,7 +7908,7 @@ async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> Restor
         .restore_session(id, Default::default())
         .await
         .unwrap();
-    let version = ready_server(&restored, &temporary).await;
+    let version = ready_server(env.agent.root(), &restored, &temporary).await;
     adopted_on(&restored, "main", &temporary, &version).await;
     for branch in [temp_branch, configured_branch] {
         adopted_on(&restored, branch, &temporary, &version).await;
@@ -8300,7 +8228,7 @@ async fn sibling_branches_opened_in_either_order_keep_their_own_legacy_owner() {
             .restore_session(id, Default::default())
             .await
             .unwrap();
-        let version = ready_server(&restored, &temporary_id).await;
+        let version = ready_server(env.agent.root(), &restored, &temporary_id).await;
         temporary(
             &restored,
             "session.mcp_temporary.attach",
@@ -8647,12 +8575,14 @@ async fn a_failed_origin_rebuild_is_retried_under_the_same_adoption() {
         .and_then(|line| line.service::<Permission>())
         .unwrap();
     let decision = permission
-        .check(
-            ApprovalCallData {
-                name: minted.clone(),
-                input: serde_json::Map::new(),
+        .decide(
+            dim_agent_capabilities::permission::DecisionRequest {
+                call: ApprovalCallData {
+                    name: minted.clone(),
+                    input: serde_json::Map::new(),
+                },
+                risk: None,
             },
-            None,
             Arc::new(|| {
                 Box::pin(async {
                     std::future::pending::<std::result::Result<(), rutis::Error>>().await
@@ -8685,7 +8615,7 @@ fn expected_mcp(name: String, source: McpToolSource, server: &str, tool: &str) -
 async fn a_temporary_mcp_approval_names_the_client_server_and_tool() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let binding = uuid::Uuid::new_v4().to_string();
     temporary(
         &session,
@@ -8709,7 +8639,7 @@ async fn a_temporary_mcp_approval_names_the_client_server_and_tool() {
 async fn a_user_mcp_approval_names_the_configuration_entry() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let name = env.tool_named(&session, "docs", "lookup/item").await;
     let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
     assert_eq!(
@@ -8736,7 +8666,7 @@ async fn a_project_mcp_approval_names_the_configuration_entry() {
     )
     .await;
     let session = env.session(true, PermissionPreset::WorkspaceWrite).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let name = env.tool_named(&session, "docs", "lookup/item").await;
     let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
     assert_eq!(
@@ -8752,17 +8682,19 @@ async fn a_plugin_mcp_approval_names_the_plugin_entry() {
     let env = Env::new().await;
     let dir = env.home.join("plugin-dir");
     std::fs::create_dir_all(&dir).unwrap();
-    env.directory
-        .register_plugin(
-            "fixture".into(),
-            dir,
-            json!({"mcpServers":{"docs": configuration(&env.url, "plugin")}}),
-            &CancellationToken::new(),
-        )
+    env.agent
+        .root()
+        .get::<McpService>()
+        .unwrap()
+        .register(dim_app_server::mcp::RegisterMcpPlugin {
+            plugin: "fixture".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            document: json!({"mcpServers":{"docs": configuration(&env.url, "plugin")}}),
+        })
         .await
         .unwrap();
     let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
-    let version = ready_id(&session, "fixture:docs").await;
+    let version = ready_id(env.agent.root(), &session, "fixture:docs").await;
     adopted_key(&session, "mcp:fixture:docs", Some(&version)).await;
     let name = env
         .tool_named(&session, "fixture:docs", "lookup/item")
@@ -8785,7 +8717,7 @@ async fn a_user_entry_named_like_another_source_stays_a_user_entry() {
     )
     .await;
     let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
-    let version = ready_id(&session, id).await;
+    let version = ready_id(env.agent.root(), &session, id).await;
     adopted_key(&session, &format!("mcp:{id}"), Some(&version)).await;
     let name = env.tool_named(&session, id, "lookup/item").await;
     let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
@@ -8810,7 +8742,7 @@ async fn a_project_entry_named_like_another_source_stays_a_project_entry() {
     env.update(SettingsScope::Project(1), id, McpChange::SetEnabled(true))
         .await;
     let session = env.session(true, PermissionPreset::WorkspaceWrite).await;
-    let version = ready_id(&session, id).await;
+    let version = ready_id(env.agent.root(), &session, id).await;
     adopted_key(&session, &format!("mcp:{id}"), Some(&version)).await;
     let name = env.tool_named(&session, id, "lookup/item").await;
     let (approval_id, meta) = env.call_until_approval(&session, name.clone()).await;
@@ -8823,10 +8755,10 @@ async fn a_project_entry_named_like_another_source_stays_a_project_entry() {
 }
 
 #[tokio::test]
-async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
+async fn a_pending_temporary_approval_keeps_its_tool_meta_across_pending_attach() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::WorkspaceWrite).await;
-    ready(&session).await;
+    ready(env.agent.root(), &session).await;
     let binding = uuid::Uuid::new_v4().to_string();
     temporary(
         &session,
@@ -8838,18 +8770,77 @@ async fn a_pending_temporary_approval_keeps_its_tool_meta_across_replay() {
     let server_id = format!("temporary:{binding}:ops");
     let name = env.tool_named(&session, &server_id, "lookup/item").await;
     let (approval_id, meta) = env.call_until_approval(&session, name).await;
-    let mut replayed = None;
-    session
+    let pending = session
         .line("main")
         .unwrap()
         .service::<Approval>()
         .unwrap()
-        .replay(|request, tool| {
-            if request.approval_id == approval_id {
-                replayed = tool.map(|identity| identity.meta().clone());
-            }
-        });
-    assert_eq!(replayed, Some(meta));
+        .pending();
+    assert!(
+        pending
+            .iter()
+            .any(|request| request.approval_id == approval_id),
+        "the pending approval is returned by pending()"
+    );
+    let identity = session
+        .line("main")
+        .unwrap()
+        .get::<ApprovalToolMetas>()
+        .and_then(|metas| metas.get(&approval_id).cloned())
+        .expect("the pending approval keeps its tool identity in ApprovalToolMetas");
+    assert_eq!(identity.meta(), &meta);
+    let projected = identity.for_reader("attached-client");
+    let mut expected_projected = meta;
+    expected_projected.mcp.as_mut().unwrap().owner = Some(dim_agent_types::McpToolOwner::Unknown);
+    assert_eq!(projected, expected_projected);
     session.close().await.unwrap();
+    env.close().await;
+}
+
+#[tokio::test]
+async fn mcp_state_changed_event_announces_live_transitions_and_close() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    let mcp = session.session_service::<McpSession>().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let observed = mcp.clone();
+    let listener = env
+        .agent
+        .root()
+        .listen::<mcp::McpStateChanged>()
+        .name(mcp::session_state_changes(session.id()))
+        .on(move |_, _| {
+            let _ = tx.send(observed.state());
+            async { Ok(None) }
+        })
+        .unwrap();
+
+    ready(env.agent.root(), &session).await;
+    env.update(SettingsScope::User, "docs", McpChange::SetEnabled(false))
+        .await;
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let state = rx.recv().await.expect("McpStateChanged stays live");
+            if state.servers.get("docs") == Some(&McpSourceState::Disabled) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("disabling an MCP server emits McpStateChanged with Disabled state");
+
+    session.close().await.unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let state = rx.recv().await.expect("McpStateChanged announces close");
+            if state.closed {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("closing a Session emits McpStateChanged with closed = true");
+
+    let _ = listener.dispose().await;
     env.close().await;
 }

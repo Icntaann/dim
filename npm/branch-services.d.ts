@@ -36,11 +36,28 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type DecideRequest = {
+  approvalId: string
+  decision: ApprovalDecision
+}
+
+export type DecideError = "unknown" | "cancelled" | "closed"
+
+export type AdmitRequest = {
+  call: ApprovalCallData
+  source: BranchSource
+  risk?: string | null
+}
+
+export type AdmitError = { denied: { reason: string } } | { cancelled: { reason: string } } | "closed"
+
 export interface Approval {
   pending(): Promise<ApprovalRequestData[]>
   pendingSummary(): Promise<PendingRequestSummary>
-  /** @throws {ApprovalRespondErrorThrown} */
-  decide(requestId: string, decision: ApprovalDecision): Promise<void>
+  /** @throws {DecideErrorThrown} */
+  decide(request: DecideRequest): Promise<void>
+  /** @throws {AdmitErrorThrown} */
+  admit(request: AdmitRequest, cancelled: () => void | Promise<void>): Promise<void>
 }
 
 export type BaselineSource = "provider_baseline" | "full_estimate"
@@ -677,6 +694,19 @@ export type WithdrawalOutcome = {
   warnings?: SubmitWarning[]
 } & Withdrawal
 
+export type InputUpdateRequest = {
+  inputId: string
+  user: UserInput
+}
+
+export type InputUpdate =
+  | { status: "updated"; inputId: string; sequence: number | bigint }
+  | { status: "notHeld" }
+
+export type InputUpdateOutcome = {
+  warnings?: SubmitWarning[]
+} & InputUpdate
+
 export type PendingRequest = {
   inputId: string
   publishedCutoff?: number | bigint | null
@@ -689,6 +719,8 @@ export type PendingReply = {
 export interface InputQueue {
   /** @throws {AgentErrorThrown} */
   withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  /** @throws {AgentErrorThrown} */
+  update(request: InputUpdateRequest): Promise<InputUpdateOutcome>
   /** @throws {AgentErrorThrown} */
   pending(request: PendingRequest): Promise<PendingReply>
 }
@@ -750,14 +782,53 @@ export interface PermissionRules {
   rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
 }
 
+export type DecisionRequest = {
+  call: ApprovalCallData
+  risk?: string | null
+}
+
 export type Decision =
   | { decision: "allow" }
   | { decision: "ask"; reason: string }
   | { decision: "deny"; reason: string }
 
+export type DecisionError = { cancelled: { reason: string } } | "closed"
+
+export type AdmitDecisionRequest = {
+  call: ApprovalCallData
+  risk?: string | null
+  source: BranchSource
+}
+
+export type DecisionReply = {
+  decision: Decision
+  advisorApproval: boolean
+}
+
+export type AdviceRequest = {
+  source: BranchSource
+  call: ApprovalCallData
+  risk?: string | null
+  decision: Decision
+}
+
+export type AdviceReply =
+  | { advice: "none" }
+  | { advice: "allow" }
+  | { advice: "ask"; reason: string }
+  | { advice: "deny"; reason: string }
+
+export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
+
 export interface Permission {
-  /** @throws {HostErrorThrown} */
-  check(call: ApprovalCallData, risk: string | null, cancelled: () => void | Promise<void>): Promise<Decision>
+  /** @throws {DecisionErrorThrown} */
+  decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
+  /** @throws {DecisionErrorThrown} */
+  admitDecision(request: AdmitDecisionRequest, cancelled: () => void | Promise<void>): Promise<DecisionReply>
+  /** @throws {ErrorThrown} */
+  advise(name: string, advise: (arg0: AdviceRequest) => AdviceReply | Promise<AdviceReply>): Promise<void>
+  /** @throws {PermissionUpdateErrorThrown} */
+  update(expected: number | bigint, policy: import('./plugin.js').PermissionPolicy): Promise<number | bigint>
 }
 
 export type PromptScope =
@@ -961,6 +1032,245 @@ export interface PromptSuggestionSettings {
   read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionConfig>
 }
 
+export type ResolveRequest = {
+  explicit?: ModelId | null
+  cwd?: string | null
+  reasoningEffort?: string | null
+}
+
+export type ModelPortError =
+  | { code: "invalid_request"; message: string }
+  | { code: "model_unavailable"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "owner_closed"; message: string }
+  | { code: "failed"; message: string }
+
+export type ToolSourceVersion = {
+  key: string
+  version: string
+}
+
+export type ModelConfiguration = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  tools?: ToolDefinition[] | null
+  toolSources?: ToolSourceVersion[]
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+export type ClearAction = "clear"
+
+export type ClearPreference = {
+  action: ClearAction
+}
+
+export type PreferenceUpdate = string | ClearPreference
+
+export type ModelPreferenceUpdate = {
+  reasoningEffort?: PreferenceUpdate | null
+  serviceTier?: PreferenceUpdate | null
+}
+
+export type PreferencesRequest = {
+  current: ModelConfiguration
+  update: ModelPreferenceUpdate
+}
+
+export type SelectableRequest = {
+}
+
+export type ModalityModelSnapshot = {
+  target: ModelId
+  operations: string[]
+  protocol: ModelProtocol
+}
+
+export type SelectableReply = {
+  models: ModelCapabilitySnapshot[]
+  default?: ModelId | null
+  modality?: ModalityModelSnapshot[]
+}
+
+export type Role = "user" | "assistant" | "tool_result"
+
+export type ContentMetadata =
+  | { protocol: "bedrock"; signature?: string | null }
+  | { protocol: "bedrock-redacted"; data: string }
+  | { protocol: "anthropic"; signature: string }
+  | { protocol: "anthropic-redacted"; data: string }
+  | { protocol: "gemini"; thoughtSignature: string }
+  | { protocol: "xai-responses"; itemId: string; encryptedContent?: string | null }
+  | { protocol: "openai-responses"; itemId: string; encryptedContent?: string | null; summaryIndex?: number | null; phase?: string | null }
+
+export type ToolContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+
+export type ToolContent = string | ToolContentBlock[]
+
+export type MessagePart =
+  | { type: "text"; providerMetadata?: ContentMetadata | null; text: string; startTime?: string | null; endTime?: string | null }
+  | { type: "image"; source: ImageSource }
+  | { type: "tool_use"; providerMetadata?: ContentMetadata | null; id: string; name: string; input: import('./plugin.js').BridgeJsonObject; startTime?: string | null }
+  | { type: "tool_result"; tool_use_id: string; content: ToolContent; structuredContent?: import('./plugin.js').BridgeJsonObject | null; is_error?: boolean | null }
+  | { type: "thinking"; providerMetadata?: ContentMetadata | null; thinking: string; startTime?: string | null; endTime?: string | null }
+
+export type MessageContent = string | MessagePart[]
+
+export type ProviderResponseOutput = {
+  modelId: string
+  endpoint: string
+  items: import('./plugin.js').BridgeJsonObject[]
+}
+
+export type Message = {
+  role: Role
+  content: MessageContent
+  response_output?: ProviderResponseOutput | null
+}
+
+export type CacheControl = { type: "ephemeral" }
+
+export type SystemPromptPart = { type: "text"; text: string; cache_control?: CacheControl | null }
+
+export type SystemPrompt = string | SystemPromptPart[]
+
+export type ModelRequest = {
+  providerId: string
+  modelId: string
+  capabilitySnapshot?: ModelCapabilitySnapshot | null
+  messages: Message[]
+  tools?: ToolDefinition[] | null
+  system?: SystemPrompt | null
+  config?: import('./plugin.js').ModelConfig | null
+  metadata?: RequestMetadata | null
+}
+
+export type InvokeMode = "once" | "dialogue"
+
+export type InvokeRequest = {
+  request: ModelRequest
+  mode: InvokeMode
+}
+
+export type ModelStopReason = "end_turn" | "tool_use" | "stop_sequence" | "max_tokens"
+
+export type InvokeReply = {
+  text: string
+  stopReason: ModelStopReason
+  usage?: import('./plugin.js').ProviderUsage | null
+}
+
+export type StartupTarget = {
+  provider?: string | null
+  modelId?: string | null
+}
+
+export type ModelPreferences = {
+  reasoningEffort?: string | null
+  serviceTier?: string | null
+}
+
+export type StartupConnectionInput = {
+  apiFormat: ModelProtocol
+  baseUrl: string
+  apiKey?: string | null
+  authToken?: string | null
+  headers?: Record<string, string>
+}
+
+export type AutoWindow = "auto"
+
+export type AutoCompactWindow = AutoWindow | string | number | bigint
+
+export type StartupInput = {
+  connection?: StartupConnectionInput | null
+  contextWindow?: number | bigint | null
+  maxOutputTokens?: number | bigint | null
+  autoCompactWindow?: AutoCompactWindow | null
+}
+
+export type AdoptStartupRequest = {
+  target: StartupTarget
+  cwd: string
+  preferences?: ModelPreferences
+  input?: StartupInput
+  current?: ModelConfiguration | null
+  selectionScope?: string | null
+}
+
+export type AdoptStartupAdopted = {
+  sessionId: string
+  generation?: string | null
+}
+
+export type AutoCompactWindowElevation = {
+  requested: AutoCompactWindow
+  effectiveTokens: number | bigint
+}
+
+export type AdoptStartupReply = {
+  model: ModelSelection
+  autoCompactWindowElevation?: AutoCompactWindowElevation | null
+  adopted: AdoptStartupAdopted
+}
+
+export type RetainStartupRequest = {
+  sessionId: string
+  generation?: string | null
+  model: ModelSelection
+}
+
+export type MediaRouteRequest = {
+  target: ModelId
+  operation: string
+}
+
+export type RealtimeDeclaration = {
+  protocol: string
+  path: string
+}
+
+export type MediaRouteReply = {
+  protocol: ModelProtocol
+  model: string
+  realtime?: RealtimeDeclaration | null
+  credentialOwner: string
+}
+
+export type CredentialRequest = {
+  target: ModelId
+  operation: string
+}
+
+export type CredentialReply = {
+  generation: string
+  protocol?: ModelProtocol | null
+  baseUrl?: string | null
+  headers?: Record<string, string>
+  bearer?: string | null
+  apiKey?: string | null
+}
+
+export interface ProviderService {
+  /** @throws {ModelPortErrorThrown} */
+  resolve(request: ResolveRequest): Promise<ModelSelection>
+  /** @throws {ModelPortErrorThrown} */
+  preferences(request: PreferencesRequest): Promise<ModelSelection>
+  /** @throws {ModelPortErrorThrown} */
+  selectable(request: SelectableRequest): Promise<SelectableReply>
+  /** @throws {ModelPortErrorThrown} */
+  invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  /** @throws {ModelPortErrorThrown} */
+  adoptStartup(request: AdoptStartupRequest, adopt: (arg0: ModelSelection) => AdoptStartupAdopted | Promise<AdoptStartupAdopted>): Promise<AdoptStartupReply>
+  /** @throws {ModelPortErrorThrown} */
+  retainStartup(request: RetainStartupRequest): Promise<void>
+  /** @throws {ModelPortErrorThrown} */
+  mediaRoute(request: MediaRouteRequest): Promise<MediaRouteReply>
+  /** @throws {ModelPortErrorThrown} */
+  credential(request: CredentialRequest): Promise<CredentialReply>
+}
+
 export type CallContext = {
   turnId: string
   requestId: string
@@ -983,12 +1293,44 @@ export interface ShellSession {
   runCommand(request: ShellCommandRequest): Promise<import('./plugin.js').ToolResult>
 }
 
-export type SkillsConfigReply = {
-  instructions?: string | null
+export type SkillRoot = {
+  plugin: string
+  root: string
 }
 
-export interface SkillsConfig {
-  get(): Promise<SkillsConfigReply>
+export type SkillsFaceError =
+  | { code: "closed" }
+  | { code: "skills_unavailable"; message: string }
+  | { code: "skills_write_failed"; message: string }
+  | { code: "skills_conflict"; message: string }
+  | { code: "skills_sync_failed"; message: string }
+
+export type PluginRoot = {
+  plugin: string
+}
+
+export interface SkillsCatalog {
+  /** @throws {SkillsFaceErrorThrown} */
+  register(request: SkillRoot): Promise<import('./plugin.js').SkillIssue[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  withdraw(request: PluginRoot): Promise<void>
+  /** @throws {SkillsFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  issues(request: PluginRoot): Promise<import('./plugin.js').SkillIssue[]>
+  instructions(): Promise<string | null>
+}
+
+export type SkillSummary = {
+  id: string
+  name: string
+  description: string
+  userInvocable: boolean
+}
+
+export interface SkillsBranch {
+  /** @throws {SkillsFaceErrorThrown} */
+  list(): Promise<SkillSummary[]>
 }
 
 export type TimelineInfo = {
@@ -1142,21 +1484,6 @@ export type DirectoryDisplay = {
   end?: BranchEndData | null
 }
 
-export type ToolSourceVersion = {
-  key: string
-  version: string
-}
-
-export type ModelConfiguration = {
-  providerId: string
-  modelId: string
-  capabilitySnapshot?: ModelCapabilitySnapshot | null
-  tools?: ToolDefinition[] | null
-  toolSources?: ToolSourceVersion[]
-  config?: import('./plugin.js').ModelConfig | null
-  metadata?: RequestMetadata | null
-}
-
 export type AdoptedConfiguration = {
   configuration?: ModelConfiguration | null
   through: number | bigint
@@ -1235,6 +1562,19 @@ export interface Wait {
   wait(request: WaitCallRequest): Promise<WaitResult>
 }
 
+export type AdoptRequest = {
+  turnId: string
+  requestId: string
+  callId: string
+  taskId: string
+  hostTaskId: string
+  description: string
+  title?: string | null
+  outputPath: string
+}
+
+export type AdoptError = "closing" | { timeline: { reason: string } }
+
 export type TaskError = { read: [] } | "unknown" | "closed" | "running"
 
 export type OutputPage = {
@@ -1258,6 +1598,8 @@ export type ExecEndedData = {
 export type WaitError = { read: [] } | "unknown" | "closed" | "timeout"
 
 export interface BackgroundExec {
+  /** @throws {AdoptErrorThrown} */
+  adopt(request: AdoptRequest): Promise<string>
   /** @throws {TaskErrorThrown} */
   output(taskId: string): Promise<string>
   /** @throws {OutputPageErrorThrown} */
@@ -1708,6 +2050,191 @@ export interface TimelineStoreFace {
   latestSnapshot(request: Snapshot): Promise<import('./plugin.js').TimelineRecoverySnapshot | null>
 }
 
+export type AvailabilityReply = {
+  available: boolean
+}
+
+export type AccountError =
+  | { code: "unavailable"; message: string }
+  | { code: "search_failed"; message: string }
+  | { code: "invalid_request"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "failed"; message: string }
+
+export type AccountView = {
+  issuer: string
+  subject: string
+  uid?: string | null
+  email?: string | null
+  name?: string | null
+  grantedScopes: string[]
+}
+
+export type AccountSnapshot = {
+  credentialEpoch: string
+  generation: number | bigint
+  account?: AccountView | null
+}
+
+export type ModelStatus = "active" | "beta" | "deprecated" | "unavailable"
+
+export type CatalogCapabilities = {
+  inputLimits?: ModelInputLimits | null
+  modalities: string[]
+  toolCalling: boolean
+  streaming: boolean
+  structuredOutput: boolean
+  vision: boolean
+  audio: boolean
+  reasoning: boolean
+  providerWebSearch?: boolean
+  contextWindow?: number | bigint | null
+  maxOutputTokens?: number | bigint | null
+  providerState?: import('./plugin.js').BridgeJsonObject | null
+}
+
+export type ModelPricing = {
+  inputTokenPrice?: number | null
+  outputTokenPrice?: number | null
+  currency?: string | null
+}
+
+export type RateLimit = {
+  requestsPerMinute?: number | bigint | null
+  tokensPerMinute?: number | bigint | null
+}
+
+export type CandidateId = {
+  providerId: string
+  modelId: string
+}
+
+export type FilledLimit = {
+  field: string
+  value: number | bigint
+  providerId: string
+  modelId: string
+  rule: string
+}
+
+export type ModelIdentification = {
+  rule: string
+  narrowedByDisplayName: boolean
+  candidates?: CandidateId[]
+  filled?: FilledLimit[]
+}
+
+export type ModelMetadata = {
+  description?: string | null
+  releaseDate?: string | null
+  pricing?: ModelPricing | null
+  rateLimit?: RateLimit | null
+  reasoning?: ModelReasoning | null
+  serviceTier?: ModelServiceTier | null
+  metadataSource?: string | null
+  matchedProviderId?: string | null
+  matchedModelId?: string | null
+  matchStrategy?: string | null
+  matchScore?: number | null
+  metadataMatchReason?: string | null
+  identification?: ModelIdentification | null
+  capabilityOverrideFields?: string[]
+  raw?: import('./plugin.js').BridgeJsonObject
+}
+
+export type ModelEntry = {
+  modelId: string
+  displayName: string
+  status: ModelStatus
+  capabilities: CatalogCapabilities
+  modelGuidePrompt?: string | null
+  metadata?: ModelMetadata | null
+  normalizedOverride?: boolean
+}
+
+export type ManagedModel = {
+  entry: ModelEntry
+  protocol: ModelProtocol
+  unavailableReason?: string | null
+  zdr: boolean
+}
+
+export type CatalogReply = {
+  account: AccountSnapshot
+  models: ManagedModel[]
+}
+
+export type CredentialRequest2 = {
+  providerId: string
+  modelId: string
+}
+
+export type CredentialReply2 = {
+  generation: string
+  protocol: ModelProtocol
+  baseUrl: string
+  headers: Record<string, string>
+  bearer: string
+  account: AccountSnapshot
+}
+
+export type RejectedRequest = {
+  generation: string
+}
+
+export type WebSearchRequest = {
+  query: string
+  count: number
+}
+
+export type WebSearchHit = {
+  title: string
+  url: string
+  snippet: string
+  publishedAt?: string | null
+}
+
+export type WebSearchResponse = {
+  results: WebSearchHit[]
+}
+
+export type TitleRequest = {
+  providerId: string
+  text: string
+}
+
+export type TitleUnavailableReason =
+  | "unsupported_provider"
+  | "account_unavailable"
+  | "disabled"
+  | "not_entitled"
+  | "quota_exhausted"
+  | "service_reloading"
+
+export type TitleReply =
+  | { kind: "generated"; title: string }
+  | { kind: "unavailable"; reason: TitleUnavailableReason }
+  | { kind: "failed" }
+  | { kind: "cancelled" }
+
+export interface DimAccount {
+  /** @throws {AccountErrorThrown} */
+  availability(): Promise<AvailabilityReply>
+  /** @throws {AccountErrorThrown} */
+  subscribe(cancelled: () => void | Promise<void>): Promise<AvailabilityReply>
+  /** @throws {AccountErrorThrown} */
+  catalog(cancelled: () => void | Promise<void>): Promise<CatalogReply>
+  /** @throws {AccountErrorThrown} */
+  credential(request: CredentialRequest2, cancelled: () => void | Promise<void>): Promise<CredentialReply2>
+  /** @throws {AccountErrorThrown} */
+  rejected(request: RejectedRequest, cancelled: () => void | Promise<void>): Promise<void>
+  /** @throws {AccountErrorThrown} */
+  search(request: WebSearchRequest, cancelled: () => void | Promise<void>): Promise<WebSearchResponse>
+  /** @throws {AccountErrorThrown} */
+  title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
+}
+
 export type SessionRef = {
   sessionId: string
   branchId: string
@@ -1779,6 +2306,81 @@ export interface ProcessActivity {
   release(id: number | bigint): Promise<boolean>
 }
 
+export type RegisterHooksPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type HooksFaceError =
+  | { code: "unknown_source"; message: string }
+  | { code: "invalid"; message: string }
+  | { code: "invalid_scope"; message: string }
+  | { code: "invalid_document"; message: string; reason?: string | null }
+  | { code: "user_only"; message: string }
+  | { code: "conflict"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "closed"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "storage"; message: string }
+
+export type HooksPluginRequest = {
+  plugin: string
+}
+
+export type HookRefusal = {
+  detail: string
+  reason?: string | null
+}
+
+export type HookSourcesRequest = {
+  cwd: string
+}
+
+export type HookSourcesSnapshot = {
+  sources: import('./plugin.js').HookSourceSnapshot[]
+}
+
+export interface HooksService {
+  /** @throws {HooksFaceErrorThrown} */
+  register(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdraw(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
+  /** @throws {HooksFaceErrorThrown} */
+  sources(request: HookSourcesRequest): Promise<HookSourcesSnapshot>
+}
+
+export type RegisterMcpPlugin = {
+  plugin: string
+  dir: string
+  document: import('./plugin.js').BridgeJsonValue
+}
+
+export type McpFaceError =
+  | { code: "mcp_invalid_config"; message: string; reason?: string | null }
+  | { code: "mcp_settings_conflict"; message: string }
+  | { code: "mcp_settings_read"; message: string }
+  | { code: "service_reloading" }
+  | { code: "operation_interrupted"; message: string }
+  | { code: "mcp_unavailable"; message: string }
+
+export type McpPluginRequest = {
+  plugin: string
+}
+
+export interface McpService {
+  /** @throws {McpFaceErrorThrown} */
+  register(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdraw(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  plugins(): Promise<string[]>
+  refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
+}
+
 export type McpSourceState =
   | { state: "disabled" }
   | { state: "connecting" }
@@ -1804,10 +2406,6 @@ export type McpWidgetResult = {
   blob?: string | null
   app?: import('./plugin.js').BridgeJsonObject | null
 }
-
-export type ToolContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
-
-export type ToolContent = string | ToolContentBlock[]
 
 export type McpAppCallResult = {
   content: ToolContent
@@ -2147,14 +2745,26 @@ export interface UiResources {
   withdraw(reference: ResourceRef): Promise<void>
 }
 
+/** What a method returning `Err(AccountError)` throws. */
+export type AccountErrorThrown = RustError<"AccountError", "unavailable" | "search_failed" | "invalid_request" | "cancelled" | "reloading" | "failed", AccountError>
+
+/** What a method returning `Err(AdmitError)` throws. */
+export type AdmitErrorThrown = RustError<"AdmitError", "denied" | "cancelled" | "closed", AdmitError>
+
+/** What a method returning `Err(AdoptError)` throws. */
+export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", AdoptError>
+
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
-/** What a method returning `Err(ApprovalRespondError)` throws. */
-export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
-
 /** What a method returning `Err(ContextUsageError)` throws. */
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", string, ContextUsageError>
+
+/** What a method returning `Err(DecideError)` throws. */
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed", DecideError>
+
+/** What a method returning `Err(DecisionError)` throws. */
+export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>
 
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
@@ -2167,6 +2777,9 @@ export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "
 
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
+
+/** What a method returning `Err(HooksFaceError)` throws. */
+export type HooksFaceErrorThrown = RustError<"HooksFaceError", "unknown_source" | "invalid" | "invalid_scope" | "invalid_document" | "user_only" | "conflict" | "unsynced" | "closed" | "cancelled" | "storage", HooksFaceError>
 
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
@@ -2183,14 +2796,23 @@ export type McpAppErrorThrown = RustError<"McpAppError", "Absent" | "Unsupported
 /** What a method returning `Err(McpError)` throws. */
 export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "UnknownServer" | "InvalidEntry" | "MoveConflict" | "MovePartial" | "CredentialsAreUserScoped" | "StaleSecretRecord" | "ImportConflict" | "ImportPartial" | "Disabled" | "Unavailable" | "Server" | "Auth" | "Closed" | "Cancelled" | "Worker", undefined>
 
+/** What a method returning `Err(McpFaceError)` throws. */
+export type McpFaceErrorThrown = RustError<"McpFaceError", "mcp_invalid_config" | "mcp_settings_conflict" | "mcp_settings_read" | "service_reloading" | "operation_interrupted" | "mcp_unavailable", McpFaceError>
+
 /** What a method returning `Err(MetadataError)` throws. */
 export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_found" | "storage", MetadataError>
+
+/** What a method returning `Err(ModelPortError)` throws. */
+export type ModelPortErrorThrown = RustError<"ModelPortError", "invalid_request" | "model_unavailable" | "cancelled" | "owner_closed" | "failed", ModelPortError>
 
 /** What a method returning `Err(OutputPageError)` throws. */
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
 
 /** What a method returning `Err(PermissionRulesError)` throws. */
 export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "failed" | "cancelled", PermissionRulesError>
+
+/** What a method returning `Err(PermissionUpdateError)` throws. */
+export type PermissionUpdateErrorThrown = RustError<"PermissionUpdateError", "conflict" | "closed" | "failed", PermissionUpdateError>
 
 /** What a method returning `Err(PluginFileError)` throws. */
 export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
@@ -2227,6 +2849,9 @@ export type SettingsFaceErrorThrown = RustError<"SettingsFaceError", "invalid" |
 
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+
+/** What a method returning `Err(SkillsFaceError)` throws. */
+export type SkillsFaceErrorThrown = RustError<"SkillsFaceError", "closed" | "skills_unavailable" | "skills_write_failed" | "skills_conflict" | "skills_sync_failed", SkillsFaceError>
 
 /** What a method returning `Err(StoreFault)` throws. */
 export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
@@ -2269,8 +2894,10 @@ export interface Services {
   promptSettings: PromptSettings
   sessionLanguage: SessionLanguage
   promptSuggestionSettings: PromptSuggestionSettings
+  providerService: ProviderService
   shellSession: ShellSession
-  skillsConfig: SkillsConfig
+  skillsCatalog: SkillsCatalog
+  skillsBranch: SkillsBranch
   timelineTree: TimelineTree
   branchLine: BranchLine
   toolchainSourceHost: ToolchainSourceHost
@@ -2287,10 +2914,13 @@ export interface Services {
   sessionLoader: SessionLoader
   timelineContext: TimelineContext
   timelineStore: TimelineStoreFace
+  dimAccount: DimAccount
   sessionPermissions: SessionPermissions
   collaborationConfig: CollaborationConfig
   collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
+  hooksService: HooksService
+  mcpService: McpService
   mcpSession: McpSession
   pluginFiles: PluginFiles
   settings: Settings
@@ -2302,15 +2932,16 @@ export interface Services {
 /** The data faces a line reaches. */
 export type LineFaces = {
   agentLoop: AgentLoop
-  approval: Approval
+  approval: Omit<Approval, 'admit'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   contextPreparation: ContextPreparation
   dispatcher: Omit<Dispatcher, 'consume' | 'listen'>
   inputQueue: InputQueue
-  permission: Omit<Permission, 'check'>
+  permission: Omit<Permission, 'admitDecision' | 'advise' | 'decide'>
   prompt: Prompt
   shellSession: ShellSession
+  skillsBranch: SkillsBranch
   timeline: Timeline
   timelineContext: TimelineContext
   wait: Wait
@@ -2325,7 +2956,6 @@ export type SessionFaces = {
   questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
-  skillsConfig: SkillsConfig
   submitChecksFace: SubmitChecksFace
   timelineStore: Omit<TimelineStoreFace, 'commits'>
   timelineTree: Omit<TimelineTree, 'create'>

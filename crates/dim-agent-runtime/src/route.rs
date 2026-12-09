@@ -160,10 +160,13 @@ impl SessionCall {
 
 const RELOADING: &str = "Reloading";
 
-pub const LIFECYCLE_METHODS: [(&str, &str); 10] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 13] = [
+    ("approval", "admit"),
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
-    ("permission", "check"),
+    ("permission", "admitDecision"),
+    ("permission", "advise"),
+    ("permission", "decide"),
     ("permissionRules", "rules"),
     ("timelineStore", "commits"),
     ("timelineTree", "create"),

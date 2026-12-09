@@ -3,8 +3,13 @@ use crate::understand_tests::DeclaredCategories;
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     host::{HostError, HostFuture, ResolveModalityConnection},
+    provider_service::{
+        InvokeReply, InvokeRequest, PreferencesRequest, ProviderOperations, ProviderService,
+        ResolveRequest, SelectableReply, SelectableRequest,
+    },
 };
 use dim_agent_runtime::{Names, wait_active};
+use dim_agent_types::ModelSelection;
 use dim_app_server::{plugin_files::PluginFilesPlugin, settings::SettingsPlugin};
 
 #[derive(Default)]
@@ -24,6 +29,31 @@ impl ResolveModalityConnection for HeldConnection {
             self.release.notified().await;
             Err(HostError::failed("connection unavailable"))
         })
+    }
+}
+
+struct UnusedProvider;
+
+impl ProviderOperations for UnusedProvider {
+    fn resolve(&self, _: ResolveRequest, _: CancellationToken) -> HostFuture<'_, ModelSelection> {
+        unreachable!("model already selected")
+    }
+    fn preferences(
+        &self,
+        _: PreferencesRequest,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        unreachable!("model already selected")
+    }
+    fn selectable(
+        &self,
+        _: SelectableRequest,
+        _: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        unreachable!("model already selected")
+    }
+    fn invoke(&self, _: InvokeRequest, _: CancellationToken) -> HostFuture<'_, InvokeReply> {
+        unreachable!("model already selected")
     }
 }
 
@@ -52,13 +82,7 @@ async fn a_connection_refusal_during_unload_leaves_the_terminal_write_to_shutdow
         Arc::new(Shared::new(
             storage.get::<PluginFiles>().unwrap(),
             storage.get::<Settings>().unwrap(),
-            Arc::new(ModelSelectionHost::new(Arc::new(|_, _| {
-                unreachable!("model already selected")
-            }))),
-            Arc::new(SelectableModelsHost::new(
-                Arc::new(|_| unreachable!("model already selected")),
-                Arc::new(|_| unreachable!("model already selected")),
-            )),
+            Arc::new(ProviderService::new(Arc::new(UnusedProvider))),
             Ctx::root().unwrap(),
             Arc::new(SystemClock),
             None,

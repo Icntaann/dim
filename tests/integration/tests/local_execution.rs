@@ -2252,7 +2252,7 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_exec_started_commit_releases_its_session_hold() {
-    use dim_agent_capabilities::workspace_tools::background::{StartError, StartRequest};
+    use dim_agent_capabilities::workspace_tools::background::{AdoptError, AdoptRequest};
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
     session.idle("main").await.unwrap();
@@ -2265,7 +2265,7 @@ async fn a_failed_exec_started_commit_releases_its_session_hold() {
         .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap();
     let err = background
-        .start(StartRequest {
+        .adopt(AdoptRequest {
             turn_id: "t".into(),
             request_id: "r".into(),
             call_id: "c".into(),
@@ -2283,7 +2283,10 @@ async fn a_failed_exec_started_commit_releases_its_session_hold() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, StartError::Timeline(AgentError::InvalidInput(_))),
+        matches!(
+            &err,
+            AdoptError::Timeline { reason } if reason.contains("injected exec/started failure")
+        ),
         "expected injected exec/started failure, got {err:?}"
     );
     assert_eq!(

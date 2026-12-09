@@ -221,6 +221,11 @@ fn subscription_changed() -> RpcError {
     )
 }
 
+enum ForwardState {
+    Buffering(Vec<Arc<SessionBroadcast>>),
+    Live,
+}
+
 struct Forward {
     connection: Weak<Connection>,
     session: Session,
@@ -231,10 +236,42 @@ struct Forward {
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
+    state: Mutex<ForwardState>,
 }
 impl Forward {
-    async fn on_event(&self, event: &SessionBroadcast) -> Result<Option<()>, Error> {
-        match &event.record {
+    async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
+        let mut state = self.state.lock().expect("forward state");
+        match &mut *state {
+            ForwardState::Buffering(buffered) => buffered.push(event),
+            ForwardState::Live => self.deliver(&event.record),
+        }
+        Ok(None)
+    }
+
+    fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
+        let mut state = self.state.lock().expect("forward state");
+        if let Some(connection) = self.connection.upgrade() {
+            for notice in pending {
+                connection.notify(&self.session_id, self.generation, notice);
+            }
+        }
+        if let ForwardState::Buffering(buffered) =
+            std::mem::replace(&mut *state, ForwardState::Live)
+        {
+            for event in buffered {
+                if let SessionBroadcastEvent::Event { event, .. } = &event.record
+                    && let EventKind::ApprovalRequest(data) = &event.kind
+                    && pending_ids.contains(&data.approval_id)
+                {
+                    continue;
+                }
+                self.deliver(&event.record);
+            }
+        }
+    }
+
+    fn deliver(&self, record: &SessionBroadcastEvent) {
+        match record {
             SessionBroadcastEvent::Closed => {
                 self.ended.store(true, Ordering::Relaxed);
                 self.acknowledge(u64::MAX);
@@ -303,7 +340,6 @@ impl Forward {
                 }
             }
         }
-        Ok(None)
     }
 }
 
@@ -595,7 +631,23 @@ impl Connection {
                     )
                     .await?;
                 configuration_outcome(outcome)?;
-                if let Err(error) = provider.retain_startup(&session, &route.model) {
+                let retained = match rpc
+                    .ctx
+                    .get::<dim_agent_capabilities::provider_service::ProviderService>(
+                ) {
+                    Some(face) => face
+                        .retain_startup(
+                            dim_agent_capabilities::provider_service::RetainStartupRequest {
+                                session_id: session.id().to_owned(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                                model: route.model.clone(),
+                            },
+                        )
+                        .await
+                        .map_err(port_error),
+                    None => Err(RpcError::reloading()),
+                };
+                if let Err(error) = retained {
                     let rollback = session
                         .configure(
                             dim_agent_runtime::ConfigureUpdate {
@@ -606,7 +658,7 @@ impl Connection {
                         )
                         .await?;
                     configuration_outcome(rollback)?;
-                    return Err(provider_error(error));
+                    return Err(error);
                 }
                 record.info.sequence =
                     rpc_line(rpc.index.as_ref(), session.id(), ROOT_BRANCH_ID)?.sequence();
@@ -643,19 +695,20 @@ impl Connection {
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
+            state: Mutex::new(ForwardState::Buffering(Vec::new())),
         });
         #[cfg(feature = "testing")]
         if self.hub.take_attach_failure_before_registration() {
             return Err(RpcError::closed());
         }
-        let admitted = self.hub.admit()?;
+        let listener_forward = forward.clone();
         let listener = host
             .ctx
             .listen::<SessionBroadcast>()
             .name(session_channel(&session_id))
             .on(move |event, _| {
-                let forward = forward.clone();
-                async move { forward.on_event(&event).await }
+                let forward = listener_forward.clone();
+                async move { forward.on_event(event).await }
             })
             .map_err(|_| RpcError::closed())?;
         let (signal, active) = watch::channel(());
@@ -678,6 +731,46 @@ impl Connection {
             None
         };
         let (availability, active) = availability.unzip();
+        let pending = crate::approval::pending(rpc.index.as_ref(), &session_id).await;
+        let mut pending_ids = HashSet::with_capacity(pending.len());
+        let mut pending_notices = Vec::with_capacity(pending.len());
+        for (branch_id, request) in pending {
+            pending_ids.insert(request.approval_id.clone());
+            let identities = (version >= 3 && self.mcp_identity())
+                .then(|| mcp_identity::live(&session, &branch_id))
+                .flatten();
+            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
+                .then(|| {
+                    session
+                        .line(&branch_id)
+                        .ok()
+                        .and_then(|owner| owner.get::<ApprovalToolMetas>())
+                        .and_then(|metas| {
+                            metas
+                                .get(&request.approval_id)
+                                .map(|identity| identity.for_reader(&self.id))
+                        })
+                })
+                .flatten();
+            pending_notices.push(approval_request(
+                version,
+                &session_id,
+                branch_id,
+                request,
+                identities.as_ref(),
+                approval_tool,
+            ));
+        }
+        let admitted = match self.hub.admit() {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                tokio::spawn(listener.dispose());
+                if let Some(availability) = availability {
+                    tokio::spawn(availability.dispose());
+                }
+                return Err(error);
+            }
+        };
         let ended = session.is_closing();
         let tasks = TaskTracker::new();
         let attached_clients =
@@ -767,37 +860,23 @@ impl Connection {
                 .send(Outbound::result(id, Ok(Reply::Attach(reply))), false)
                 .is_err()
             {
-                attachments.remove(&session_id);
+                if let Some(removed) = attachments.remove(&session_id) {
+                    tokio::spawn(removed.retire());
+                }
+                if let Some(previous) = previous {
+                    tokio::spawn(previous.retire());
+                }
                 return Err(RpcError::wire(-32603, "Connection closed"));
             }
             previous
         };
         drop(admitted);
         drop(scoped_admission);
+        forward.release(pending_notices, &pending_ids);
         if let Some(previous) = previous {
             previous.retire().await;
         }
         self.hub.notify_clients(&session_id);
-        crate::approval::replay(&session, |branch_id, request, tool| {
-            let identities = (version >= 3 && self.mcp_identity())
-                .then(|| mcp_identity::live(&session, branch_id))
-                .flatten();
-            let approval_tool = (version >= 3 && self.offers(APPROVAL_TOOL_FEATURE))
-                .then(|| tool.map(|tool| tool.for_reader(&self.id)))
-                .flatten();
-            self.notify(
-                &session_id,
-                generation,
-                approval_request(
-                    version,
-                    &session_id,
-                    branch_id.to_owned(),
-                    request.clone(),
-                    identities.as_ref(),
-                    approval_tool,
-                ),
-            );
-        });
         if version >= 3 && rpc.mcp.is_some() {
             let this = self.clone();
             let host = host.clone();

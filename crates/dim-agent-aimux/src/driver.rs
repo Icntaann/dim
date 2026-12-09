@@ -1,5 +1,5 @@
 use crate::{identity::ModelIdentity, request, stream};
-use aimux_core::{AbortSignal, AiMuxError, language_model::LanguageModel};
+use aimux_provider::{AbortSignal, AiMuxError, language_model::LanguageModel};
 use aimux_provider_utils::{
     Fetch, FetchError, FetchFunction, FetchRequest, FetchResponse, HeaderMapOpt, ProxyConfig,
     ReqwestFetch, Resolvable,

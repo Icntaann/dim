@@ -1,3 +1,4 @@
+pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
@@ -302,6 +303,12 @@ impl RunningServer {
     }
     pub fn service<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.root.get::<T>()
+    }
+    pub fn host_dispatch(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
+        self.root.get_at(&rutis_bridge::session::host_key(name))
     }
     #[cfg(feature = "testing")]
     pub fn managed_worktrees_face(&self) -> Option<Arc<dyn rutis_bridge::session::HostDispatch>> {
@@ -1592,7 +1599,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 }
 
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
-    use dim_agent_capabilities::host::SelectableModelsHost;
     use dim_agent_runtime::{SESSION_GROUP, names::register};
     register::<ServerControl>(catalog, None);
     register::<ProcessActivity>(catalog, None);
@@ -1613,13 +1619,13 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<ui_extensions::UiExtensions>(catalog, None);
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
     register::<settings::Settings>(catalog, None);
-    register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
+    register::<account::DimAccount>(catalog, None);
+    catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
-    register::<provider::ProviderService>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<SelectableModelsHost>());
+    register::<mcp::McpService>(catalog, None);
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
@@ -1637,8 +1643,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "processActivity",
         "sessions",
         "sessionFiles",
-        "managedSearch",
-        "auxiliaryModel",
         "settings",
         "ocrHelper",
     ] {
@@ -1668,7 +1672,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("timelineFactory", "control"),

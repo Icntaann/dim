@@ -106,7 +106,7 @@ impl std::error::Error for ConfinedError {
 }
 
 impl HostPlatform {
-    pub async fn spawn_confined_process(
+    pub(super) async fn spawn_confined_process(
         &self,
         spec: ConfinedSpec,
         confinement: Confinement,
@@ -387,4 +387,16 @@ async fn collect(
             };
         }
     }
+}
+
+#[cfg(feature = "testing")]
+pub async fn confined_for_test(
+    platform: &HostPlatform,
+    spec: ConfinedSpec,
+    confinement: Confinement,
+    cancel: CancellationToken,
+) -> Result<ConfinedOutput, ConfinedError> {
+    platform
+        .spawn_confined_process(spec, confinement, cancel)
+        .await
 }

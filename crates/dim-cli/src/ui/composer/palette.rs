@@ -322,7 +322,7 @@ pub fn render(
             &position(state, rows),
             skill_hint(state, rows).unwrap_or_else(|| {
                 if state.query.starts_with('$') {
-                    t("Esc back")
+                    t("Esc close")
                 } else {
                     t(HINT)
                 }
@@ -370,8 +370,6 @@ pub fn render_overlay(
     let title = paint(
         if query_in_border {
             &query_line
-        } else if state.query.starts_with('$') {
-            t("Skills")
         } else {
             t("Command Palette")
         },
