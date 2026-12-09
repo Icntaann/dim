@@ -2,6 +2,7 @@ use agent_client_protocol::schema::v1 as acp;
 use dim_agent_types::{
     CompactionTrigger, ContentBlock, ContextCompactionResult, ExecStatus, ImageSource,
     McpToolIdentity, ToolContent, ToolContentBlock, ToolResult, UserInput, markup,
+    temporary_mcp_server,
 };
 use dim_client::wire::{Event, EventContent, Progress};
 use serde_json::{Value, json};
@@ -493,11 +494,10 @@ pub(crate) fn presentation(
         ),
         _ => (
             mcp.map(|identity| {
-                one_line(&format!(
-                    "{}/{}",
-                    identity.display_server(),
-                    identity.tool_name
-                ))
+                let server = temporary_mcp_server(&identity.server_id)
+                    .map(|(_, name)| name)
+                    .unwrap_or(&identity.server_id);
+                one_line(&format!("{server}/{}", identity.tool_name))
             })
             .unwrap_or_else(|| name.to_owned()),
             acp::ToolKind::Other,

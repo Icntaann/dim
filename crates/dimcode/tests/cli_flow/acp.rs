@@ -6106,6 +6106,8 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
             ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({}), json!({"serverId":"ops","toolName":"disk_usage"})),
             ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({}), json!({"serverId":"docs","toolName":"lookup/item"})),
             ("mcp_offline_tool_habcdef123456", "mcp_offline_tool_habcdef123456", json!({}), Value::Null),
+            ("mcp_colon_my_server_tool_h000000000001", "mcp_colon_my_server_tool_h000000000001", json!({}), json!({"serverId":"temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:my:server","toolName":"disk_usage"})),
+            ("mcp_temporary_like_server_tool_h000000000002", "mcp_temporary_like_server_tool_h000000000002", json!({}), json!({"serverId":"temporary:a:b","toolName":"disk_usage"})),
             ("exec", "exec", json!({"command":"echo blank","title":"   "}), Value::Null),
             ("codemode-blank", "codemode", json!({"title":" \n ","code":"return 1"}), Value::Null),
             ("agent-blank", "agent", json!({"action":"request","title":" \n ","prompt":"Review"}), Value::Null),
@@ -6185,6 +6187,14 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
         announced("mcp_offline_tool_habcdef123456")["title"],
         "mcp_offline_tool_habcdef123456",
         "a call without MCP identity keeps the name it was announced with"
+    );
+    assert_eq!(
+        announced("mcp_colon_my_server_tool_h000000000001")["title"],
+        "my:server/disk_usage"
+    );
+    assert_eq!(
+        announced("mcp_temporary_like_server_tool_h000000000002")["title"],
+        "temporary:a:b/disk_usage"
     );
     assert_eq!(announced("exec")["title"], "echo blank");
     assert_eq!(announced("exec")["kind"], "execute");

@@ -93,14 +93,12 @@ impl McpToolIdentity {
             metadata.mcp_original_tool_name.as_deref()?,
         )
     }
+}
 
-    pub fn display_server(&self) -> &str {
-        self.server_id
-            .strip_prefix("temporary:")
-            .and_then(|rest| rest.split_once(':'))
-            .map(|(_, name)| name)
-            .unwrap_or(&self.server_id)
-    }
+pub fn temporary_mcp_server(server_id: &str) -> Option<(uuid::Uuid, &str)> {
+    let rest = server_id.strip_prefix("temporary:")?;
+    let (id, name) = rest.split_once(':')?;
+    Some((uuid::Uuid::parse_str(id).ok()?, name))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,4 +155,24 @@ pub struct ToolCallBatchView {
     pub turn_id: String,
     pub request_id: String,
     pub calls: Vec<ToolCallView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::temporary_mcp_server;
+
+    #[test]
+    fn a_temporary_server_name_keeps_its_colons() {
+        let (id, name) =
+            temporary_mcp_server("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:my:server")
+                .expect("a temporary MCP id");
+        assert_eq!(id.to_string(), "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
+        assert_eq!(name, "my:server");
+    }
+
+    #[test]
+    fn a_non_temporary_server_named_with_a_temporary_prefix_stays_whole() {
+        assert!(temporary_mcp_server("temporary:a:b").is_none());
+        assert!(temporary_mcp_server("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").is_none());
+    }
 }
