@@ -2329,7 +2329,8 @@ impl DynPlugin for PluginManagerPlugin {
             };
             let methods = ctx.require_at(&self.methods)?;
             let handler = manager.clone();
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "plugin",
                 METHODS

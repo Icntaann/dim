@@ -20,7 +20,8 @@ pub(super) fn install(
 ) -> rutis::Result<()> {
     let tree = service.tree.clone();
     let finished_tree = tree.clone();
-    methods.register(
+    SessionMethods::register_handler(
+        methods,
         ctx,
         "session.collaboration.pending",
         vec![MethodDecl::new(
@@ -38,7 +39,8 @@ pub(super) fn install(
         ("session.collaboration.history", true),
     ] {
         let tree = finished_tree.clone();
-        methods.register(
+        SessionMethods::register_handler(
+            methods,
             ctx,
             name,
             vec![MethodDecl::new(name, false, Interruption::Report)],

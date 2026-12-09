@@ -83,7 +83,8 @@ impl DynPlugin for GoalSession {
                 },
             )?;
             let owner = Arc::new(Owner { tree, identity });
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.goal",
                 ["set", "edit", "pause", "resume", "clear", "get"]

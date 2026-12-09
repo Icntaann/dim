@@ -65,7 +65,7 @@ test('packed plugin service types compile the fixtures and enforce the public ca
     .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
-import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
+import type { Settings, SourceId, ProjectAuthorized, SettingsFaceErrorThrown, ExecutionSettings, Switches, PromptSettings, PromptText, PromptSuggestionSettings, PromptSuggestionConfig, PermissionRules, PermissionRulesReply, Sessions, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, Store, ManagedWorktrees, WorktreeReply, ProviderService, ProviderInvokeReply, PluginFiles, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, MethodListed, MethodRegistrationErrorThrown, ProcessActivity, ProcessActivityErrorThrown, ShutdownReply, ShutdownErrorThrown, ReservedMethods, ReservedMethodsErrorThrown, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply, CollaborationSession, ApprovalDestination, AgentDescriptionsReply } from 'dimcode/plugin';
 import type { ModalityTasks, ModalityTargets, DimAccount } from 'dimcode/plugin';
 import type { ToolMetadata } from 'dimcode/plugin';
 import type { BridgeJsonValue, JsonValue, PromptEntry, PromptSources, PromptLoadErrorThrown, PromptRegistrationErrorThrown, SessionLanguage, SessionLanguageReply, SessionLanguageChange, Prompt, PromptConfigure, PromptConfigureErrorThrown, ConfigureOutcome, ConfigureUpdate, ContextPreparation, ContextUsage, ContextUsageErrorThrown } from 'dimcode/plugin';
@@ -151,17 +151,52 @@ void methods.register('fixture', [], typedSessionHandler);
 void management.register('fixture', [], typedHandler);
 void methods.register('fixture', [], async () => initialReply);
 void management.register('fixture', [], async () => configuredReply);
-void methods.register('fixture', [], async (call, cancelled, progress) => {
-  const sent: Promise<void> = progress(configured);
+void methods.register('fixture', [], async call => {
+  const sent: Promise<void> = methods.progress(call.callId, configured);
   await sent;
-  progress(entry);
-  progress({});
+  const isCancelled: boolean = await methods.cancelled(call.callId);
+  void isCancelled;
+  await methods.progress(call.callId, entry);
+  await methods.progress(call.callId, {});
   // @ts-expect-error progress carries data, not callbacks.
-  progress({ callback: () => null });
+  void methods.progress(call.callId, { callback: () => null });
   // @ts-expect-error Date is not bridge JSON data.
-  progress(new Date());
+  void methods.progress(call.callId, new Date());
   return { kind: 'value', value: configured };
 });
+const hasManagementMethod: boolean = await management.holds('example.status');
+const managementListed: MethodListed[] = await management.listed();
+const hasSessionMethod: boolean = await methods.holds('fixture.read');
+const sessionListed: MethodListed[] = await methods.listed();
+declare const methodRegErr: MethodRegistrationErrorThrown;
+const methodRegCode: 'invalid' | 'reserved' | 'duplicate' | 'closed' = methodRegErr.code;
+declare const processActivity: ProcessActivity;
+const processActive: boolean = await processActivity.activated();
+const processClosing: Promise<void> = processActivity.closing();
+const processKeptValue: { kept: number } = await processActivity.keep(async () => ({ kept: 1 }));
+const processKeptVoid: null = await processActivity.keep(async () => {});
+const processKeptSync: number = await processActivity.keep(() => 42);
+const processKeptSyncVoid: null = await processActivity.keep(() => {});
+const processHolds: number | bigint = await processActivity.holds();
+const shutdownReply: ShutdownReply = await processActivity.shutdown({ force: false });
+await processActivity.fault({ code: 'fatal', message: 'boom' });
+declare const activityErr: ProcessActivityErrorThrown;
+const activityErrCode: 'paused' | 'cancelled' | 'work_failed' = activityErr.code;
+declare const shutdownErr: ShutdownErrorThrown;
+const shutdownErrCode: 'conflict' = shutdownErr.code;
+declare const reserved: ReservedMethods;
+await reserved.check({ namespace: 'session.custom', declarations: [{ name: 'session.custom.read', mutating: false }] });
+declare const reservedErr: ReservedMethodsErrorThrown;
+const reservedErrCode: 'reserved' = reservedErr.code;
+// @ts-expect-error processActivity.hold was replaced by processActivity.keep(work).
+void processActivity.hold();
+// @ts-expect-error processActivity.release was replaced by processActivity.keep(work).
+void processActivity.release(1);
+// @ts-expect-error keep work returns BridgeJsonValue or void, not a Date.
+void processActivity.keep(async () => new Date());
+// @ts-expect-error keep sync work returns BridgeJsonValue or void, not a Date.
+void processActivity.keep(() => new Date());
+void [hasManagementMethod, managementListed, hasSessionMethod, sessionListed, methodRegCode, processActive, processClosing, processKeptValue, processKeptVoid, processKeptSync, processKeptSyncVoid, processHolds, shutdownReply, activityErrCode, shutdownErrCode, reservedErrCode];
 // @ts-expect-error nested callbacks cannot be returned through a contributed method.
 void methods.register('fixture', [], async () => ({ kind: 'value', value: { callback: () => null } }));
 // @ts-expect-error Date is not bridge JSON data.
@@ -180,7 +215,7 @@ void management.register('fixture', [], async () => ({ kind: 'other', value: con
 
 const declarations: MethodDeclaration[] = [{ name: 'example.status', mutating: false, interruption: 'report', progress: false }];
 void management.register('example', declarations, handler);
-void handler({ callId: 'call', method: 'example.status', params: [1, true] }, Promise.resolve(), async () => {});
+void handler({ callId: 'call', method: 'example.status', params: [1, true] });
 // @ts-expect-error a declaration states its interruption and progress.
 void management.register('example', [{ name: 'example.status', mutating: false }], handler);
 const at = { sessionId: 'session', branchId: 'main' };
@@ -394,12 +429,11 @@ void execute({
     systemPrompt: '', tools: ['example_echo'], collaborationRole: 'leader' },
 }, Promise.resolve());
 void methods.register('session.example', [{ name: 'session.example.echo', mutating: false, interruption: 'drain', progress: true }], sessionHandler);
-void sessionHandler({ callId: 'call', method: 'session.example.echo', params: { sessionId: 'session' } },
-  Promise.resolve(), async () => {});
+void sessionHandler({ callId: 'call', method: 'session.example.echo', params: { sessionId: 'session' } });
 // @ts-expect-error a Session method call names its Session.
-void sessionHandler({ callId: 'call', method: 'session.example.echo', params: {} }, Promise.resolve(), async () => {});
+void sessionHandler({ callId: 'call', method: 'session.example.echo', params: {} });
 void handler({ callId: 'call', method: 'example.status', params: [1, true],
-  origin: { connectionId: 'connection' } }, Promise.resolve(), async () => {});
+  origin: { connectionId: 'connection' } });
 const notificationOrigin: MethodDeclaration = { name: 'example.status', mutating: false,
   interruption: 'report', progress: false, notifications: ['example.changed'] };
 void notificationOrigin;

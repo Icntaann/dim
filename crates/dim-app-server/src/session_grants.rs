@@ -90,7 +90,8 @@ impl DynPlugin for SessionGrantsPlugin {
                 }))),
             )?;
             let owner = store.clone();
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.grants",
                 ["session.grants.add", "session.grants.remove"]

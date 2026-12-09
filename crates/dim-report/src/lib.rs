@@ -39,7 +39,8 @@ impl DynPlugin for Report {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
-            draft::register(ctx, &methods, "report", None)?;
+            let (decls, handler) = draft::prepare(ctx, "report", None)?;
+            ManagementMethods::register_handler(&methods, ctx, "report", decls, handler)?;
             parts.register(ctx, PartScope::Session, "ReportSession", |mount| {
                 Ok(Some(Box::new(ReportSession::new(mount.names)?)))
             })?;
@@ -99,7 +100,8 @@ impl DynPlugin for ReportSession {
                 home: platform.home,
                 tree: ctx.require_at(&self.tree)?,
             };
-            draft::register(ctx, &methods, "session.report", Some(session))?;
+            let (decls, handler) = draft::prepare(ctx, "session.report", Some(session))?;
+            SessionMethods::register_handler(&methods, ctx, "session.report", decls, handler)?;
             Ok(Effect::Done)
         })
     }

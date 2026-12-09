@@ -643,129 +643,134 @@ impl AgentIndex {
             }
             None => None,
         };
-        let activity = self
-            .activity
-            .take_hold()
-            .ok_or_else(|| SessionsError::reloading("process admission"))?;
-        let (host, config, policy) = self
-            .until_unloaded(async {
-                if request.policy.as_ref().is_some_and(|policy| {
-                    policy
-                        .allowed_tools
-                        .iter()
-                        .chain(&policy.disallowed_tools)
-                        .any(|name| name.trim().is_empty())
-                }) {
-                    return Err(SessionsError::rejected("Tool names must not be empty"));
-                }
-                distinct_names(&request.tools, "tool")?;
-                distinct_names(&request.skills, "Skill")?;
-                let (host, cwd) = self
-                    .launch_location(request.agent.as_deref(), &request.cwd)
-                    .await?;
-                let bound = match &request.starter {
-                    Some(starter) => {
-                        let lease = self.acquire(&starter.session_id).await?;
-                        lease
-                            .session
-                            .line(&starter.branch_id)
-                            .map(|owner| owner.get::<PermissionState>())?
-                            .ok_or_else(|| SessionsError::reloading("the starter's Permission"))?
-                            .policy
+        crate::ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            let (host, config, policy) = self
+                .until_unloaded(async {
+                    if request.policy.as_ref().is_some_and(|policy| {
+                        policy
+                            .allowed_tools
+                            .iter()
+                            .chain(&policy.disallowed_tools)
+                            .any(|name| name.trim().is_empty())
+                    }) {
+                        return Err(SessionsError::rejected("Tool names must not be empty"));
                     }
-                    None => self.session_defaults.permission_policy.clone(),
-                };
-                let requested = match request.policy {
-                    Some(policy) => policy,
-                    None if request.starter.is_some() => bound.clone(),
-                    None => PermissionPolicy::default(),
-                };
-                let policy = requested.cap(&bound);
-                if let Some(name) = request
-                    .tools
-                    .iter()
-                    .flatten()
-                    .find(|name| policy.disallowed_tools.contains(name))
-                {
-                    return Err(SessionsError::rejected(format!(
-                        "tool {name} is disallowed by the Session's policy"
-                    )));
-                }
-                let mut config = super::session_config(&host.profile, &self.session_defaults);
-                config.cwd = cwd;
-                config.permission_policy = policy.clone();
-                config.interactive = false;
-                config.initial_title = request.title.clone();
-                if let Some(tools) = request.tools.clone() {
-                    config.tools = Some(tools);
-                }
-                config.skills = request.skills.clone();
-                if self.selects_models {
-                    config.model = self
-                        .resolve_launch_model(
-                            &host,
-                            ResolveRequest {
-                                explicit: request.model,
-                                cwd: Some(config.cwd.clone()),
-                                reasoning_effort: request.reasoning_effort,
-                            },
-                            false,
-                        )
+                    distinct_names(&request.tools, "tool")?;
+                    distinct_names(&request.skills, "Skill")?;
+                    let (host, cwd) = self
+                        .launch_location(request.agent.as_deref(), &request.cwd)
                         .await?;
-                } else if request.reasoning_effort.is_some() {
-                    return Err(SessionsError::rejected(
-                        "Reasoning effort requires a model catalog",
-                    ));
-                } else if let Some(model) = request.model {
-                    config.model = ModelSelection {
-                        provider_id: model.provider_id,
-                        model_id: model.model_id,
-                        capability_snapshot: None,
-                        config: None,
-                        metadata: None,
+                    let bound = match &request.starter {
+                        Some(starter) => {
+                            let lease = self.acquire(&starter.session_id).await?;
+                            lease
+                                .session
+                                .line(&starter.branch_id)
+                                .map(|owner| owner.get::<PermissionState>())?
+                                .ok_or_else(|| {
+                                    SessionsError::reloading("the starter's Permission")
+                                })?
+                                .policy
+                        }
+                        None => self.session_defaults.permission_policy.clone(),
                     };
+                    let requested = match request.policy {
+                        Some(policy) => policy,
+                        None if request.starter.is_some() => bound.clone(),
+                        None => PermissionPolicy::default(),
+                    };
+                    let policy = requested.cap(&bound);
+                    if let Some(name) = request
+                        .tools
+                        .iter()
+                        .flatten()
+                        .find(|name| policy.disallowed_tools.contains(name))
+                    {
+                        return Err(SessionsError::rejected(format!(
+                            "tool {name} is disallowed by the Session's policy"
+                        )));
+                    }
+                    let mut config = super::session_config(&host.profile, &self.session_defaults);
+                    config.cwd = cwd;
+                    config.permission_policy = policy.clone();
+                    config.interactive = false;
+                    config.initial_title = request.title.clone();
+                    if let Some(tools) = request.tools.clone() {
+                        config.tools = Some(tools);
+                    }
+                    config.skills = request.skills.clone();
+                    if self.selects_models {
+                        config.model = self
+                            .resolve_launch_model(
+                                &host,
+                                ResolveRequest {
+                                    explicit: request.model,
+                                    cwd: Some(config.cwd.clone()),
+                                    reasoning_effort: request.reasoning_effort,
+                                },
+                                false,
+                            )
+                            .await?;
+                    } else if request.reasoning_effort.is_some() {
+                        return Err(SessionsError::rejected(
+                            "Reasoning effort requires a model catalog",
+                        ));
+                    } else if let Some(model) = request.model {
+                        config.model = ModelSelection {
+                            provider_id: model.provider_id,
+                            model_id: model.model_id,
+                            capability_snapshot: None,
+                            config: None,
+                            metadata: None,
+                        };
+                    }
+                    Ok((host, config, policy))
+                })
+                .await?;
+            if !reserved && let Some((launch_id, fingerprint)) = &launch {
+                let now = unix_millis();
+                match self
+                    .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
+                    .await
+                {
+                    Ok(Some(record)) => {
+                        return self
+                            .launch_from_key(
+                                record,
+                                fingerprint,
+                                flight.as_ref().and_then(LaunchFlight::token),
+                            )
+                            .await;
+                    }
+                    Ok(None) => {
+                        reserved_at = Some(now);
+                    }
+                    Err(error) => {
+                        return Err(error.into());
+                    }
                 }
-                Ok((host, config, policy))
-            })
-            .await?;
-        if !reserved && let Some((launch_id, fingerprint)) = &launch {
-            let now = unix_millis();
-            if let Some(record) = self
-                .reserve_launch_key(launch_id.clone(), fingerprint.clone(), now)
-                .await?
-            {
-                return self
-                    .launch_from_key(
-                        record,
-                        fingerprint,
-                        flight.as_ref().and_then(LaunchFlight::token),
-                    )
-                    .await;
             }
-            reserved_at = Some(now);
-        }
-        let origin = request.origin.map(LaunchOrigin::session_origin);
-        let policy_text =
-            serde_json::to_string(&policy).map_err(|error| SessionsError::Failed {
-                message: format!("the effective launch policy: {error}"),
-            })?;
-        let launch_key =
-            launch
-                .as_ref()
-                .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
-                    launch_id: launch_id.clone(),
-                    fingerprint: fingerprint.clone(),
-                    policy: policy_text.clone(),
-                    worktree: None,
-                    reserved_at_ms: reserved_at.unwrap_or_default(),
-                });
-        let index = self.clone();
-        let requested = request.tools.clone();
-        let created = tokio::spawn(async move {
-            let _flight = flight;
-            let _activity = activity;
-            let finish_index = index.clone();
-            let finish = move |session: Session| -> BoxFuture<
+            let origin = request.origin.map(LaunchOrigin::session_origin);
+            let policy_text =
+                serde_json::to_string(&policy).map_err(|error| SessionsError::Failed {
+                    message: format!("the effective launch policy: {error}"),
+                })?;
+            let launch_key =
+                launch
+                    .as_ref()
+                    .map(|(launch_id, fingerprint)| crate::storage::LaunchKeyInput {
+                        launch_id: launch_id.clone(),
+                        fingerprint: fingerprint.clone(),
+                        policy: policy_text.clone(),
+                        worktree: None,
+                        reserved_at_ms: reserved_at.unwrap_or_default(),
+                    });
+            let index = self.clone();
+            let requested = request.tools.clone();
+            let created = tokio::spawn(async move {
+                let _flight = flight;
+                let finish_index = index.clone();
+                let finish = move |session: Session| -> BoxFuture<
                 'static,
                 Result<(), super::CreateSessionError>,
             > {
@@ -774,63 +779,81 @@ impl AgentIndex {
                     index.admit_tools(&session, requested.as_deref()).await
                 })
             };
-            let created = index
-                .create_with_worktree(
-                    &host,
-                    config,
-                    PROTOCOL_VERSION,
-                    origin.unwrap_or(SessionOrigin::Internal),
-                    request.worktree,
-                    launch_key.clone(),
-                    finish,
+                crate::ProcessActivity::keep_typed(
+                    &index.activity,
+                    index.admission_ctx(),
+                    || async {
+                        let created = index
+                            .create_with_worktree(
+                                &host,
+                                config,
+                                PROTOCOL_VERSION,
+                                origin.unwrap_or(SessionOrigin::Internal),
+                                request.worktree,
+                                launch_key.clone(),
+                                finish,
+                            )
+                            .await;
+                        let created = match created {
+                            Ok(created) => created,
+                            Err(error) => {
+                                if let Some(launch_key) = &launch_key
+                                    && !matches!(
+                                        error,
+                                        super::CreateSessionError::Agent(AgentError::Reloading(_))
+                                    )
+                                {
+                                    let _ = index
+                                        .release_launch_key(
+                                            launch_key.launch_id.clone(),
+                                            launch_key.reserved_at_ms,
+                                        )
+                                        .await;
+                                }
+                                return Err(error);
+                            }
+                        };
+                        index.retain_versions();
+                        if let Some(launch_key) = &launch_key {
+                            index
+                                .set_launch_published(
+                                    launch_key.launch_id.clone(),
+                                    created.0.id().to_owned(),
+                                )
+                                .await
+                                .map_err(super::CreateSessionError::Agent)?;
+                        }
+                        Ok::<_, super::CreateSessionError>(created)
+                    },
                 )
-                .await;
+                .await
+                .map_err(|_| {
+                    super::CreateSessionError::Agent(AgentError::Reloading(
+                        "process admission".into(),
+                    ))
+                })?
+            })
+            .await;
             let created = match created {
                 Ok(created) => created,
                 Err(error) => {
-                    if let Some(launch_key) = &launch_key
-                        && !matches!(
-                            error,
-                            super::CreateSessionError::Agent(AgentError::Reloading(_))
-                        )
-                    {
-                        let _ = index
-                            .release_launch_key(
-                                launch_key.launch_id.clone(),
-                                launch_key.reserved_at_ms,
-                            )
-                            .await;
-                    }
-                    return Err(error);
+                    return Err(SessionsError::Failed {
+                        message: error.to_string(),
+                    });
                 }
             };
-            index.retain_versions();
-            if let Some(launch_key) = &launch_key {
-                index
-                    .set_launch_published(launch_key.launch_id.clone(), created.0.id().to_owned())
-                    .await
-                    .map_err(super::CreateSessionError::Agent)?;
-            }
-            Ok::<_, super::CreateSessionError>(created)
+            let (session, worktree) = match created {
+                Ok(created) => created,
+                Err(error) => return Err(launch_error(error)),
+            };
+            Ok(LaunchReply {
+                session_id: session.id().to_owned(),
+                policy,
+                worktree,
+            })
         })
-        .await;
-        let created = match created {
-            Ok(created) => created,
-            Err(error) => {
-                return Err(SessionsError::Failed {
-                    message: error.to_string(),
-                });
-            }
-        };
-        let (session, worktree) = match created {
-            Ok(created) => created,
-            Err(error) => return Err(launch_error(error)),
-        };
-        Ok(LaunchReply {
-            session_id: session.id().to_owned(),
-            policy,
-            worktree,
-        })
+        .await
+        .map_err(|_| SessionsError::reloading("process admission"))?
     }
 
     async fn admit_tools(

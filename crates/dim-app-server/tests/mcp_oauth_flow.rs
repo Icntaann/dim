@@ -727,17 +727,15 @@ async fn sign_in_connects_refreshes_once_per_key_and_signs_out() {
         .server
         .service::<dim_app_server::methods::ManagementMethods>()
         .unwrap();
-    let accepted = methods
-        .provider("mcp.auth.start")
-        .unwrap()
-        .accept(
-            "mcp.auth.start".into(),
-            user("docs"),
-            None,
-            cancelled,
-            |_| {},
-        )
-        .unwrap();
+    let accepted = dim_app_server::methods::ManagementMethods::call(
+        &methods,
+        "mcp.auth.start".into(),
+        user("docs"),
+        None,
+        cancelled,
+        |_| {},
+    )
+    .unwrap();
     let error = accepted.reply.await.unwrap().unwrap_err();
     assert_eq!(error.data.unwrap().app_error, "operation_interrupted");
     let _ = accepted.settled.await;

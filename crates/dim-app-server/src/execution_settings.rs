@@ -128,7 +128,8 @@ impl DynPlugin for ExecutionBackendPlugin {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            ManagementMethods::register_handler(
+                &methods,
                 ctx,
                 "host.execution",
                 vec![MethodDecl::new(

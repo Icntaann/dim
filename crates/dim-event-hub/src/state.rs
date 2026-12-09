@@ -15,6 +15,7 @@ pub struct InstanceState {
     sessions: KeyedLocks,
     events: KeyedLocks,
     budget: Arc<Semaphore>,
+    admission_ctx: Mutex<Option<rutis::Ctx>>,
 }
 
 impl Default for InstanceState {
@@ -26,11 +27,27 @@ impl Default for InstanceState {
             sessions: KeyedLocks::default(),
             events: KeyedLocks::default(),
             budget: Arc::new(Semaphore::new(MAX_DELIVERIES_IN_FLIGHT)),
+            admission_ctx: Mutex::new(None),
         }
     }
 }
 
 impl InstanceState {
+    pub(crate) fn set_admission_ctx(&self, ctx: rutis::Ctx) {
+        *self.admission_ctx.lock().expect("eventhub admission ctx") = Some(ctx);
+    }
+
+    pub(crate) fn clear_admission_ctx(&self) {
+        *self.admission_ctx.lock().expect("eventhub admission ctx") = None;
+    }
+
+    pub(crate) fn admission_ctx(&self, fallback: &rutis::Ctx) -> rutis::Ctx {
+        self.admission_ctx
+            .lock()
+            .expect("eventhub admission ctx")
+            .clone()
+            .unwrap_or_else(|| fallback.clone())
+    }
     pub(crate) fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
     }

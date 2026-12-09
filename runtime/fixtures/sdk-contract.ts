@@ -183,11 +183,12 @@ export const sessionExample = definePlugin({
       },
     );
 
-    await ctx.use<SessionMethods>('sessionMethods').register(
+    const methods = ctx.use<SessionMethods>('sessionMethods');
+    await methods.register(
       'session.example',
       [{ name: 'session.example.echo', mutating: false, interruption: 'report', progress: true }],
-      async (call, _cancelled, progress) => {
-        await progress({ phase: 'started' });
+      async call => {
+        await methods.progress(call.callId, { phase: 'started' });
         return { kind: 'value', value: call.params };
       },
     );

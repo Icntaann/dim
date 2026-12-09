@@ -1,11 +1,9 @@
 use dim_agent_runtime::{AgentError, Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
-use rutis_bridge::session::{
-    Error as BridgeError, HostDispatch, Reference, Reply, Value as BridgeValue, host_key_in, settle,
-};
+use rutis_bridge::session::Error as BridgeError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::Future,
@@ -480,23 +478,57 @@ impl Progress {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Interruption {
     Report,
     Drain,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MethodListed {
+    pub name: String,
+    pub mutating: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MethodCallOrigin {
+    pub connection_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForeignMethodCall {
+    pub call_id: String,
+    pub method: String,
+    pub params: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MethodCallOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum MethodRegistrationError {
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Reserved { message: String },
+    #[error("{message}")]
+    Duplicate { namespace: String, message: String },
+    #[error("{message}")]
+    Closed { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MethodDecl {
     pub name: String,
     pub mutating: bool,
-    #[serde(skip_serializing)]
     pub interruption: Interruption,
-    #[serde(skip_serializing)]
     pub progress: bool,
-    #[serde(default, skip_serializing)]
+    #[serde(default)]
     pub notifications: Vec<String>,
 }
 impl MethodDecl {
@@ -684,15 +716,15 @@ pub struct Accepted {
     pub registration: Option<CallRegistration>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum DirectReply {
+pub enum DirectReply {
     Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum ForeignReply {
+pub enum ForeignMethodReply {
     Value {
         kind: DirectReply,
         #[serde(default)]
@@ -703,19 +735,121 @@ enum ForeignReply {
         message: String,
     },
 }
-fn rethrown(error: &rutis_bridge::session::Error) -> Option<RpcError> {
-    let rutis_bridge::session::Error::Remote { name, message, .. } = error else {
-        return None;
-    };
-    let code = error.code()?;
-    Some(if name == "AgentError" {
-        RpcError::agent(code, message.clone())
-    } else {
-        RpcError::service(code, message.clone())
-    })
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ForeignCallError {
+    #[error("{message}")]
+    Remote {
+        name: String,
+        remote_code: String,
+        message: String,
+    },
+    #[error("{message}")]
+    Binding { message: String },
 }
 
-pub fn foreign_handler(call: Reference) -> Handler {
+impl From<rutis::host::CallError> for ForeignCallError {
+    fn from(error: rutis::host::CallError) -> Self {
+        if let Some(raw) = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<BridgeError>())
+            && let BridgeError::Remote { name, message, .. } = raw
+            && let Some(remote_code) = raw.code()
+        {
+            return Self::Remote {
+                name: name.clone(),
+                remote_code: remote_code.to_owned(),
+                message: message.clone(),
+            };
+        }
+        Self::Binding {
+            message: error.to_string(),
+        }
+    }
+}
+
+pub type ForeignCallback = Arc<
+    dyn Fn(
+            ForeignMethodCall,
+        ) -> BoxFuture<'static, std::result::Result<ForeignMethodReply, ForeignCallError>>
+        + Send
+        + Sync,
+>;
+
+struct ActiveMethodCall {
+    cancel: CancellationToken,
+    done: CancellationToken,
+    progress: Progress,
+}
+
+#[derive(Default)]
+struct ActiveMethodCalls {
+    entries: Mutex<HashMap<String, ActiveMethodCall>>,
+}
+
+struct ActiveMethodCallGuard {
+    active: Arc<ActiveMethodCalls>,
+    call_id: String,
+    done: CancellationToken,
+}
+
+impl Drop for ActiveMethodCallGuard {
+    fn drop(&mut self) {
+        self.active
+            .entries
+            .lock()
+            .expect("active method calls")
+            .remove(&self.call_id);
+        self.done.cancel();
+    }
+}
+
+impl ActiveMethodCalls {
+    fn begin(
+        self: &Arc<Self>,
+        call_id: String,
+        cancel: CancellationToken,
+        progress: Progress,
+    ) -> ActiveMethodCallGuard {
+        let done = CancellationToken::new();
+        self.entries.lock().expect("active method calls").insert(
+            call_id.clone(),
+            ActiveMethodCall {
+                cancel,
+                done: done.clone(),
+                progress,
+            },
+        );
+        ActiveMethodCallGuard {
+            active: self.clone(),
+            call_id,
+            done,
+        }
+    }
+
+    fn cancel_pair(&self, call_id: &str) -> Option<(CancellationToken, CancellationToken)> {
+        self.entries
+            .lock()
+            .expect("active method calls")
+            .get(call_id)
+            .map(|entry| (entry.cancel.clone(), entry.done.clone()))
+    }
+
+    fn send_progress(&self, call_id: &str, data: Value) {
+        let progress = self
+            .entries
+            .lock()
+            .expect("active method calls")
+            .get(call_id)
+            .map(|entry| entry.progress.clone());
+        if let Some(progress) = progress {
+            progress.send(data);
+        }
+    }
+}
+
+fn foreign_callback_handler(active: Arc<ActiveMethodCalls>, call: ForeignCallback) -> Handler {
     Arc::new(
         move |MethodCall {
                   method,
@@ -724,72 +858,64 @@ pub fn foreign_handler(call: Reference) -> Handler {
               }: MethodCall,
               cancel,
               progress| {
+            let active = active.clone();
             let call = call.clone();
             Box::pin(async move {
                 let interrupted = cancel.clone();
-                let _finish = cancel.clone().drop_guard();
-                let cancelled = BridgeValue::future(async move {
-                    cancel.cancelled().await;
-                    Ok(BridgeValue::Undefined)
-                });
-                let progress = BridgeValue::callback(move |args| {
-                    let [data]: [BridgeValue; 1] = args
-                        .list()?
-                        .try_into()
-                        .map_err(|_| BridgeError::value("progress needs one argument"))?;
-                    progress.send(data.json()?);
-                    Ok(BridgeValue::Undefined)
-                });
                 let call_id = origin
                     .caller
                     .as_ref()
                     .and_then(Caller::call_id)
                     .map(str::to_owned)
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let mut request = json!({"callId": call_id, "method": method, "params": params});
-                if let Some(caller) = &origin.caller {
-                    request["origin"] = json!({ "connectionId": caller.id() });
-                }
-                let reply = async {
-                    let value = call
-                        .call_async(BridgeValue::List(vec![request.into(), cancelled, progress]))
-                        .await?;
-                    settle(value).await?.json()
-                }
-                .await;
-                let reply = reply
-                    .and_then(|value| {
-                        serde_json::from_value::<ForeignReply>(value)
-                            .map_err(|error| BridgeError::value(error.to_string()))
-                    })
-                    .map_err(|error| {
-                        rethrown(&error).unwrap_or_else(|| {
-                            if interrupted.is_cancelled() {
-                                return RpcError::interrupted();
-                            }
-                            tracing::warn!(%error, "foreign method failed");
-                            RpcError::wire(-32603, "Method binding failed")
-                        })
-                    })?;
-                match reply {
-                    ForeignReply::Value {
+                let _guard = active.begin(call_id.clone(), cancel, progress);
+                let request = ForeignMethodCall {
+                    call_id,
+                    method,
+                    params,
+                    origin: origin.caller.as_ref().map(|caller| MethodCallOrigin {
+                        connection_id: caller.id().to_owned(),
+                    }),
+                };
+                match call(request).await {
+                    Ok(ForeignMethodReply::Value {
                         kind: DirectReply::Value,
                         value,
-                    } => Ok(value),
-                    ForeignReply::Error { code, message } => Err(RpcError::service(&code, message)),
+                    }) => Ok(value),
+                    Ok(ForeignMethodReply::Error { code, message }) => {
+                        Err(RpcError::service(&code, message))
+                    }
+                    Err(ForeignCallError::Remote {
+                        name,
+                        remote_code,
+                        message,
+                    }) => Err(if name == "AgentError" {
+                        RpcError::agent(&remote_code, message)
+                    } else {
+                        RpcError::service(&remote_code, message)
+                    }),
+                    Err(ForeignCallError::Binding { message }) => {
+                        if interrupted.is_cancelled() {
+                            return Err(RpcError::interrupted());
+                        }
+                        tracing::warn!(%message, "foreign method failed");
+                        Err(RpcError::wire(-32603, "Method binding failed"))
+                    }
                 }
             })
         },
     )
 }
 
-pub type Check = Arc<dyn Fn(&str, &[MethodDecl]) -> Result<(), Error> + Send + Sync>;
+pub type Check = Arc<
+    dyn Fn(&str, &[MethodDecl]) -> std::result::Result<(), MethodRegistrationError> + Send + Sync,
+>;
 
 struct Entry {
     provider: Arc<MethodProvider>,
 }
 
-pub enum Owner {
+enum Owner {
     Active(Arc<MethodProvider>),
     Left { row: Option<String> },
     None,
@@ -798,6 +924,7 @@ pub enum Owner {
 pub struct MethodTable {
     entries: Arc<Registrations<Entry>>,
     left: Arc<Mutex<HashMap<String, Option<String>>>>,
+    active: Arc<ActiveMethodCalls>,
     check: Check,
 }
 
@@ -806,6 +933,7 @@ impl MethodTable {
         Self {
             entries: Arc::default(),
             left: Arc::default(),
+            active: Arc::default(),
             check,
         }
     }
@@ -816,8 +944,39 @@ impl MethodTable {
         namespace: &str,
         declarations: Vec<MethodDecl>,
         handler: Handler,
-    ) -> Result<(), Error> {
+    ) -> std::result::Result<(), MethodRegistrationError> {
         self.register_with(ctx, namespace, declarations, handler, false)
+    }
+
+    pub fn register_foreign(
+        &self,
+        ctx: &Ctx,
+        namespace: &str,
+        declarations: Vec<MethodDecl>,
+        call: ForeignCallback,
+    ) -> std::result::Result<(), MethodRegistrationError> {
+        self.register_with(
+            ctx,
+            namespace,
+            declarations,
+            foreign_callback_handler(self.active.clone(), call),
+            true,
+        )
+    }
+
+    pub async fn cancelled(&self, call_id: &str) -> bool {
+        let Some((cancel, done)) = self.active.cancel_pair(call_id) else {
+            return false;
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => true,
+            _ = done.cancelled() => false,
+        }
+    }
+
+    pub fn progress(&self, call_id: &str, data: Value) {
+        self.active.send_progress(call_id, data);
     }
 
     fn register_with(
@@ -827,11 +986,29 @@ impl MethodTable {
         declarations: Vec<MethodDecl>,
         handler: Handler,
         foreign: bool,
-    ) -> Result<(), Error> {
+    ) -> std::result::Result<(), MethodRegistrationError> {
         (self.check)(namespace, &declarations)?;
         let row = ctx.row();
-        let provider = MethodProvider::new(ctx, namespace, declarations, handler, foreign)?;
-        self.entries.register(ctx, namespace, Entry { provider })?;
+        let provider = MethodProvider::new(ctx, namespace, declarations, handler, foreign)
+            .map_err(|error| match error.kind() {
+                Some(ErrorKind::PluginFailed(_)) => MethodRegistrationError::Invalid {
+                    message: error.to_string(),
+                },
+                _ => MethodRegistrationError::Closed {
+                    message: error.to_string(),
+                },
+            })?;
+        self.entries
+            .register(ctx, namespace, Entry { provider })
+            .map_err(|error| match error.kind() {
+                Some(ErrorKind::PluginFailed(_)) => MethodRegistrationError::Duplicate {
+                    namespace: namespace.to_owned(),
+                    message: error.to_string(),
+                },
+                _ => MethodRegistrationError::Closed {
+                    message: error.to_string(),
+                },
+            })?;
         self.left.lock().unwrap().remove(namespace);
         let (left, namespace) = (Arc::downgrade(&self.left), namespace.to_owned());
         ctx.effect(move || async move {
@@ -839,11 +1016,50 @@ impl MethodTable {
                 left.lock().unwrap().insert(namespace, row);
             }
             Ok(())
+        })
+        .map_err(|error| MethodRegistrationError::Closed {
+            message: error.to_string(),
         })?;
         Ok(())
     }
 
-    pub fn owner(&self, name: &str) -> Owner {
+    pub fn call(
+        &self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        self.call_with_withdrawn(name, params, site, entry_stopping, progress, |_| {
+            Err(RpcError::unknown_method())
+        })
+    }
+
+    pub fn call_with_withdrawn(
+        &self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+        withdrawn: impl Fn(Option<&str>) -> Result<RpcError, RpcError>,
+    ) -> Result<Accepted, RpcError> {
+        let provider = match self.owner(&name) {
+            Owner::Active(provider) => provider,
+            Owner::Left { row } => {
+                let fallback = withdrawn(row.as_deref())?;
+                match self.owner(&name) {
+                    Owner::Active(provider) => provider,
+                    _ => return Err(fallback),
+                }
+            }
+            Owner::None => return Err(RpcError::unknown_method()),
+        };
+        provider.accept(name, params, site, entry_stopping, progress)
+    }
+
+    fn owner(&self, name: &str) -> Owner {
         if !valid_name(name) {
             return Owner::None;
         }
@@ -868,13 +1084,6 @@ impl MethodTable {
             (Some(entry), None) => Owner::Active(entry.value.provider.clone()),
             (_, Some((_, row))) => Owner::Left { row },
             (None, None) => Owner::None,
-        }
-    }
-
-    pub fn provider(&self, name: &str) -> Option<Arc<MethodProvider>> {
-        match self.owner(name) {
-            Owner::Active(provider) => Some(provider),
-            Owner::Left { .. } | Owner::None => None,
         }
     }
 
@@ -907,62 +1116,14 @@ impl MethodTable {
         methods
     }
 
-    fn register_foreign(
-        &self,
-        ctx: &Ctx,
-        namespace: &str,
-        declarations: serde_json::Value,
-        call: Reference,
-    ) -> Result<(), Error> {
-        let declarations: Vec<MethodDecl> = serde_json::from_value(declarations)
-            .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
-        self.register_with(ctx, namespace, declarations, foreign_handler(call), true)
-    }
-}
-
-pub struct ForeignMethods(pub Arc<MethodTable>);
-impl HostDispatch for ForeignMethods {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({ "register": "async" }))
-    }
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "register" {
-            return Err(BridgeError::value(format!("no method {method}")));
-        }
-        let caller = rutis_bridge::session::caller_row()
-            .map(|row| row.ctx().clone())
-            .ok_or_else(|| {
-                BridgeError::value(
-                    "register needs the calling row's context: only a row of a language runtime can call it",
-                )
-            })?;
-        let mut args = match args {
-            BridgeValue::Undefined => Vec::new(),
-            args => args.list()?,
-        };
-        if args.len() > 3 {
-            return Err(BridgeError::value(format!(
-                "expected at most 3 arguments, received {}",
-                args.len()
-            )));
-        }
-        args.resize(3, BridgeValue::Undefined);
-        let mut args = args.into_iter();
-        let namespace: String = rutis_bridge::session::decode_value(args.next().expect("three"))?;
-        let declarations = args.next().expect("three").json()?;
-        let Some(BridgeValue::Reference(call)) = args.next().filter(
-            |call| matches!(call, BridgeValue::Reference(reference) if reference.is_function()),
-        ) else {
-            return Err(BridgeError::value(
-                "register needs a namespace, its declarations and its call function",
-            ));
-        };
-        let registered = self
-            .0
-            .register_foreign(&caller, &namespace, declarations, call)
-            .map(|()| BridgeValue::Undefined)
-            .map_err(|error| BridgeError::value(error.to_string()));
-        Ok(BridgeValue::future(async move { registered }))
+    pub fn listed_summary(&self) -> Vec<MethodListed> {
+        self.listed()
+            .into_iter()
+            .map(|decl| MethodListed {
+                name: decl.name,
+                mutating: decl.mutating,
+            })
+            .collect()
     }
 }
 
@@ -983,7 +1144,7 @@ pub struct ReservedMethodsRequest {
     pub declarations: Vec<ReservedMethod>,
 }
 
-#[derive(Debug, Serialize, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ReservedMethodsError {
     #[error("{message}")]
@@ -995,10 +1156,6 @@ pub struct ReservedMethods(Check);
 impl ReservedMethods {
     pub fn new(check: Check) -> Self {
         Self(check)
-    }
-
-    pub(crate) fn check_type(&self) -> Check {
-        self.0.clone()
     }
 }
 
@@ -1026,23 +1183,113 @@ impl ReservedMethods {
     }
 }
 
-pub struct SessionMethods(pub Arc<MethodTable>);
-impl std::ops::Deref for SessionMethods {
-    type Target = MethodTable;
-    fn deref(&self) -> &MethodTable {
-        &self.0
+pub struct SessionMethods {
+    table: Arc<MethodTable>,
+    closing: CancellationToken,
+}
+
+impl SessionMethods {
+    pub fn register_handler(
+        methods: &Self,
+        ctx: &Ctx,
+        namespace: &str,
+        declarations: Vec<MethodDecl>,
+        handler: Handler,
+    ) -> Result<(), Error> {
+        if methods.closing.is_cancelled() {
+            return Err(MethodRegistrationError::Closed {
+                message: "Session methods are closed".into(),
+            }
+            .into());
+        }
+        methods
+            .table
+            .register(ctx, namespace, declarations, handler)
+            .map_err(Error::from)
+    }
+
+    pub fn call(
+        methods: &Self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+    ) -> Result<Accepted, RpcError> {
+        if methods.closing.is_cancelled() {
+            return Err(RpcError::reloading());
+        }
+        methods
+            .table
+            .call(name, params, site, entry_stopping, progress)
+    }
+
+    pub fn call_with_withdrawn(
+        methods: &Self,
+        name: String,
+        params: Value,
+        site: Option<CallSite>,
+        entry_stopping: CancellationToken,
+        progress: impl Fn(Value) + Send + Sync + 'static,
+        withdrawn: impl Fn(Option<&str>) -> Result<RpcError, RpcError>,
+    ) -> Result<Accepted, RpcError> {
+        if methods.closing.is_cancelled() {
+            return Err(RpcError::reloading());
+        }
+        methods
+            .table
+            .call_with_withdrawn(name, params, site, entry_stopping, progress, withdrawn)
+    }
+}
+
+#[rutis::service]
+impl SessionMethods {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        namespace: String,
+        declarations: Vec<MethodDecl>,
+        call: impl Fn(
+            ForeignMethodCall,
+        )
+            -> BoxFuture<'static, std::result::Result<ForeignMethodReply, ForeignCallError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), MethodRegistrationError> {
+        if self.closing.is_cancelled() {
+            return Err(MethodRegistrationError::Closed {
+                message: "Session methods are closed".into(),
+            });
+        }
+        self.table
+            .register_foreign(ctx, &namespace, declarations, Arc::new(call))
+    }
+
+    pub async fn cancelled(&self, call_id: String) -> bool {
+        self.table.cancelled(&call_id).await
+    }
+
+    pub fn progress(&self, call_id: String, data: Value) {
+        self.table.progress(&call_id, data);
+    }
+
+    pub fn holds(&self, name: &str) -> bool {
+        self.table.holds(name)
+    }
+
+    pub fn listed(&self) -> Vec<MethodListed> {
+        self.table.listed_summary()
     }
 }
 
 pub struct SessionMethodsPlugin {
-    session: InstanceId,
     table: Key<SessionMethods>,
     reserved: Option<Key<ReservedMethods>>,
 }
 impl SessionMethodsPlugin {
     pub fn part(names: &Names<'_>) -> Result<Box<dyn DynPlugin>, Error> {
         Ok(Box::new(Self {
-            session: names.instance(dim_agent_runtime::SESSION_GROUP)?,
             table: names.key()?,
             reserved: names
                 .registered::<ReservedMethods>()
@@ -1061,18 +1308,36 @@ impl DynPlugin for SessionMethodsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let check: Check = match &self.reserved {
-                Some(reserved) => ctx.require_at(reserved)?.check_type(),
+                Some(reserved) => {
+                    let reserved = ctx.require_at(reserved)?;
+                    Arc::new(move |namespace, declarations| {
+                        reserved
+                            .check(ReservedMethodsRequest {
+                                namespace: namespace.to_owned(),
+                                declarations: declarations
+                                    .iter()
+                                    .map(|decl| ReservedMethod {
+                                        name: decl.name.clone(),
+                                        mutating: decl.mutating,
+                                        notifications: decl.notifications.clone(),
+                                    })
+                                    .collect(),
+                            })
+                            .map_err(|error| MethodRegistrationError::Reserved {
+                                message: error.to_string(),
+                            })
+                    })
+                }
                 None => Arc::new(|_, _| Ok(())),
             };
             let table = Arc::new(MethodTable::new(check));
-            ctx.provide_at::<dyn HostDispatch>(
-                host_key_in(
-                    &dim_agent_runtime::names::name_of::<SessionMethods>(),
-                    self.session,
-                ),
-                Arc::new(ForeignMethods(table.clone())),
+            ctx.provide_at(
+                self.table.clone(),
+                Arc::new(SessionMethods {
+                    table,
+                    closing: ctx.cancellation_token(),
+                }),
             )?;
-            ctx.provide_at(self.table.clone(), Arc::new(SessionMethods(table)))?;
             Ok(Effect::Done)
         })
     }

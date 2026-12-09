@@ -495,17 +495,20 @@ impl Fixture {
         fixture
     }
     async fn rpc(&self, name: &str, params: Value) -> Value {
-        self.server
-            .service::<ManagementMethods>()
-            .unwrap()
-            .provider(name)
-            .unwrap()
-            .accept(name.into(), params, None, CancellationToken::new(), |_| {})
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap()
+        let methods = self.server.service::<ManagementMethods>().unwrap();
+        ManagementMethods::call(
+            &methods,
+            name.into(),
+            params,
+            None,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap()
     }
     async fn configure(&self, model: Option<&str>) {
         self.configure_to(PROVIDER, model).await;

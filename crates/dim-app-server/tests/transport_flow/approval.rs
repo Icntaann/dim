@@ -2053,7 +2053,8 @@ impl rutis::host::DynPlugin for OwnerTestPart {
             let tools = ctx.require_at(&self.tools)?;
             let _ = self.registry.set(tools);
             let closed = self.closed.clone();
-            methods.register(
+            dim_agent_capabilities::methods::SessionMethods::register_handler(
+                &methods,
                 ctx,
                 "session.owner_probe",
                 vec![MethodDecl::new(

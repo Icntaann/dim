@@ -154,7 +154,8 @@ impl DynPlugin for AgentsSessionPlugin {
             let tree = ctx.require_at(&self.tree)?;
             let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
-            methods.register(
+            SessionMethods::register_handler(
+                &methods,
                 ctx,
                 SESSION_NAMESPACE,
                 vec![

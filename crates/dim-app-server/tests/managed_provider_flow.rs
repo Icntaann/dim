@@ -1346,15 +1346,19 @@ async fn an_account_catalog_summary_write_scopes_to_its_target() {
         params: serde_json::Value,
         cancel: &CancellationToken,
     ) -> serde_json::Value {
-        methods
-            .provider(name)
-            .unwrap()
-            .accept(name.into(), params, None, cancel.clone(), |_| {})
-            .unwrap()
-            .reply
-            .await
-            .unwrap()
-            .unwrap()
+        dim_app_server::methods::ManagementMethods::call(
+            methods,
+            name.into(),
+            params,
+            None,
+            cancel.clone(),
+            |_| {},
+        )
+        .unwrap()
+        .reply
+        .await
+        .unwrap()
+        .unwrap()
     }
     async fn active(view: &rutis::host::FiberView) {
         let mut status = view.watch();

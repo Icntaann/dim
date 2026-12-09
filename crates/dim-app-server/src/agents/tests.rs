@@ -550,15 +550,75 @@ async fn a_dependency_reload_records_a_creation_timeout_and_continues() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-#[test]
-fn settlements_end_only_the_ownership_they_name() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_creation_timeout_shuts_down_late_instance_under_original_admission() {
+    let home = tempfile::tempdir().unwrap();
+    let server = crate::serve(
+        builder(),
+        ServerConfig {
+            product_home: Some(home.path().to_owned()),
+            target_home: Some(home.path().join("native")),
+            session_execution: false,
+            startup_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let activity = server.root.get::<crate::ProcessActivity>().unwrap();
+    let id = uuid::Uuid::new_v4();
+    let agent_id = id.to_string();
+    let mut held = HeldCreation::new(&agent_id);
+    let create_task = {
+        let index = index.clone();
+        tokio::spawn(async move { index.create(id, None, None).await })
+    };
+    let _ = held.arrived().await;
+    let error = create_task
+        .await
+        .unwrap()
+        .err()
+        .expect("blocked creation must time out");
+    assert!(
+        error.to_string().contains("initialization timed out"),
+        "{error}"
+    );
+    assert!(
+        activity.holds() >= 1,
+        "timed-out creation must retain admission until the late instance shuts down"
+    );
+    assert!(
+        !crate::control::try_pause(&activity),
+        "idle pause must fail while the late creation still holds admission"
+    );
+    assert!(crate::control::request_shutdown(&activity, false));
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while activity.holds() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("late instance shutdown releases original admission");
+    assert!(index.host(Some(&agent_id)).is_none());
+    assert_eq!(
+        server.join().await.unwrap(),
+        crate::ShutdownReason::Graceful
+    );
+}
+
+#[tokio::test]
+async fn settlements_end_only_the_ownership_they_name() {
     let directory = Arc::new(AgentDirectory {
         attention_changes: tokio::sync::broadcast::channel(1).0,
         inner: Mutex::new(Inner::default()),
+        paused: Mutex::new(Vec::new()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),
         default_agent_id: std::sync::OnceLock::new(),
         server_instance_id: "test".to_owned(),
+        ctx: rutis::Ctx::root().unwrap(),
     });
     let first = directory.own("first", "agent-a", "/project");
     let _second = directory.own("second", "agent-a", "/project");
@@ -594,15 +654,17 @@ fn settlements_end_only_the_ownership_they_name() {
     );
 }
 
-#[test]
-fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
+#[tokio::test]
+async fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
     let directory = Arc::new(AgentDirectory {
         attention_changes: tokio::sync::broadcast::channel(1).0,
         inner: Mutex::new(Inner::default()),
+        paused: Mutex::new(Vec::new()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),
         default_agent_id: std::sync::OnceLock::new(),
         server_instance_id: "test".to_owned(),
+        ctx: rutis::Ctx::root().unwrap(),
     });
     let first = directory.own("session", "agent-a", "/project");
     let _second = directory.own("session", "agent-a", "/project");
