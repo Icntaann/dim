@@ -3444,7 +3444,7 @@ fn agent_definition(
             properties["prompt"] = json!({"type": "string",
                 "description": "The message that gives the member this task. A new member starts from this message alone."});
             properties["title"] = json!({"type": "string", "minLength": 1,
-                "description": "Short, nonblank single-line title for this task in the background task list; separate from prompt and the Agent profile name."});
+                "description": "A 2-5 word noun phrase naming what the task does, first word capitalized, such as \"Review the diff\". Shown in the background task list; separate from the prompt and the Agent profile name."});
             properties["profile"] = json!({
                 "type": "object",
                 "required": ["name", "description"],

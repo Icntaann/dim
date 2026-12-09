@@ -3959,3 +3959,20 @@ async fn read_names_the_maximum_limit() {
         "{tail}"
     );
 }
+
+#[tokio::test]
+async fn exec_declares_the_title_as_a_few_capitalized_words() {
+    let platform = dim_agent_capabilities::host_platform::testing::platform_with(
+        dim_agent_capabilities::host_platform::HostFacts::default(),
+    );
+    let definition = dim_agent_capabilities::workspace_tools::exec::definition_for(
+        &platform.info().await.unwrap(),
+    );
+    let schema = serde_json::to_value(&definition.input_schema).unwrap();
+    assert_eq!(
+        schema["properties"]["title"]["description"],
+        json!(
+            "A 2-5 word noun phrase naming what the command does, first word capitalized, such as \"Check the CLI\". Shown in the background task list; separate from the command."
+        )
+    );
+}

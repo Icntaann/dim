@@ -742,6 +742,66 @@ async fn foreground_echo_returns_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shell_execute_schema_requires_a_title_that_runtime_does_not_enforce() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[
+                ("execute", json!({"command": "printf 'untitled'"})),
+                (
+                    "execute",
+                    json!({"command": "printf 'titled'", "title": "Check the shell"}),
+                ),
+            ],
+        )
+        .await;
+    let events = until(&session, "tool results", |events| {
+        results(events).len() == 2
+    })
+    .await;
+    let outcomes = results(&events);
+    assert_eq!(outcomes[0].is_error, None, "{}", text(&outcomes[0]));
+    assert!(
+        text(&outcomes[0]).contains("untitled"),
+        "{}",
+        text(&outcomes[0])
+    );
+    assert_eq!(outcomes[1].is_error, None, "{}", text(&outcomes[1]));
+    assert!(
+        text(&outcomes[1]).contains("titled"),
+        "{}",
+        text(&outcomes[1])
+    );
+
+    let schema = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => data
+                .request
+                .tools
+                .as_ref()?
+                .iter()
+                .find(|tool| tool.name == "execute")
+                .map(|tool| serde_json::to_value(&tool.input_schema).unwrap()),
+            _ => None,
+        })
+        .expect("the shell session declares execute");
+    assert_eq!(schema["required"], json!(["command", "title"]));
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert!(schema["properties"]["title"].get("pattern").is_none());
+    assert_eq!(
+        schema["properties"]["title"]["description"],
+        json!(
+            "A 2-5 word noun phrase naming what the command does, first word capitalized, such as \"Check the CLI\". Shown in the background task list; separate from the command."
+        )
+    );
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failing_command_reports_exit_code() {
     let harness = Harness::new(platform(&[]).await).await;
     let session = harness.session().await;

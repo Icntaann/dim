@@ -47,7 +47,7 @@ pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to execute."},
-                "title": {"type": "string", "minLength": 1, "description": "Short, nonblank single-line task title shown in the background task list; separate from the command."},
+                "title": {"type": "string", "minLength": 1, "description": "A 2-5 word noun phrase naming what the command does, first word capitalized, such as \"Check the CLI\". Shown in the background task list; separate from the command."},
                 "cwd": {"type": "string", "description": "Working directory. Defaults to session cwd."},
                 "runInBackground": {
                     "type": "boolean",
