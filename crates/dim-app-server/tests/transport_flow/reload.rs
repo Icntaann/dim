@@ -940,7 +940,7 @@ async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new
     .await
     .unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
-    let created = client.rpc("session.create", create(json!([]))).await;
+    let created = client.rpc("session.create", create(json!(["wait"]))).await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = server.agent().unwrap().get_session(&sid).unwrap();
