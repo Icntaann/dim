@@ -1970,6 +1970,7 @@ impl App {
                 _ => {}
             }
         }
+        self.sync_tool_origins();
         self.request_reflow();
     }
 
@@ -18301,6 +18302,41 @@ mod tests {
             let collapsed = screen(&mut drawn.app, 100);
             assert!(!collapsed.contains("echo run"), "{collapsed}");
         }
+    }
+
+    #[test]
+    fn ctrl_o_fetches_missing_tool_origins_for_restored_groups() {
+        let mut drawn = attached();
+        drawn.app.tool_detail = Detail::Collapsed;
+        drawn.app.thinking_detail = Detail::Collapsed;
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        let mut row = (*message(false)).clone();
+        row.row_id = "tool-1".into();
+        row.kind = RowKind::ToolCall;
+        row.text.clear();
+        row.call_id = Some("call-1".into());
+        row.batch = Some("request-1".into());
+        row.tool_name = None;
+        row.tool_input = None;
+        row.result_text = Some("command output".into());
+        show(&mut drawn, vec![std::sync::Arc::new(row)]);
+        assert!(
+            sent.borrow().is_empty(),
+            "collapsed restored groups do not fetch origins: {:?}",
+            sent.borrow()
+        );
+        let _ = drawn.app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+            KeyCode::Char('o'),
+            Modifiers::CTRL,
+        )));
+        assert!(
+            matches!(sent.borrow().as_slice(), [Command::ToolOrigin {
+                request_id, call_id, ..
+            }] if request_id == "request-1" && call_id == "call-1"),
+            "Ctrl+O fetches origins for restored groups: {:?}",
+            sent.borrow()
+        );
     }
 
     #[test]
