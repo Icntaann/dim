@@ -1040,8 +1040,8 @@ pub(super) fn candidates_in_range(
                 .query(params_from_iter(&parameters))
                 .map_err(error)?;
             while let Some(row) = rows.next().map_err(error)? {
-                let sequence = read_sequence(row, 0)?;
-                let last_sequence = read_sequence(row, 1)?;
+                let sequence = read_sequence(row, 0).map_err(error)?;
+                let last_sequence = read_sequence(row, 1).map_err(error)?;
                 let kind: String = row.get(2).map_err(error)?;
                 if !indexed(&kind, "data") || matches!(kind.as_str(), "step/text" | "step/thinking")
                 {
