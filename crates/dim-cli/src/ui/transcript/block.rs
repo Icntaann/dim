@@ -655,6 +655,33 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_block_read_ignores_flag_values_in_the_file_list() {
+        for program in ["head", "tail"] {
+            let command = format!("{program} -n 5 README.md");
+            let rows = [call(
+                "exec",
+                json!({"command": command, "title": "Peek at the readme"}),
+                Some("line"),
+            )];
+            assert_eq!(
+                drawn(&rows, Detail::Collapsed, 120),
+                [format!("✓ Explored 1 file (README.md) · {program}")]
+            );
+            let expanded = drawn(&rows, Detail::Expanded, 120);
+            assert!(
+                expanded.iter().any(|line| line.contains("Read README.md")),
+                "{expanded:?}"
+            );
+            assert!(
+                !expanded
+                    .iter()
+                    .any(|line| line.contains("Read 5 README.md")),
+                "{expanded:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_explore_header_lists_unique_file_names_and_keeps_parents_on_collisions() {
         let rows = [
             call("read", json!({"path": "crates/a/mod.rs"}), Some("ok")),
