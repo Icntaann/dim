@@ -103,6 +103,7 @@ fn calls(root: &Path, services: &str) -> Result<String> {
     text += "\nexport interface CodeModeSlots {\n  run<T extends import('./plugin.js').BridgeJsonValue>(work: () => T | Promise<T>, cancelled: () => void | Promise<void>): Promise<T>\n  run(work: () => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<null>\n}\n";
     text += "\nexport interface ManagementMethods {\n  register<T extends import('./plugin.js').MethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: ForeignMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
     text += "\nexport interface SessionMethods {\n  register<T extends import('./plugin.js').SessionMethodReply<unknown>>(namespace: string, declarations: MethodDecl[], call: (call: import('./plugin.js').SessionMethodCall) => Promise<T & import('./plugin.js').CheckedData<T>> | (T & import('./plugin.js').CheckedData<T>)): Promise<void>\n  progress<T>(callId: string, data: T & import('./plugin.js').CheckedData<T>): Promise<void>\n}\n";
+    text += "\nexport interface Sessions {\n  call<C extends SessionsCall>(request: C): Promise<SessionsReply<RoutedReply<C>>>\n}\n";
     Ok(text)
 }
 
@@ -835,8 +836,21 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_types::RecoverySnapshot",
             "import('./plugin.js').TimelineRecoverySnapshot",
         )
-        .declarations(root.join("crates/dim-app-server"))?;
+        .declared(
+            "dim_agent_scheduler::document::AtSchedule",
+            "{ at: string }",
+        )
+        .declared(
+            "dim_agent_scheduler::runs::SessionOrigin",
+            "\"launch\" | \"reuse\"",
+        )
+        .declared(
+            "dim_agent_types::goal::GoalRead",
+            "import('./plugin.js').GoalRead",
+        )
+        .declarations(root.join("xtask"))?;
     let services = present_or_absent(services)?;
+    let services = partial_fields(services)?;
     let calls = calls(root, &services)?;
     let mut text = replaced(services);
     if !text.ends_with('\n') {
@@ -845,7 +859,60 @@ fn declarations(root: &Path) -> Result<String> {
     Ok(text + "\n" + &calls)
 }
 
-const PRESENT_OR_ABSENT: &[(&str, &str)] = &[("TimelineInfo", "title"), ("BranchOptions", "title")];
+const PRESENT_OR_ABSENT: &[(&str, &str)] = &[
+    ("TimelineInfo", "title"),
+    ("BranchOptions", "title"),
+    ("LaunchRequest", "reasoningEffort"),
+    ("LaunchModelRequest", "reasoningEffort"),
+];
+
+const PARTIAL_FIELDS: &[(&str, &str)] = &[("LaunchRequest", "policy")];
+
+fn partial_fields(services: String) -> Result<String> {
+    let mut text = String::with_capacity(services.len());
+    let mut owner = String::new();
+    let mut widened = vec![false; PARTIAL_FIELDS.len()];
+    for line in services.lines() {
+        if let Some(rest) = line.strip_prefix("export type ") {
+            owner = rest
+                .split([' ', '<', '{', '='])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+        } else if line == "}" {
+            owner.clear();
+        }
+        let member = PARTIAL_FIELDS
+            .iter()
+            .enumerate()
+            .find_map(|(index, (declaring, field))| {
+                let prefix = format!("  {field}?: ");
+                let rest = line.strip_prefix(prefix.as_str())?;
+                if *declaring != owner {
+                    return None;
+                }
+                let ty = rest.strip_suffix(" | null")?;
+                widened[index] = true;
+                Some(format!("{prefix}Partial<{ty}> | null"))
+            });
+        text += member.as_deref().unwrap_or(line);
+        text.push('\n');
+    }
+    let missing: Vec<String> = PARTIAL_FIELDS
+        .iter()
+        .zip(&widened)
+        .filter(|(_, done)| !**done)
+        .map(|((declaring, field), _)| format!("{declaring}.{field}"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "the service declarations no longer carry [{}] as a nullable defaulted input; update PARTIAL_FIELDS",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(text)
+}
 
 fn present_or_absent(services: String) -> Result<String> {
     let mut text = String::with_capacity(services.len());
@@ -897,10 +964,15 @@ fn present_or_absent(services: String) -> Result<String> {
 fn replaced(services: String) -> String {
     let mut text = String::new();
     let mut skipping = false;
+    let mut interface = "";
     for line in services.lines() {
         if line.starts_with("export type LineCall = {")
             || line.starts_with("export type SessionCall = {")
+            || line.starts_with("export type SessionsReply<T> = {")
         {
+            if line.starts_with("export type SessionsReply<T> = {") {
+                text += "export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }\n";
+            }
             skipping = true;
             continue;
         }
@@ -908,6 +980,19 @@ fn replaced(services: String) -> String {
             if line == "}" {
                 skipping = false;
             }
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix("export interface ")
+            .and_then(|rest| rest.strip_suffix(" {"))
+        {
+            interface = name;
+        } else if !interface.is_empty() && line == "}" {
+            interface = "";
+        } else if interface == "Sessions" && line.trim_start().starts_with("call(") {
+            continue;
+        } else if interface == "ToolRegistry" && line.trim_start().starts_with("register(") {
+            text += "  register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>\n";
             continue;
         }
         if line == "/** A call to one of the caller's own Session's lines. */"
@@ -919,6 +1004,119 @@ fn replaced(services: String) -> String {
         text.push('\n');
     }
     text
+}
+
+fn plugin_sdk_file(root: &Path) -> PathBuf {
+    root.join("npm/plugin.d.ts")
+}
+
+fn exported_interface_names(source: &str) -> std::collections::BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("export interface ")
+                .and_then(|rest| rest.split([' ', '<', '{']).next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn plugin_reexported_from_branch_services(source: &str) -> std::collections::BTreeSet<String> {
+    let mut exported = std::collections::BTreeSet::new();
+    let mut current: Option<Vec<String>> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("export type {") {
+            let mut names = Vec::new();
+            if let Some((body, after)) = rest.split_once('}') {
+                collect_export_list(body, &mut names);
+                if after.contains("'./branch-services.js'")
+                    || after.contains("\"./branch-services.js\"")
+                {
+                    exported.extend(names);
+                }
+            } else {
+                collect_export_list(rest, &mut names);
+                current = Some(names);
+            }
+            continue;
+        }
+        if let Some(mut names) = current.take() {
+            if let Some((body, after)) = trimmed.split_once('}') {
+                collect_export_list(body, &mut names);
+                if after.contains("'./branch-services.js'")
+                    || after.contains("\"./branch-services.js\"")
+                {
+                    exported.extend(names);
+                }
+            } else {
+                collect_export_list(trimmed, &mut names);
+                current = Some(names);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("export type ")
+            && let Some((_, rhs)) = rest.split_once('=')
+            && let Some(target) = rhs
+                .trim()
+                .strip_prefix("import('./branch-services.js').")
+                .or_else(|| rhs.trim().strip_prefix("import(\"./branch-services.js\")."))
+            && let Some(name) = target.split([';', '<', ' ', '&', '|']).next()
+            && !name.is_empty()
+        {
+            exported.insert(name.to_owned());
+        }
+    }
+    exported
+}
+
+fn collect_export_list(fragment: &str, out: &mut Vec<String>) {
+    for part in fragment.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let original = part
+            .split_once(" as ")
+            .map(|(lhs, _)| lhs.trim())
+            .unwrap_or(part);
+        if !original.is_empty() {
+            out.push(original.to_owned());
+        }
+    }
+}
+
+fn check_plugin_sdk(branch_services: &str, plugin_sdk: &str) -> Result<()> {
+    let generated_interfaces = exported_interface_names(branch_services);
+    let handwritten_interfaces = exported_interface_names(plugin_sdk);
+    let duplicates: Vec<&str> = generated_interfaces
+        .intersection(&handwritten_interfaces)
+        .map(String::as_str)
+        .collect();
+    if !duplicates.is_empty() {
+        return Err(format!(
+            "npm/plugin.d.ts duplicates generated service interfaces from npm/branch-services.d.ts; re-export them instead: [{}]",
+            duplicates.join(", ")
+        )
+        .into());
+    }
+    let reexported = plugin_reexported_from_branch_services(plugin_sdk);
+    let mut missing: Vec<&str> = exported_services(branch_services)
+        .values()
+        .copied()
+        .filter(|ty| !reexported.contains(*ty))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        return Err(format!(
+            "npm/plugin.d.ts does not re-export generated Services interfaces from npm/branch-services.d.ts: [{}]",
+            missing.join(", ")
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub fn write(root: &Path) -> Result<()> {
@@ -936,6 +1134,8 @@ pub fn check(root: &Path) -> Result<()> {
         )
         .into());
     }
+    let plugin_sdk = std::fs::read_to_string(plugin_sdk_file(root))?;
+    check_plugin_sdk(&written, &plugin_sdk)?;
     println!("service declarations passed");
     Ok(())
 }
@@ -1007,5 +1207,86 @@ mod derivation_tests {
             .map(|(service, method)| format!("{service}.{method}"))
             .collect();
         assert_eq!(extra, vec!["example.get".to_owned()]);
+    }
+
+    #[test]
+    fn check_plugin_sdk_rejects_duplicate_and_missing_service_interfaces() {
+        let generated = r#"
+export interface Foo {
+  ping(): Promise<void>
+}
+
+export interface Bar {
+  pong(): Promise<void>
+}
+
+export interface Services {
+  foo: Foo
+  bar: Bar
+}
+"#;
+        let clean = "export type { Foo, Bar } from './branch-services.js';\n";
+        assert!(check_plugin_sdk(generated, clean).is_ok());
+
+        let aliased = "export type { Foo } from './branch-services.js';\nexport type BarAlias = import('./branch-services.js').Bar;\n";
+        assert!(check_plugin_sdk(generated, aliased).is_ok());
+
+        let duplicated = "export interface Foo { ping(): Promise<void>; }\nexport type { Bar } from './branch-services.js';\n";
+        let duplicate_error = check_plugin_sdk(generated, duplicated)
+            .unwrap_err()
+            .to_string();
+        assert!(duplicate_error.contains("Foo"), "{duplicate_error}");
+
+        let missing = "export type { Foo } from './branch-services.js';\n";
+        let missing_error = check_plugin_sdk(generated, missing)
+            .unwrap_err()
+            .to_string();
+        assert!(missing_error.contains("Bar"), "{missing_error}");
+    }
+
+    #[test]
+    fn partial_fields_and_replaced_preserve_typed_sessions_and_tool_registry() {
+        let input = r#"
+export type LaunchRequest = {
+  policy?: import('./plugin.js').PermissionPolicy | null
+}
+
+export type SessionsReply<T> = {
+  ok: boolean
+}
+
+export interface ToolRegistry {
+  /** @throws {ToolErrorThrown} */
+  register(declaration: ToolDefinition, execute: (arg0: ForeignToolCall, arg1: Promise<void>) => import('./plugin.js').ToolResult, options?: ToolRegistrationOptions | null): Promise<void>
+  declarations(): Promise<Declarations>
+}
+
+export interface Sessions {
+  launch(request: LaunchRequest): Promise<SessionsReply<LaunchReply>>
+  call(request: CallRequest): Promise<SessionsReply<unknown>>
+}
+"#;
+        let widened = partial_fields(input.to_owned()).unwrap();
+        assert!(
+            widened.contains("policy?: Partial<import('./plugin.js').PermissionPolicy> | null"),
+            "{widened}"
+        );
+        let rewritten = replaced(widened);
+        assert!(
+            rewritten.contains(
+                "export type SessionsReply<T> = { ok: true; value: T } | { ok: false; error: SessionsFailure }"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(
+                "register(declaration: import('./plugin.js').ToolDefinition, execute: import('./plugin.js').ToolExecute, options?: ToolRegistrationOptions | null): Promise<void>"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("call(request: CallRequest)"),
+            "{rewritten}"
+        );
     }
 }
