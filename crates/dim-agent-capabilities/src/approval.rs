@@ -302,9 +302,15 @@ impl Approval {
             if inner.closed {
                 return Err(AdmitError::Closed);
             }
+            // The tool identity is in place before the request can publish,
+            // so a projection of the request always finds it.
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let mut metas = self.metas.get();
+            metas.insert(approval_id.clone(), tool);
+            self.metas.set(metas);
             let committed = self.timeline.append(
                 EventKind::ApprovalRequest(ApprovalRequestData {
-                    approval_id: uuid::Uuid::new_v4().to_string(),
+                    approval_id: approval_id.clone(),
                     source,
                     call,
                     reason,
@@ -322,8 +328,9 @@ impl Approval {
                     cancel: cancel.clone(),
                     response,
                 });
+            } else {
                 let mut metas = self.metas.get();
-                metas.insert(data.approval_id.clone(), tool);
+                metas.remove(&approval_id);
                 self.metas.set(metas);
             }
             committed
