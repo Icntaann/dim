@@ -927,6 +927,7 @@ fn migrate_store_inner(
         .iter()
         .chain(text::SCHEMA)
         .chain(members::SCHEMA)
+        .chain(members::INDEXES)
         .chain(arrays::SCHEMA)
         .chain(identities::SCHEMA)
         .copied()
