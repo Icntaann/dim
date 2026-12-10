@@ -20454,8 +20454,10 @@ mod tests {
                 config: None,
                 metadata: None,
             };
-            let mut config = ModelConfig::default();
-            config.temperature = Some(0.);
+            let config = ModelConfig {
+                temperature: Some(0.),
+                ..ModelConfig::default()
+            };
             let request = judge_request(&judge, &[Message::text(Role::User, text)], &config);
             window_facts(VIEW_WINDOW, 200., &request).count_tokens(&request)
         };
