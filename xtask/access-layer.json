@@ -1,26 +1,6 @@
 {
   "allow": [
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_batch_registered"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_registered"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::before"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::checkpoint"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/worktrees.rs",
       "item": "WorktreeFace"
