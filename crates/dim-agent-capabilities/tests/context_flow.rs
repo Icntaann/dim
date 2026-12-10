@@ -342,11 +342,12 @@ fn external_history(events: &ContextHistory) -> std::result::Result<Vec<HistoryE
 }
 
 #[derive(Default)]
-struct SilentFirstCall {
+struct HeldFirstCall {
     requests: std::sync::Mutex<Vec<Arc<ModelRequest>>>,
     entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
-impl ModelDriver for SilentFirstCall {
+impl ModelDriver for HeldFirstCall {
     fn invoke(
         &self,
         request: Arc<ModelRequest>,
@@ -359,20 +360,24 @@ impl ModelDriver for SilentFirstCall {
             requests.len()
         };
         Box::pin(async move {
-            if call > 1 {
-                return EchoModel.invoke(request, connection, cancel).await;
+            if call == 1 {
+                self.entered.notify_one();
+                tokio::select! {
+                    _ = self.release.notified() => {}
+                    _ = cancel.cancelled() => {
+                        return Err(HostError::Cancelled("cancelled by the provider".into()));
+                    }
+                }
             }
-            self.entered.notify_one();
-            cancel.cancelled().await;
-            Err(HostError::Cancelled("cancelled by the provider".into()))
+            EchoModel.invoke(request, connection, cancel).await
         })
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn() {
+async fn a_steer_during_a_model_call_continues_on_the_next_request_in_the_same_turn() {
     tokio::time::timeout(FLOW_GUARD, async {
-        let model = Arc::new(SilentFirstCall::default());
+        let model = Arc::new(HeldFirstCall::default());
         let agent = MinimalHost::start(&builder(model.clone())).await.unwrap();
         let session = agent
             .create_session(SessionConfig::default(), Default::default())
@@ -387,6 +392,7 @@ async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn
             .submit("STEER-MARKER".into(), InputMode::Steer, "main")
             .await
             .unwrap();
+        model.release.notify_one();
         session.idle("main").await.unwrap();
         let requests = model.requests.lock().unwrap().clone();
         let carries = |request: &ModelRequest| {
@@ -412,19 +418,17 @@ async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn
             })
             .collect();
         assert_eq!(starts.len(), 2);
-        let replaced = &starts[0];
+        let first = &starts[0];
         let terminal = position(
-            &|kind| matches!(kind, EventKind::ModelOutputEnd(data) if data.request_id == *replaced),
+            &|kind| matches!(kind, EventKind::ModelOutputEnd(data) if data.request_id == *first),
         );
         assert!(matches!(
             &events[terminal].kind,
             EventKind::ModelOutputEnd(ModelOutputEndData {
-                outcome: ModelOutputOutcome::Cancelled { reason },
+                outcome: ModelOutputOutcome::Completed { .. },
                 ..
-            }) if reason == dim_agent_capabilities::steer::REPLACED_BY_STEER
+            })
         ));
-        assert!(!events.iter().any(|event| matches!(&event.kind,
-            EventKind::Text(data) if data.request_id == *replaced)));
         let consumed = position(
             &|kind| matches!(kind, EventKind::InputConsumed(data) if data.input_id == steer.id),
         );
@@ -451,12 +455,6 @@ async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn
                 ..
             })
         ));
-        assert!(
-            requests[1]
-                .messages
-                .iter()
-                .all(|message| message.role != Role::Assistant)
-        );
         dim_agent_capabilities::history::validate_history_boundary(&events, "main").unwrap();
         agent.close().await.unwrap();
     })
@@ -679,22 +677,28 @@ impl DynPlugin for RewriteBaseline {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, self.name(), &["context/compaction"], |mut draft| {
-                if let EventKind::ContextCompaction(ContextCompactionData {
-                    outcome:
-                        ContextCompactionResult::Completed {
-                            context_baseline, ..
-                        },
-                    ..
-                }) = &mut draft.kind
-                {
-                    for entry in context_baseline {
-                        entry.message =
-                            Arc::new(Message::text(Role::User, "host-selected baseline"));
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                self.name(),
+                &["context/compaction"],
+                |mut draft| {
+                    if let EventKind::ContextCompaction(ContextCompactionData {
+                        outcome:
+                            ContextCompactionResult::Completed {
+                                context_baseline, ..
+                            },
+                        ..
+                    }) = &mut draft.kind
+                    {
+                        for entry in context_baseline {
+                            entry.message =
+                                Arc::new(Message::text(Role::User, "host-selected baseline"));
+                        }
                     }
-                }
-                Ok(draft)
-            })?;
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -922,14 +926,20 @@ impl DynPlugin for ExpandFinal {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "expand-final", &["model/call"], |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    Arc::make_mut(&mut call.request)
-                        .messages
-                        .push(Arc::new(Message::text(Role::User, "x".repeat(5000))));
-                }
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "expand-final",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        Arc::make_mut(&mut call.request)
+                            .messages
+                            .push(Arc::new(Message::text(Role::User, "x".repeat(5000))));
+                    }
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }

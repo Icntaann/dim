@@ -278,6 +278,10 @@ pub struct Progress {
     pub text_offset: u64,
     pub thinking: String,
     pub thinking_offset: u64,
+    #[serde(default)]
+    pub thinking_delta: Option<String>,
+    #[serde(default)]
+    pub thinking_base_length: Option<u64>,
     pub thinking_started_at: Option<u64>,
     pub retry: Option<RetryProgress>,
 }

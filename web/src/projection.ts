@@ -68,6 +68,80 @@ type Committed = { text: number; thinking: number; partId?: string }
 /** The reason a steer writes on the request it replaces before any output. */
 const REPLACED_BY_STEER = "replaced by steer"
 
+export class ThinkingDeltaDecoder {
+  private state: {
+    requestId: string | undefined
+    thinkingPartId: string | undefined
+    thinkingOffset: number
+    text: string
+    chars: number | undefined
+  } | undefined
+
+  get empty(): boolean {
+    return this.state === undefined
+  }
+
+  resolve(progress: ModelProgress): ModelProgress {
+    if (progress.thinkingDelta === undefined || progress.thinkingBaseLength === undefined) {
+      if (progress.thinking === "" && progress.thinkingOffset === 0) {
+        this.state = undefined
+      } else {
+        this.state = {
+          requestId: progress.requestId,
+          thinkingPartId: progress.thinkingPartId,
+          thinkingOffset: progress.thinkingOffset,
+          text: progress.thinking,
+          chars: undefined,
+        }
+      }
+      return progress
+    }
+    const delta = progress.thinkingDelta
+    const base = progress.thinkingBaseLength
+    const state = this.state
+    let text: string
+    let offset: number
+    let chars: number
+    const deltaChars = [...delta].length
+    if (
+      state !== undefined
+      && state.requestId === progress.requestId
+      && state.thinkingPartId === progress.thinkingPartId
+      && state.thinkingOffset === progress.thinkingOffset
+    ) {
+      const prevChars = state.chars ?? [...state.text].length
+      if (base >= state.thinkingOffset && base <= state.thinkingOffset + prevChars) {
+        const keep = base - state.thinkingOffset
+        if (keep === prevChars) {
+          text = state.text + delta
+          chars = prevChars + deltaChars
+        } else {
+          text = [...state.text].slice(0, keep).join("") + delta
+          chars = keep + deltaChars
+        }
+        offset = state.thinkingOffset
+      } else {
+        text = delta
+        offset = base
+        chars = deltaChars
+      }
+    } else {
+      text = delta
+      offset = base
+      chars = deltaChars
+    }
+    this.state = {
+      requestId: progress.requestId,
+      thinkingPartId: progress.thinkingPartId,
+      thinkingOffset: offset,
+      text,
+      chars,
+    }
+    const { thinkingDelta: _delta, thinkingBaseLength: _base, ...rest } = progress
+    return { ...rest, thinking: text, thinkingOffset: offset }
+  }
+}
+
 export class Projection {
   rows: TimelineRow[] = []
   /** Highest event sequence applied. */
@@ -118,6 +192,7 @@ export class Projection {
   private rowSeq = 0
   /** The error of the model failure the latest turn end may repeat. */
   private shownFailure: string | undefined
+  private thinkingWire = new ThinkingDeltaDecoder()
 
   /** The messages still queued on this branch, oldest first. */
   queued(): readonly QueuedInput[] {
@@ -399,6 +474,7 @@ export class Projection {
 
   /** Shows a request's output that is not written yet. */
   progress(progress: ModelProgress): void {
+    progress = this.thinkingWire.resolve(progress)
     const requestId = progress.requestId
     if (requestId === undefined || this.endedRequests.has(requestId) || this.endedTurnRequests.has(requestId)) return
     this.turnRequests.add(requestId)

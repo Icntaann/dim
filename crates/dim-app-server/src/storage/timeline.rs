@@ -470,14 +470,17 @@ impl SqliteTimelineStore {
         store
     }
     fn reader(&self, request_bodies: RequestBodies) -> Reader {
-        let binary_hashes = self.db.format >= super::sqlite::FORMAT;
+        let binary_hashes = self.db.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
+        let encoded = self.db.format >= super::sqlite::FORMAT;
         match request_bodies {
             RequestBodies::Rebuild => {
-                Reader::with_binary_hashes(self.content_budget, binary_hashes)
+                Reader::with_format(self.content_budget, binary_hashes, encoded)
             }
-            RequestBodies::Unused => {
-                Reader::without_request_bodies_with_format(self.content_budget, binary_hashes)
-            }
+            RequestBodies::Unused => Reader::without_request_bodies_with_format(
+                self.content_budget,
+                binary_hashes,
+                encoded,
+            ),
         }
     }
     pub(super) async fn read_stored_page(
@@ -669,7 +672,7 @@ impl SqliteStorage {
             return Ok(0);
         }
         let (session, branch) = (key.session_id, key.branch_id);
-        let v62 = self.format >= super::sqlite::FORMAT;
+        let v62 = self.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
         let row = self
             .run_read(move |connection| {
                 let sql = if v62 {
@@ -2958,15 +2961,9 @@ fn transaction<'a>(
                 error(failure)
             })?;
         let written: Result<()> = sessions.try_for_each(|(batches, prepared, default)| {
-            let mut insert = tx
-                .prepare_cached("INSERT OR IGNORE INTO timeline_content VALUES (?1, ?2, ?3, ?4)")
-                .map_err(error)?;
             let session = &batches[0].key.session_id;
             for row in &prepared.content {
-                let hash_bytes = super::compact::decode_hex32(&row.hash)?;
-                insert
-                    .execute(params![session, &hash_bytes[..], row.kind, row.body])
-                    .map_err(error)?;
+                codec::insert_content(&tx, session, &row.hash, row.kind, &row.body, true)?;
             }
             let mut outputs = BTreeMap::new();
             let mut non_output_branches = BTreeSet::new();
@@ -4013,8 +4010,8 @@ fn copy_fork_rows(
         let hashes = serde_json::to_string(hashes).map_err(error)?;
         chunk(connection, |tx| {
             tx.execute(
-                "INSERT INTO timeline_content (session_id, hash, kind, body) \
-                 SELECT ?2, hash, kind, body FROM timeline_content \
+                "INSERT INTO timeline_content (session_id, hash, kind, body, refs, encoding) \
+                 SELECT ?2, hash, kind, body, refs, encoding FROM timeline_content \
                  WHERE session_id=?1 AND hash IN (SELECT unhex(value) FROM json_each(?3) WHERE unhex(value) IS NOT NULL)",
                 params![source, fork, hashes],
             )
@@ -4595,7 +4592,7 @@ impl TimelineStore for SqliteTimelineStore {
         Box::pin(async move {
             let key = key.clone();
             let interpreter = interpreter.to_owned();
-            let v62 = self.db.format >= super::sqlite::FORMAT;
+            let v62 = self.db.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
             self.db
                 .run_read(move |connection| {
                     if v62 {

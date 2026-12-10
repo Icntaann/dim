@@ -2,96 +2,6 @@
   "allow": [
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
-      "item": "SubmitChecks"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_guide.rs",
-      "item": "ForeignGuideEntries"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
-      "item": "ForeignRegistry"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
-      "item": "ToolSourcesView"
-    },
-    {
-      "kind": "branch-type",
-      "file": "crates/dim-agent-runtime/src/branch.rs",
-      "item": "Branch"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_batch_registered"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::append_registered"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::before"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::checkpoint"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/loops.rs",
-      "item": "LoopsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/methods.rs",
-      "item": "ScheduleJobsFace"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/connection.rs",
-      "item": "ForeignCallChannel"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::pipe_name"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::unix_path"
-    },
-    {
-      "kind": "rust-only-field",
-      "file": "crates/dim-app-server/src/transport.rs",
-      "item": "ListenAddresses::websocket_address"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-app-server/src/ui_extensions/resources.rs",
-      "item": "UiResources::read"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventHub"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-event-hub/src/bridge.rs",
-      "item": "ForeignEventSubscriptions"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/worktrees.rs",
       "item": "WorktreeFace"
     },
@@ -245,14 +155,17 @@
     "agentConfig",
     "auxiliaryModel",
     "basePromptSettingsHost",
+    "codeModeRuns",
     "collaborationConfig",
     "collaborationDirectory",
     "commandRules",
     "configureControl",
+    "eventSubscriptions",
     "executionSettingsHost",
     "initialPromptConfiguration",
     "localId",
     "loopState",
+    "loops",
     "managedSearch",
     "modelSelectionHost",
     "promptHost",
@@ -261,12 +174,15 @@
     "promptSuggestionSettingsHost",
     "selectableModelsHost",
     "serverControl",
+    "sessionClientsHost",
     "sessionConfig",
     "sessionIdentity",
     "settingsService",
     "skillsConfig",
     "skillsInstructionsSettingsHost",
+    "submitChecksFace",
     "summaryPromptSettingsHost",
-    "timelineIdentity"
+    "timelineIdentity",
+    "wakeups"
   ]
 }

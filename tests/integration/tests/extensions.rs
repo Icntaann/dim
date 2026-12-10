@@ -164,10 +164,16 @@ impl DynPlugin for TagOwnBranch {
                 identity.identity().session_id,
                 identity.identity().branch_id
             );
-            timeline.before(ctx, "TagOwnBranch", &["input/message"], move |mut draft| {
-                draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "TagOwnBranch",
+                &["input/message"],
+                move |mut draft| {
+                    draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -367,7 +373,7 @@ impl DynPlugin for SlowChild {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             tokio::time::sleep(Duration::from_millis(300)).await;
-            tools.register_source(ctx, "slow", Arc::new(SlowSource))?;
+            ToolRegistry::register_source(&tools, ctx, "slow", Arc::new(SlowSource))?;
             Ok(Effect::Done)
         })
     }

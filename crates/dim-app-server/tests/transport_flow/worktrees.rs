@@ -626,6 +626,7 @@ async fn shell(session: &Session, command: String) -> ToolResult {
         .unwrap()
         .run_command(ShellCommandRequest {
             command,
+            title: None,
             context: CallContext {
                 turn_id: identity.clone(),
                 request_id: identity.clone(),
@@ -1768,6 +1769,7 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
             .unwrap()
             .run_command(ShellCommandRequest {
                 command: "echo executed >> execution-count".into(),
+                title: None,
                 context: CallContext {
                     turn_id: "fixture-turn".into(),
                     request_id: "fixture-request".into(),

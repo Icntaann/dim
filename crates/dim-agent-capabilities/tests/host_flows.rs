@@ -69,12 +69,18 @@ impl DynPlugin for Rewrite {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            timeline.before(ctx, "rewrite-model", &["model/call"], |mut draft| {
-                if let EventKind::ModelCall(call) = &mut draft.kind {
-                    Arc::make_mut(&mut call.request).model_id = "final-model".into();
-                }
-                Ok(draft)
-            })?;
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
+                ctx,
+                "rewrite-model",
+                &["model/call"],
+                |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        Arc::make_mut(&mut call.request).model_id = "final-model".into();
+                    }
+                    Ok(draft)
+                },
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1865,7 +1871,8 @@ impl DynPlugin for ChainHook {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let chain = self.chain.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "attach-failure-chain",
                 &[self.kind],
@@ -2378,11 +2385,11 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
+async fn waiting_to_retry_obeys_stop_and_provider_reload() {
     tokio::time::timeout(FLOW_GUARD, async {
         for (mode, action) in [14, 22]
             .into_iter()
-            .flat_map(|mode| ["stop", "steer", "reload"].map(|action| (mode, action)))
+            .flat_map(|mode| ["stop", "reload"].map(|action| (mode, action)))
         {
             let probe = RecoveryProbe {
                 mode,
@@ -2423,20 +2430,9 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
             }
             tokio::task::yield_now().await;
 
-            let mut steered = None;
             match action {
                 "stop" => {
                     session.stop("main", "user stopped".into()).await.unwrap();
-                }
-                "steer" => {
-                    steered = Some(
-                        session
-                            .submit("replacement".into(), InputMode::Steer, "main")
-                            .await
-                            .unwrap()
-                            .id
-                            .clone(),
-                    );
                 }
                 "reload" => agent.loader().restart("test.recovery.hosts").await.unwrap(),
                 _ => unreachable!(),
@@ -2473,25 +2469,6 @@ async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
                             outcome: TurnOutcome::Cancelled { reason },
                             ..
                         }) if reason == "user stopped"
-                    ));
-                }
-                "steer" => {
-                    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
-                    assert!(events.iter().any(|event| matches!(
-                        &event.kind,
-                        EventKind::InputConsumed(data) if Some(&data.input_id) == steered.as_ref()
-                    )));
-                    assert!(matches!(
-                        &events
-                            .iter()
-                            .rev()
-                            .find(|event| matches!(event.kind, EventKind::TurnEnd(_)))
-                            .unwrap()
-                            .kind,
-                        EventKind::TurnEnd(TurnEndData {
-                            outcome: TurnOutcome::Completed { .. },
-                            ..
-                        })
                     ));
                 }
                 "reload" => {

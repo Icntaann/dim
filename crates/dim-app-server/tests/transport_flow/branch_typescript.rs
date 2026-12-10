@@ -1267,3 +1267,429 @@ export default definePlugin({{
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&plugin_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn code_mode_line_data_face_crosses_the_node_bridge() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-codemode-ts-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let plugin_dir = std::env::temp_dir().join(format!(
+        "dm-codemode-ts-plugin-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    let plugin_path = plugin_dir.join("codemode-line-probe.ts");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+const part = definePlugin({{
+  name: 'CodeModeLineBranchProbe',
+  provides: {{}},
+  inject: ['codeModeLine', 'sessionScope', 'branchLifecycle', 'timeline'],
+  async apply(ctx: any) {{
+    const codeModeLine = ctx.use('codeModeLine')
+    const scope = ctx.use('sessionScope')
+    const lifecycle = ctx.use('branchLifecycle')
+    const timeline = ctx.use('timeline')
+    void (async () => {{
+      const active = await lifecycle.activated()
+      if (!active) return
+      const validReq = {{
+        outerCallId: 'c1',
+        code: 'return 1;',
+        context: {{ turnId: 't1', requestId: 'r1', branchId: 'main' }},
+      }}
+      const emptyCodeReq = {{
+        outerCallId: 'c1',
+        code: '',
+        context: {{ turnId: 't1', requestId: 'r1', branchId: 'main' }},
+      }}
+      const emptyCallReq = {{
+        outerCallId: '   ',
+        code: 'return 1;',
+        context: {{ turnId: 't1', requestId: 'r1', branchId: 'main' }},
+      }}
+      let directEmptyCode = 'unexpected-ok'
+      try {{
+        await codeModeLine.run(emptyCodeReq)
+      }} catch (error: any) {{
+        directEmptyCode = error?.code ?? String(error)
+      }}
+      let directEmptyCall = 'unexpected-ok'
+      try {{
+        await codeModeLine.run(emptyCallReq)
+      }} catch (error: any) {{
+        directEmptyCall = error?.code ?? String(error)
+      }}
+      let routedCode = 'unexpected-ok'
+      let routedOwnerCode = 'missing'
+      try {{
+        await scope.lineCall({{
+          lineId: 'main',
+          service: 'codeModeLine',
+          method: 'run',
+          args: [emptyCodeReq],
+        }})
+      }} catch (error: any) {{
+        routedCode = error?.code ?? String(error)
+        routedOwnerCode = error?.data?.owner?.code ?? error?.data?.code ?? 'missing'
+      }}
+      const directNoBatch = await codeModeLine.run(validReq)
+      const routedNoBatch = await scope.lineCall({{
+        lineId: 'main',
+        service: 'codeModeLine',
+        method: 'run',
+        args: [validReq],
+      }})
+      await timeline.append({{
+        type: 'codemode-line-probe',
+        name: 'report',
+        data: {{
+          directEmptyCode,
+          directEmptyCall,
+          routedCode,
+          routedOwnerCode,
+          directIsError: Boolean(directNoBatch?.isError),
+          routedIsError: Boolean(routedNoBatch?.isError),
+          sameContent: directNoBatch?.content === routedNoBatch?.content,
+          mentionsBatch: typeof directNoBatch?.content === 'string'
+            && directNoBatch.content.includes('no active tool binding'),
+        }},
+      }})
+    }})()
+  }},
+}})
+export default definePlugin({{
+  name: 'CodeModeLineProbe',
+  inject: ['partRegistry'],
+  async apply(ctx: any) {{
+    const registry = ctx.use('partRegistry')
+    await registry.registerDefinition('branch', 'CodeModeLineBranchProbe', part)
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut part = branch_part();
+    part.rows = vec![json!({
+        "id": "codemode-line-probe",
+        "name": plugin_path,
+        "provides": {},
+        "config": {},
+    })];
+    let config = ServerConfig {
+        unix_path: Some(home.join("server.sock")),
+        database_path: Some(home.join("sessions.sqlite")),
+        session_typescript: Some(part),
+        ..Default::default()
+    };
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::mock_hosts(&mut builder);
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_codemode::install(&mut builder);
+    let server = serve(builder, config).await.unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    loaded(&server, "CodeModeLineBranchProbe", 1).await;
+
+    let session = agent.get_session(&id).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for event in branch_events(&session, "main", ..).await.unwrap() {
+                if let EventKind::Extension(ext) = &event.kind
+                    && ext.key() == "codemode-line-probe/report"
+                {
+                    return ext.data().clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("CodeModeLineProbe wrote its report");
+
+    assert_eq!(
+        report,
+        json!({
+            "directEmptyCode": "invalid_input",
+            "directEmptyCall": "invalid_input",
+            "routedCode": "owner",
+            "routedOwnerCode": "invalid_input",
+            "directIsError": true,
+            "routedIsError": true,
+            "sameContent": true,
+            "mentionsBatch": true,
+        })
+    );
+
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn code_mode_slots_data_face_crosses_the_node_bridge() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-codemode-slots-ts-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    let plugin_dir = std::env::temp_dir().join(format!(
+        "dm-codemode-slots-ts-plugin-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let sdk = std::env::var("DIM_TEST_RUTIS_SDK").expect("DIM_TEST_RUTIS_SDK");
+    let plugin_path = plugin_dir.join("codemode-slots-probe.ts");
+    std::fs::write(
+        &plugin_path,
+        format!(
+            r#"import {{ definePlugin }} from {sdk:?}
+const neverCancel = () => new Promise<void>(() => {{}})
+const branchPart = definePlugin({{
+  name: 'CodeModeSlotsBranchProbe',
+  provides: {{}},
+  inject: ['codeModeSlots', 'branchLifecycle', 'timeline'],
+  async apply(ctx: any) {{
+    const slots = ctx.use('codeModeSlots')
+    const lifecycle = ctx.use('branchLifecycle')
+    const timeline = ctx.use('timeline')
+    void (async () => {{
+      const active = await lifecycle.activated()
+      if (!active) return
+      const value = await slots.run(async () => ({{ ok: 7 }}), neverCancel)
+      const voidValue = await slots.run(async () => {{}}, neverCancel)
+      let workErrCode = 'none'
+      let workCauseCode = 'none'
+      try {{
+        await slots.run(async () => {{
+          throw Object.assign(new Error('boom'), {{ code: 'bad_step' }})
+        }}, neverCancel)
+      }} catch (error: any) {{
+        workErrCode = error?.code ?? String(error)
+        workCauseCode = error?.data?.causeCode ?? 'missing'
+      }}
+      let firstEntered!: () => void
+      const firstReady = new Promise<void>(resolve => {{ firstEntered = resolve }})
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>(resolve => {{ releaseFirst = resolve }})
+      const first = slots.run(async () => {{
+        firstEntered()
+        await firstGate
+        return 'first-done'
+      }}, neverCancel)
+      await firstReady
+      let secondEntered = false
+      let cancelSecond!: () => void
+      const secondCancelPromise = new Promise<void>(resolve => {{ cancelSecond = resolve }})
+      const second = slots.run(async () => {{
+        secondEntered = true
+        return 'second-unexpected'
+      }}, () => secondCancelPromise)
+      let thirdEntered = false
+      const third = slots.run(async () => {{
+        thirdEntered = true
+        return 'third-done'
+      }}, neverCancel)
+      await new Promise(resolve => setTimeout(resolve, 30))
+      const blockedWhileHeld = !secondEntered && !thirdEntered
+      cancelSecond()
+      let waitingCancelCode = 'none'
+      try {{
+        await second
+      }} catch (error: any) {{
+        waitingCancelCode = error?.code ?? String(error)
+      }}
+      releaseFirst()
+      const firstResult = await first
+      const thirdResult = await third
+      let inflightEntered!: () => void
+      const inflightReady = new Promise<void>(resolve => {{ inflightEntered = resolve }})
+      let cancelInflight!: () => void
+      const inflightCancelPromise = new Promise<void>(resolve => {{ cancelInflight = resolve }})
+      const inflight = slots.run(async () => {{
+        inflightEntered()
+        await new Promise<void>(() => {{}})
+      }}, () => inflightCancelPromise)
+      await inflightReady
+      cancelInflight()
+      let inflightCancelCode = 'none'
+      try {{
+        await inflight
+      }} catch (error: any) {{
+        inflightCancelCode = error?.code ?? String(error)
+      }}
+      const afterCancel = await slots.run(async () => 'after-cancel', neverCancel)
+      await timeline.append({{
+        type: 'codemode-slots-probe',
+        name: 'report',
+        data: {{
+          value,
+          voidValue,
+          workErrCode,
+          workCauseCode,
+          blockedWhileHeld,
+          waitingCancelCode,
+          secondEntered,
+          firstResult,
+          thirdResult,
+          thirdEntered,
+          inflightCancelCode,
+          afterCancel,
+        }},
+      }})
+    }})()
+  }},
+}})
+export default definePlugin({{
+  name: 'CodeModeSlotsProbe',
+  inject: ['partRegistry', 'codeModeSlots', 'managementMethods'],
+  async apply(ctx: any) {{
+    const registry = ctx.use('partRegistry')
+    const slots = ctx.use('codeModeSlots')
+    const methods = ctx.use('managementMethods')
+    await registry.registerDefinition('branch', 'CodeModeSlotsBranchProbe', branchPart)
+    await methods.register(
+      'slotsprobe',
+      ['hold', 'ping'].map(name => ({{
+        name: `slotsprobe.${{name}}`,
+        mutating: false,
+        interruption: 'report',
+        progress: false,
+      }})),
+      async (call: any) => {{
+        if (call.method === 'slotsprobe.hold') {{
+          let entered!: () => void
+          const ready = new Promise<void>(resolve => {{ entered = resolve }})
+          void slots.run(async () => {{
+            entered()
+            await new Promise<void>(() => {{}})
+          }}, neverCancel).catch(() => {{}})
+          await ready
+          return {{ kind: 'value', value: {{ entered: true }} }}
+        }}
+        const ping = await slots.run(async () => 'pong', neverCancel)
+        return {{ kind: 'value', value: {{ ping }} }}
+      }},
+    )
+  }},
+}})
+"#
+        ),
+    )
+    .unwrap();
+    let mut part = branch_part();
+    part.rows = vec![json!({
+        "id": "codemode-slots-probe",
+        "name": plugin_path,
+        "provides": {},
+        "config": {},
+    })];
+    let config = ServerConfig {
+        unix_path: Some(home.join("server.sock")),
+        database_path: Some(home.join("sessions.sqlite")),
+        session_typescript: Some(part),
+        ..Default::default()
+    };
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::mock_hosts(&mut builder);
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    builder.session_value(Arc::new(
+        dim_agent_capabilities::permission::PermissionRules::empty(),
+    ));
+    dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+    dim_codemode::install_with_config(
+        &mut builder,
+        dim_codemode::CodeModeConfig {
+            max_programs: 1,
+            ..Default::default()
+        },
+    );
+    let server = serve(builder, config).await.unwrap();
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    loaded(&server, "CodeModeSlotsBranchProbe", 1).await;
+
+    let session = agent.get_session(&id).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            for event in branch_events(&session, "main", ..).await.unwrap() {
+                if let EventKind::Extension(ext) = &event.kind
+                    && ext.key() == "codemode-slots-probe/report"
+                {
+                    return ext.data().clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("CodeModeSlotsProbe wrote its report");
+
+    assert_eq!(
+        report,
+        json!({
+            "value": { "ok": 7 },
+            "voidValue": null,
+            "workErrCode": "work_failed",
+            "workCauseCode": "bad_step",
+            "blockedWhileHeld": true,
+            "waitingCancelCode": "cancelled",
+            "secondEntered": false,
+            "firstResult": "first-done",
+            "thirdResult": "third-done",
+            "thirdEntered": true,
+            "inflightCancelCode": "cancelled",
+            "afterCancel": "after-cancel",
+        })
+    );
+
+    let held = client.rpc("slotsprobe.hold", json!({})).await;
+    assert_eq!(held["result"]["entered"], true, "{held}");
+    let loader = server.service::<rutis_loader::Loader>().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), loader.restart("CodeMode"))
+        .await
+        .expect("restarting CodeMode drains the hanging JS slot holder")
+        .unwrap();
+    let ping = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = client.rpc("slotsprobe.ping", json!({})).await;
+            if reply.get("result").is_some() {
+                return reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("slotsprobe re-binds to the restarted codeModeSlots");
+    assert_eq!(ping["result"]["ping"], "pong", "{ping}");
+
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&plugin_dir);
+}

@@ -239,6 +239,26 @@ test("model progress reads the open thinking block's producer start", () => {
   assert.equal(readNotification("session.model.progress", {
     sessionId: "s", branchId: "main", text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
   }).progress.thinkingStartedAt, undefined)
+  assert.deepEqual(readNotification("session.model.progress", {
+    sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1",
+    text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
+    thinkingDelta: "追加🙂", thinkingBaseLength: 5,
+  }), {
+    method: "session.model.progress",
+    progress: {
+      sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1",
+      text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
+      thinkingDelta: "追加🙂", thinkingBaseLength: 5,
+    },
+  })
+  assert.throws(() => readNotification("session.model.progress", {
+    sessionId: "s", branchId: "main", text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
+    thinkingDelta: "half",
+  }))
+  assert.throws(() => readNotification("session.model.progress", {
+    sessionId: "s", branchId: "main", text: "", textOffset: 0, thinking: "", thinkingOffset: 0,
+    thinkingBaseLength: 5,
+  }))
 })
 
 test("tool-use-start opens a call as its own output event", () => {

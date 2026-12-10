@@ -126,12 +126,20 @@ pub fn text_candidate_terms(terms: &[String]) -> Vec<String> {
         .iter()
         .map(|term| term.to_lowercase())
         .filter(|term| {
-            (3..=200).contains(&term.len())
-                && term.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
-                })
+            if term.is_ascii() {
+                (3..=200).contains(&term.len())
+                    && term.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'=')
+                    })
+            } else {
+                (3..=200).contains(&term.chars().count()) && term.chars().all(caseless_letter)
+            }
         })
         .collect()
+}
+
+fn caseless_letter(character: char) -> bool {
+    character.is_alphabetic() && character.to_lowercase().eq(character.to_uppercase())
 }
 
 struct Related<'a> {

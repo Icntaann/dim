@@ -69,8 +69,11 @@ async fn write(
             db.path.display()
         )));
     }
-    let mut reader =
-        Reader::with_binary_hashes(CONTENT_BUDGET_BYTES, format >= super::sqlite::FORMAT);
+    let mut reader = Reader::with_format(
+        CONTENT_BUDGET_BYTES,
+        format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION,
+        format >= super::sqlite::FORMAT,
+    );
     let branches = db.branches(session.to_owned()).await?;
     line(
         out,

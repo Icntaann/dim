@@ -688,12 +688,15 @@ function describeTool(step: ToolRow) {
   const category = read ? "read" : renderer === "web" ? labelKey === "tool.webSearch" ? "search" : "generic" : renderer
   const command = renderer === "command" && typeof step.input.command === "string" ? step.input.command : undefined
   const delegation = step.name === "agent" && step.input.action === "request"
-  const title = (command || delegation) && typeof step.input.title === "string" ? step.input.title.trim() : ""
-  const { path, pattern } = step.input
-  const field = delegation ? title : renderer === "command" ? title || command
+  const { path, pattern, profile, title: inputTitle } = step.input
+  const title = (renderer === "command" || renderer === "generic") && typeof inputTitle === "string"
+    ? inputTitle.split(/\r?\n/).map((line) => line.trim()).find(Boolean) : undefined
+  const agentName = delegation && profile && typeof profile === "object" && "name" in profile && typeof profile.name === "string"
+    ? profile.name.trim() : ""
+  const field = title || (renderer === "command" ? command
     : renderer === "search" ? labelKey === "tool.listFiles" ? path : [pattern, path].filter((part) => typeof part === "string" && part !== "").join(" · ")
       : renderer === "file" ? step.input.path
-        : renderer === "web" ? step.input.query || step.input.url : undefined
+        : renderer === "web" ? step.input.query || step.input.url : undefined)
   const target = typeof field === "string" ? field : ""
   const offset = typeof step.input.offset === "number" && step.input.offset > 0 ? step.input.offset : undefined
   const limit = typeof step.input.limit === "number" && step.input.limit > 0 ? step.input.limit : undefined
@@ -702,8 +705,8 @@ function describeTool(step: ToolRow) {
     ? limit !== undefined ? limit === 1 ? `L${start}` : `L${start}–${start + limit - 1}`
       : offset !== undefined ? `L${offset}+` : null
     : null
-  const verb = labelKey === "tool.run" && !step.pending ? "Ran" : activityVerbs[labelKey] ?? step.name
-  return { category, icon: delegation ? Bot : read ? Eye : toolIcons[renderer], verb, target, range, command, title }
+  const verb = agentName || (labelKey === "tool.run" && !step.pending ? "Ran" : activityVerbs[labelKey] ?? step.name)
+  return { category, icon: delegation ? Bot : read ? Eye : toolIcons[renderer], verb, target, range, command, title, delegation }
 }
 
 function CommandText({ label, copyLabel, text, preview, children }: {
@@ -784,15 +787,15 @@ function Execution({ item, sessionId, expanded, toggle }: {
     {open && <ol className="rw-execution-body">
       {item.steps.map((step) => {
         if (step.kind === "thinking") return <li key={step.key}><Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} /></li>
-        const { icon: ToolIcon, verb, target, range, command, title } = describeTool(step)
+        const { icon: ToolIcon, verb, target, range, command, title, delegation } = describeTool(step)
         return <li key={step.key}>
         <details className="rw-tool" open={expanded.has(step.key)} onToggle={(event) => toggle(step.key, event.currentTarget.open)}>
           <summary>
             <ToolIcon size={16} aria-hidden="true" />
-            {(!title || step.input.runInBackground === true) && <span data-shimmer={step.pending && !target || undefined}>{verb}</span>}
+            {(delegation || !title || step.input.runInBackground === true) && <span data-shimmer={step.pending && !target || undefined}>{verb}</span>}
             {target && (command && !title
               ? <code className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={target}>{target}</code>
-              : <span className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={target}>{target}</span>)}
+              : <span className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={delegation ? `${verb} ${target}` : target}>{target}</span>)}
             {range && <small>{range}</small>}
             {step.pending ? <small>Running</small> : step.result?.isError && <small className="rw-error">Failed</small>}
             <ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />

@@ -594,3 +594,16 @@ test("committed text does not hold back the same notice's thought", () => {
   assert.equal(thoughts.length, 1, JSON.stringify(projection.rows))
   assert.equal(thoughts[0].text, "weigh", "the same notice's thought is not held back by the text")
 })
+
+test("thinking deltas reconstruct Unicode scalar continuations and reset on snapshot", () => {
+  const projection = new Projection()
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "思考🚀", thinkingOffset: 0, thinkingStartedAt: 1_000 })
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "一步", thinkingBaseLength: 3 })
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "answer", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "", thinkingBaseLength: 5 })
+  assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "思考🚀一步")
+  assert.equal(projection.rows.find((row) => row.kind === "assistant")?.text, "answer")
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p1", text: "answer", textOffset: 0, thinking: "", thinkingOffset: 0, thinkingDelta: "改写", thinkingBaseLength: 3 })
+  assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "思考🚀改写")
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p2", text: "answer", textOffset: 0, thinking: "新块", thinkingOffset: 0 })
+  assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "新块")
+})

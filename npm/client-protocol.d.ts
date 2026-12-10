@@ -270,7 +270,7 @@ export type ModelFailure = {
   retryAfterMs?: number
   /** A retry replaced an earlier attempt of this request; absent otherwise. */
   retried?: boolean
-  /** The thinking block the final attempt left open, when it showed one; written only with `retried`. */
+  /** The thinking block the final attempt left open, when it streamed one; written only with `retried`. */
   thinkingPartId?: string
 }
 
@@ -297,7 +297,17 @@ export type BranchCreateResult = {
 }
 
 
-/** Model output of a request not written to the Timeline yet; each notice replaces the last. */
+/**
+ * Model output of a request not written to the Timeline yet.
+ *
+ * Continuation frames for an open thinking block omit the cumulative text
+ * (`thinking: ""`) and carry `thinkingDelta` plus `thinkingBaseLength`
+ * (Unicode scalar values from block start, `thinkingOffset + prevThinkingScalars`).
+ * Clients retain `[0, thinkingBaseLength)` of the open block and append `thinkingDelta`.
+ * First frames, attaches/reconnects, `thinkingOffset` handoffs, `thinkingPartId` switches,
+ * non-prefix replacements, and retry/clear resets send a full `thinking` snapshot without
+ * `thinkingDelta` or `thinkingBaseLength`.
+ */
 export type ModelProgress = {
   sessionId: string
   branchId: string
@@ -310,6 +320,10 @@ export type ModelProgress = {
   thinking: string
   /** Unicode scalar values of the request's `step/thinking` deltas before `thinking`. */
   thinkingOffset: number
+  /** Appended thinking suffix on continuation frames; absent on snapshot frames. */
+  thinkingDelta?: string
+  /** Unicode scalar position in the open thinking block where `thinkingDelta` begins (`thinkingOffset + prevThinkingScalars`). */
+  thinkingBaseLength?: number
   /** Unix milliseconds at which the open thinking block started; absent when no block is open. */
   thinkingStartedAt?: number
   /** The retry this request is waiting to make, while it sleeps. */

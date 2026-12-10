@@ -358,7 +358,7 @@ impl AgentLoop {
             })
             .into(),
         );
-        self.timeline.append_batch_registered(events, |_| Ok(()))?;
+        self.timeline.append_batch(events)?;
         Ok(())
     }
     fn next_model(
@@ -1321,8 +1321,12 @@ impl AgentLoop {
                                     .prepare(&turn_id, &request_id, &history, tools)
                                     .map_err(|error| AgentError::fault("Loop", error.to_string()))
                             })?;
-                        settings.system =
-                            Some(owner.guide.compose_system(&owner.branch, settings.system));
+                        settings.system = Some(owner.guide.compose(
+                            crate::prompt_guide::GuideComposeRequest {
+                                branch: owner.branch.clone(),
+                                base: settings.system,
+                            },
+                        ));
                         settings
                     }
                 };
@@ -1828,18 +1832,15 @@ impl AgentLoop {
                                         branch_id: self.branch.clone(),
                                     },
                                 );
-                                let event = self.timeline.append_registered(
+                                let event = self.timeline.append(
                                     EventKind::ToolCall(ToolCallData {
                                         turn_id: turn.id.clone(),
                                         request_id: request.id.clone(),
                                         calls: request.calls.clone(),
                                     })
                                     .into(),
-                                    |event| {
-                                        publication.assign(&self.timeline, event.sequence);
-                                        Ok(())
-                                    },
                                 )?;
+                                publication.assign(&self.timeline, event.sequence);
                                 request.call_event_id = Some(event.id.clone());
                             }
                         } else if self.driven() {

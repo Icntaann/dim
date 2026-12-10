@@ -450,6 +450,82 @@ const scenarios = [
     },
   },
   {
+    name: 'report_generate_save_email_and_survives_navigation',
+    area: 'report',
+    title: 'The /report panel saves locally, opens an email draft after saving, and survives post-generation navigation',
+    async run(tui) {
+      await tui.setup({respond: async () => ({text: ANSWER})});
+      // Everything the report flow touches stays inside this case's temp
+      // workspace: the ZIP lands there, and the email path runs in manual
+      // mode so no real mail client is involved.
+      const workspace = path.join(tui.root, 'workspace');
+      fs.mkdirSync(workspace, {recursive: true});
+      const zips = () =>
+        fs
+          .readdirSync(workspace, {withFileTypes: true})
+          .filter((e) => e.isFile() && e.name.startsWith('dim-report-'))
+          .map((e) => path.join(workspace, e.name));
+      // Closing the result panel via its own Close row (Down clamps at the
+      // last row) is deterministic; the composer may recall the /report
+      // text, so it is cleared afterwards.
+      const closeReport = async () => {
+        for (let i = 0; i < 6; i++) terminal.key('Down');
+        terminal.key('Enter');
+        await waitUntil(() => terminal.capture().includes('Ctrl+J newline'), {
+          describe: 'the composer after closing the report panel',
+        });
+        for (let i = 0; i < 12; i++) terminal.key('BSpace');
+      };
+      const terminal = await tui.launch([], {
+        cwd: workspace,
+        env: {DIMCODE_OAUTH_MANUAL: '1'},
+        waitForComposer: true,
+      });
+      const submit = (text) => { terminal.send(text); terminal.key('Enter'); };
+      submit('Check the report flow');
+      await terminal.waitFor(ANSWER);
+      // Pass 1: the email action saves the ZIP and opens the manual
+      // details view (no real mail client is launched).
+      submit('/report');
+      await terminal.waitFor('Create a session report');
+      // The plan preparation is asynchronous: wait for the prepared summary
+      // before the generate row carries its final label.
+      await terminal.waitFor('Includes app version');
+      await terminal.waitFor('Save report ZIP locally');
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Sensitive values are redacted');
+      for (let i = 0; i < 6; i++) terminal.key('Down');
+      terminal.key('Enter');
+      await waitUntil(() => zips().length === 1, {describe: 'the email action saving the ZIP'});
+      await terminal.waitFor('Email details');
+      // The result panel stays operable after generation.
+      terminal.key('Escape');
+      await terminal.waitFor('Report ready');
+      terminal.key('Down', 'Tab', 'Up');
+      await terminal.waitFor('Save ZIP');
+      await closeReport(terminal);
+      // Pass 2: the local save.
+      submit('/report');
+      // The plan preparation is asynchronous: wait for the prepared summary
+      // before the generate row carries its final label.
+      await terminal.waitFor('Includes app version');
+      await terminal.waitFor('Save report ZIP locally');
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Sensitive values are redacted');
+      for (let i = 0; i < 5; i++) terminal.key('Down');
+      terminal.key('Enter');
+      await waitUntil(() => zips().length === 2, {describe: 'the local-save ZIP'});
+      await terminal.waitFor('Report ready');
+      terminal.key('Down', 'Tab');
+      await terminal.waitFor('Preview ZIP files');
+      await closeReport(terminal);
+      assert.equal(zips().length, 2);
+      // The case teardown recycles the workspace with the report ZIPs.
+      await exitWith(terminal);
+    },
+  },
+
+  {
     name: 'scrollback_streams_and_exits_cleanly',
     area: 'terminal-modes',
     title: 'The default scrollback mode streams an answer and exits into the same transcript',

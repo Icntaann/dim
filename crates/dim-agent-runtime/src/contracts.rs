@@ -1,7 +1,8 @@
-use crate::{Branch, Result};
+use crate::{BranchRuntime, Result};
 use dim_agent_types::{ModelSelection, PromptScope};
 use rutis::host::BoxFuture;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InputSnapshot {
@@ -135,7 +136,7 @@ pub trait TimelineLifecycle: Send + Sync + 'static {
     fn restore(&self, branches: Vec<crate::StoredBranch>) -> BoxFuture<'_, Result<()>>;
     fn create_main(&self) -> BoxFuture<'_, Result<()>>;
     fn close(&self) -> BoxFuture<'_, Result<()>>;
-    fn published(&self, id: &str) -> Result<Branch>;
+    fn published(&self, id: &str) -> Result<Arc<BranchRuntime>>;
     fn published_ids(&self) -> Vec<String>;
     fn ended_head(&self, id: &str) -> Option<u64>;
 }

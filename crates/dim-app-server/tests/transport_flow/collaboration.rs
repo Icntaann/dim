@@ -910,25 +910,31 @@ async fn large_report_readback_survives_member_close_and_is_branch_local() {
         let read = tool(json!({"action":"result","resultId":result_id}));
         let registry = captured_registry.get().expect("leader ToolRegistry");
         store.largest_read.store(0, Ordering::SeqCst);
+        let declarations = registry.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = registry
+            .adopt(&root, declarations.tools, declarations.sources)
+            .expect("agent tool adopted")
+            .adoption;
         let direct = registry
-            .contributed("agent")
-            .expect("agent tool")
-            .handler
-            .execute(
-                ToolCall {
-                    id: "direct-result-read".into(),
-                    name: "agent".into(),
-                    input: serde_json::from_value(
-                        json!({"action":"result","resultId":result_id}),
-                    )
-                    .unwrap(),
+            .run(
+                dim_agent_capabilities::tool_registry::RunCall {
+                    adoption,
+                    call: ToolCall {
+                        id: "direct-result-read".into(),
+                        name: "agent".into(),
+                        input: serde_json::from_value(
+                            json!({"action":"result","resultId":result_id}),
+                        )
+                        .unwrap(),
+                    },
+                    caller: ToolExecutionContext {
+                        turn_id: "direct-result-read".into(),
+                        request_id: "direct-result-read".into(),
+                        branch_id: "main".into(),
+                    },
                 },
-                ToolExecutionContext {
-                    turn_id: "direct-result-read".into(),
-                    request_id: "direct-result-read".into(),
-                    branch_id: "main".into(),
-                },
-                CancellationToken::new(),
+                dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
             )
             .await
             .unwrap();
@@ -1269,7 +1275,7 @@ impl CapturedMemberSurface {
             .unwrap()
             .get(session_id)
             .expect("captured member registry")
-            .delegated_definitions()
+            .delegated_declarations()
             .into_iter()
             .map(|tool| tool.name)
             .collect();
@@ -4745,28 +4751,25 @@ async fn a_client_cancel_from_another_branch_leaves_the_owning_branch_turn_runni
         .cloned()
         .expect("the competing branch's Timeline");
     branch_timeline
-        .append_batch_registered(
-            vec![
-                EventKind::CollaborationRequest(dim_agent_types::CollaborationRequestData {
-                    turn_id: "competing-turn".into(),
-                    request_id: "competing-request".into(),
-                    call_id: "competing-call".into(),
-                    target: dim_agent_types::CollaborationTarget::Member {
-                        agent_id: holder.clone(),
-                        session_id: member.clone(),
-                    },
-                    prompt: "later".into(),
-                    title: None,
-                })
-                .into(),
-                EventKind::Extension(
-                    dim_agent_types::ExtensionEvent::new("collaborationtest", "barrier", json!({}))
-                        .unwrap(),
-                )
-                .into(),
-            ],
-            |_| Ok(()),
-        )
+        .append_batch(vec![
+            EventKind::CollaborationRequest(dim_agent_types::CollaborationRequestData {
+                turn_id: "competing-turn".into(),
+                request_id: "competing-request".into(),
+                call_id: "competing-call".into(),
+                target: dim_agent_types::CollaborationTarget::Member {
+                    agent_id: holder.clone(),
+                    session_id: member.clone(),
+                },
+                prompt: "later".into(),
+                title: None,
+            })
+            .into(),
+            EventKind::Extension(
+                dim_agent_types::ExtensionEvent::new("collaborationtest", "barrier", json!({}))
+                    .unwrap(),
+            )
+            .into(),
+        ])
         .unwrap();
 
     entered.notified().await;
@@ -9721,11 +9724,20 @@ async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_
                 Some((event.id.clone(), input.clone(), source["approvalId"].as_str().unwrap().to_owned()))
             })
         }).await;
-        let decision = registry.get().unwrap().contributed("member_approval_allow").unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), decision.handler.execute(
-            ToolCall { id:"before-dispatch".into(), name:"member_approval_allow".into(), input:serde_json::from_value(json!({"approvalId":route})).unwrap() },
-            ToolExecutionContext { turn_id:"before-dispatch".into(), request_id:"before-dispatch".into(), branch_id:"main".into() },
-            CancellationToken::new(),
+        let reg = registry.get().unwrap();
+        let declarations = reg.declarations();
+        let root = rutis::Ctx::root().unwrap();
+        let adoption = reg
+            .adopt(&root, declarations.tools, declarations.sources)
+            .unwrap()
+            .adoption;
+        let result = tokio::time::timeout(Duration::from_secs(2), reg.run(
+            dim_agent_capabilities::tool_registry::RunCall {
+                adoption,
+                call: ToolCall { id:"before-dispatch".into(), name:"member_approval_allow".into(), input:serde_json::from_value(json!({"approvalId":route})).unwrap() },
+                caller: ToolExecutionContext { turn_id:"before-dispatch".into(), request_id:"before-dispatch".into(), branch_id:"main".into() },
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )).await.expect("an unconsumed source has no route and must not wait for a receipt").unwrap();
         let ToolContent::Text(result) = result.content else { panic!("decision result must be text"); };
         let result: Value = serde_json::from_str(&result).unwrap();
@@ -9767,7 +9779,7 @@ async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_
         assert_eq!(leader.input(terminal, "main").await.unwrap().id, terminal_id, "terminal source submission is idempotent");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         let (ctx, timeline) = gate.contexts.lock().unwrap().get(lead).unwrap().clone();
-        timeline.before(&ctx, "replace-member-request", &["input/message"], |mut draft| {
+        dim_agent_runtime::testing::timeline_before(&timeline, &ctx, "replace-member-request", &["input/message"], |mut draft| {
             if let EventKind::InputMessage(data) = &mut draft.kind
                 && data.submission_id.as_deref().is_some_and(|id| id.starts_with("collaboration-approval:"))
             {
@@ -10600,6 +10612,179 @@ async fn a_report_that_arrives_as_the_leader_closes_is_not_a_dispatch_failure() 
         server.join(),
     )
     .await;
+    assert!(joined.is_ok(), "the shutdown joins: {joined:?}");
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_arrives_as_the_leader_branch_ends_is_not_a_dispatch_failure() {
+    let (server, _agent, mut client, lead, lead_session, holder, _gate) =
+        launch_branch_team().await;
+    let side = lead_session
+        .branch(
+            "main".into(),
+            lead_session.sequence("main").unwrap(),
+            dim_agent_runtime::BranchOptions {
+                prompt: "side".into(),
+                source: dim_agent_types::BranchSource::Host {
+                    operation_id: "leader-report-end".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    lead_session.idle(&side).await.unwrap();
+    let leader_line = lead_session.line_of(&side).unwrap();
+    let collaboration = server
+        .service::<dim_app_server::collaboration::Collaboration>()
+        .unwrap();
+    let adopt = collaboration.hold_next_adopt_write();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":lead,"branchId":side,
+                    "text":tool(json!({"action":"request","agentId":holder,
+                        "prompt":"tool:echo {\"text\":\"ready\"}"})),"mode":"queue"}),
+            )
+            .await,
+    );
+    let (held, release) = settled("the leader's report reaches its write", adopt)
+        .await
+        .expect("the report names the leader it is adopted for");
+    assert_eq!(held, lead, "the parked report names the leader");
+    let report_sequence = leader_line.sequence();
+
+    let mut ending = Client::new_version(&server, false, 4).await;
+    let ending_lead = lead.clone();
+    let ending_side = side.clone();
+    let ending = tokio::spawn(async move {
+        let reply = ending
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":ending_lead,"branchId":ending_side}),
+            )
+            .await;
+        (ending, reply)
+    });
+    poll("the leader branch commits its end", async || {
+        leader_line.ended().then_some(())
+    })
+    .await;
+    assert!(
+        !leader_line.is_closing(),
+        "the report writes before close starts"
+    );
+
+    release.send(()).expect("the report write is released");
+    settled(
+        "the ended leader dispatches the report",
+        leader_line.reached(report_sequence),
+    )
+    .await
+    .expect("a report racing the branch end is not a dispatch failure");
+    let (_ending, ended) = settled("the leader branch finishes ending", ending)
+        .await
+        .expect("the branch end task joins");
+    assert_ok(&ended);
+
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    let joined = settled("the server exits after the branch ends", server.join()).await;
+    assert!(joined.is_ok(), "the shutdown joins: {joined:?}");
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_that_arrives_as_an_ancestor_branch_ends_is_not_a_dispatch_failure() {
+    let (server, _agent, mut client, lead, lead_session, holder, _gate) =
+        launch_branch_team().await;
+    let side = lead_session
+        .branch(
+            "main".into(),
+            lead_session.sequence("main").unwrap(),
+            dim_agent_runtime::BranchOptions {
+                prompt: "side".into(),
+                source: dim_agent_types::BranchSource::Host {
+                    operation_id: "leader-report-ancestor-end".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    lead_session.idle(&side).await.unwrap();
+    let leaf = lead_session
+        .branch(
+            side.clone(),
+            lead_session.sequence(&side).unwrap(),
+            dim_agent_runtime::BranchOptions {
+                prompt: "leaf".into(),
+                source: dim_agent_types::BranchSource::Host {
+                    operation_id: "leader-report-ancestor-end-leaf".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    lead_session.idle(&leaf).await.unwrap();
+    let side_line = lead_session.line_of(&side).unwrap();
+    let leaf_line = lead_session.line_of(&leaf).unwrap();
+    let collaboration = server
+        .service::<dim_app_server::collaboration::Collaboration>()
+        .unwrap();
+    let adopt = collaboration.hold_next_adopt_write();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":lead,"branchId":leaf,
+                    "text":tool(json!({"action":"request","agentId":holder,
+                        "prompt":"tool:echo {\"text\":\"ready\"}"})),"mode":"queue"}),
+            )
+            .await,
+    );
+    let (held, release) = settled("the leaf leader's report reaches its write", adopt)
+        .await
+        .expect("the report names the leader it is adopted for");
+    assert_eq!(held, lead, "the parked report names the leader");
+    let report_sequence = leaf_line.sequence();
+
+    let mut ending = Client::new_version(&server, false, 4).await;
+    let ending_lead = lead.clone();
+    let ending_side = side.clone();
+    let ending = tokio::spawn(async move {
+        let reply = ending
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":ending_lead,"branchId":ending_side}),
+            )
+            .await;
+        (ending, reply)
+    });
+    poll(
+        "the ancestor and leaf branches commit their ends",
+        async || (side_line.ended() && leaf_line.ended()).then_some(()),
+    )
+    .await;
+
+    release.send(()).expect("the report write is released");
+    settled(
+        "the ended leaf dispatches the report",
+        leaf_line.reached(report_sequence),
+    )
+    .await
+    .expect("a report racing an ancestor branch end is not a dispatch failure");
+    let (_ending, ended) = settled("the ancestor branch finishes ending", ending)
+        .await
+        .expect("the ancestor branch end task joins");
+    assert_ok(&ended);
+
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    let joined = settled("the server exits after the ancestor ends", server.join()).await;
     assert!(joined.is_ok(), "the shutdown joins: {joined:?}");
     std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }

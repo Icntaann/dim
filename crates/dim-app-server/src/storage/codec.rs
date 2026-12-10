@@ -68,6 +68,11 @@ pub(super) struct Node<P = String, M = Arc<Message>> {
     pub response_output: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
+pub(super) struct ContentRefs {
+    pub parent: Option<String>,
+    pub response_output: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireDraft {
     event: Value,
@@ -233,21 +238,14 @@ fn encode_response_output(
         return Ok(None);
     }
     let reference = hash("response-output", &body);
-    let mut statement = connection
-        .prepare_cached(
-            "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,'response-output',?3)",
-        )
-        .map_err(error)?;
-    if binary_hashes {
-        let hash_bytes = super::compact::decode_hex32(&reference)?;
-        statement
-            .execute(params![session, &hash_bytes[..], body])
-            .map_err(error)?;
-    } else {
-        statement
-            .execute(params![session, reference, body])
-            .map_err(error)?;
-    }
+    insert_content(
+        connection,
+        session,
+        &reference,
+        "response-output",
+        &body,
+        binary_hashes,
+    )?;
     event["data"]
         .as_object_mut()
         .expect("response_output belongs to data")
@@ -446,6 +444,180 @@ pub(super) fn hash(kind: &str, body: &str) -> String {
             .chain_update(body)
             .finalize()
     )
+}
+pub(super) const CONTENT_ENCODING_ZSTD: i64 = 1;
+pub(super) const CONTENT_COMPRESSION_THRESHOLD_BYTES: usize = 1024;
+pub(super) const CONTENT_DECODED_LIMIT_BYTES: usize = 16 << 20;
+
+pub(super) enum StoredBody<'a> {
+    Text(&'a str),
+    Zstd(Vec<u8>),
+}
+pub(super) struct StoredContent<'a> {
+    pub body: StoredBody<'a>,
+    pub refs: Option<String>,
+    pub encoding: i64,
+}
+
+fn stored_body<'a>(plain: &'a str, compressed: Option<Vec<u8>>) -> StoredBody<'a> {
+    match compressed {
+        Some(compressed) if compressed.len() < plain.len() => StoredBody::Zstd(compressed),
+        _ => StoredBody::Text(plain),
+    }
+}
+
+pub(super) fn store_content<'a>(kind: &str, body: &'a str) -> Result<StoredContent<'a>> {
+    let compressed = if body.len() > CONTENT_COMPRESSION_THRESHOLD_BYTES
+        && body.len() <= CONTENT_DECODED_LIMIT_BYTES
+    {
+        Some(zstd::bulk::compress(body.as_bytes(), 3).map_err(error)?)
+    } else {
+        None
+    };
+    let stored = stored_body(body, compressed);
+    let refs = match &stored {
+        StoredBody::Text(_) => None,
+        StoredBody::Zstd(_) => Some(if kind == "node" {
+            let node: Node<String, Value> = serde_json::from_str(body).map_err(error)?;
+            serde_json::to_string(&ContentRefs {
+                parent: node.parent,
+                response_output: node.response_output,
+            })
+            .map_err(error)?
+        } else {
+            "{}".into()
+        }),
+    };
+    Ok(StoredContent {
+        encoding: match &stored {
+            StoredBody::Text(_) => 0,
+            StoredBody::Zstd(_) => CONTENT_ENCODING_ZSTD,
+        },
+        body: stored,
+        refs,
+    })
+}
+
+pub(super) fn insert_content(
+    connection: &Connection,
+    session: &str,
+    reference: &str,
+    kind: &str,
+    body: &str,
+    binary_hashes: bool,
+) -> Result<()> {
+    if !binary_hashes {
+        connection
+            .prepare_cached(
+                "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body) VALUES(?1,?2,?3,?4)",
+            )
+            .map_err(error)?
+            .execute(params![session, reference, kind, body])
+            .map_err(error)?;
+        return Ok(());
+    }
+    let stored = store_content(kind, body)?;
+    let hash = super::compact::decode_hex32(reference)?;
+    let StoredContent {
+        body,
+        refs,
+        encoding,
+    } = stored;
+    match &body {
+        StoredBody::Text(text) => {
+            connection
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES(?1,?2,?3,?4,?5,?6)",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    &hash[..],
+                    kind,
+                    text,
+                    refs,
+                    encoding
+                ])
+                .map_err(error)?;
+        }
+        StoredBody::Zstd(bytes) => {
+            connection
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO timeline_content(session_id,hash,kind,body,refs,encoding) VALUES(?1,?2,?3,?4,?5,?6)",
+                )
+                .map_err(error)?
+                .execute(params![
+                    session,
+                    &hash[..],
+                    kind,
+                    bytes,
+                    refs,
+                    encoding
+                ])
+                .map_err(error)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn decode_content(body: &[u8], encoding: i64) -> Result<String> {
+    decode_content_with(&mut None, body, encoding)
+}
+
+fn decode_content_with(
+    context: &mut Option<zstd::zstd_safe::DCtx<'static>>,
+    body: &[u8],
+    encoding: i64,
+) -> Result<String> {
+    use std::io::Read;
+    match encoding {
+        0 => String::from_utf8(body.to_vec()).map_err(error),
+        CONTENT_ENCODING_ZSTD => {
+            let declared = zstd::zstd_safe::get_frame_content_size(body)
+                .ok()
+                .flatten()
+                .and_then(|size| usize::try_from(size).ok())
+                .filter(|size| *size <= CONTENT_DECODED_LIMIT_BYTES);
+            if let Some(size) = declared {
+                let mut decoded = Vec::with_capacity(size);
+                context
+                    .get_or_insert_with(zstd::zstd_safe::DCtx::create)
+                    .decompress(&mut decoded, body)
+                    .map_err(error)?;
+                return String::from_utf8(decoded).map_err(error);
+            }
+            let mut decoder = zstd::stream::read::Decoder::with_context(
+                body,
+                context.get_or_insert_with(zstd::zstd_safe::DCtx::create),
+            );
+            let mut decoded = Vec::new();
+            decoder
+                .by_ref()
+                .take((CONTENT_DECODED_LIMIT_BYTES + 1) as u64)
+                .read_to_end(&mut decoded)
+                .map_err(error)?;
+            if decoded.len() > CONTENT_DECODED_LIMIT_BYTES {
+                return Err(error(format!(
+                    "content body decodes past {CONTENT_DECODED_LIMIT_BYTES} bytes"
+                )));
+            }
+            String::from_utf8(decoded).map_err(error)
+        }
+        other => Err(error(format!("unknown content encoding {other}"))),
+    }
+}
+
+pub(super) fn content_body(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Vec<u8>> {
+    use rusqlite::types::ValueRef;
+    match row.get_ref(index)? {
+        ValueRef::Text(text) => Ok(text.to_vec()),
+        ValueRef::Blob(blob) => Ok(blob.to_vec()),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            index,
+            "body".into(),
+            other.data_type(),
+        )),
+    }
 }
 pub(super) fn request(kind: &EventKind) -> Option<&Arc<ModelRequest>> {
     match kind {
@@ -832,6 +1004,11 @@ pub(super) fn encode(
     })
 }
 
+enum FetchedBody {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
 #[derive(Clone)]
 enum Content {
     Message(Arc<Message>),
@@ -848,14 +1025,18 @@ struct ContentCache {
     bytes: usize,
     budget: usize,
     binary_hashes: bool,
+    encoded: bool,
+    decode_context: Option<zstd::zstd_safe::DCtx<'static>>,
 }
 impl ContentCache {
-    fn new(budget: usize, binary_hashes: bool) -> Self {
+    fn new(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
         Self {
             entries: Default::default(),
             bytes: 0,
             budget,
             binary_hashes,
+            encoded,
+            decode_context: None,
         }
     }
     fn get(&self, reference: &str) -> Option<Content> {
@@ -873,34 +1054,45 @@ impl ContentCache {
         session: &str,
         reference: &str,
     ) -> Result<Content> {
-        let row: Option<(String, String)> = if self.binary_hashes {
-            match super::compact::decode_hex32(reference) {
-                Ok(hash_bytes) => connection
-                    .prepare_cached(
-                        "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-                    )
-                    .map_err(error)?
-                    .query_row(params![session, &hash_bytes[..]], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .optional()
-                    .map_err(error)?,
-                Err(_) => None,
-            }
+        let hash_bytes = if self.binary_hashes {
+            super::compact::decode_hex32(reference).ok()
         } else {
-            connection
-                .prepare_cached(
-                    "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2",
-                )
-                .map_err(error)?
-                .query_row(params![session, reference], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()
-                .map_err(error)?
+            None
         };
-        let (kind, body) =
+        let sql = if self.encoded {
+            "SELECT kind, body, encoding FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+        } else {
+            "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+        };
+        let encoded = self.encoded;
+        let mut statement = connection.prepare_cached(sql).map_err(error)?;
+        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, FetchedBody, i64)> {
+            let encoding = if encoded { row.get(2)? } else { 0 };
+            let body = if encoding == 0 {
+                FetchedBody::Text(row.get(1)?)
+            } else {
+                FetchedBody::Bytes(content_body(row, 1)?)
+            };
+            Ok((row.get(0)?, body, encoding))
+        };
+        let row = match (&hash_bytes, self.binary_hashes) {
+            (Some(hash_bytes), _) => statement
+                .query_row(params![session, &hash_bytes[..]], read)
+                .optional(),
+            (None, true) => Ok(None),
+            (None, false) => statement
+                .query_row(params![session, reference], read)
+                .optional(),
+        }
+        .map_err(error)?;
+        let (kind, stored, encoding) =
             row.ok_or_else(|| error(format!("missing request content {reference}")))?;
+        let body = match stored {
+            FetchedBody::Text(body) => body,
+            FetchedBody::Bytes(stored) => {
+                decode_content_with(&mut self.decode_context, &stored, encoding)?
+            }
+        };
         if hash(&kind, &body) != reference {
             return Err(error(format!("request content hash mismatch {reference}")));
         }
@@ -993,18 +1185,27 @@ impl Default for Reader {
 }
 impl Reader {
     pub(super) fn new(budget: usize) -> Self {
-        Self::with_options(budget, RequestBodies::Rebuild, true)
+        Self::with_options(budget, RequestBodies::Rebuild, true, true)
     }
-    pub(super) fn with_binary_hashes(budget: usize, binary_hashes: bool) -> Self {
-        Self::with_options(budget, RequestBodies::Rebuild, binary_hashes)
+    pub(super) fn with_format(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
+        Self::with_options(budget, RequestBodies::Rebuild, binary_hashes, encoded)
     }
-    pub(super) fn without_request_bodies_with_format(budget: usize, binary_hashes: bool) -> Self {
-        Self::with_options(budget, RequestBodies::Unused, binary_hashes)
+    pub(super) fn without_request_bodies_with_format(
+        budget: usize,
+        binary_hashes: bool,
+        encoded: bool,
+    ) -> Self {
+        Self::with_options(budget, RequestBodies::Unused, binary_hashes, encoded)
     }
-    fn with_options(budget: usize, request_bodies: RequestBodies, binary_hashes: bool) -> Self {
+    fn with_options(
+        budget: usize,
+        request_bodies: RequestBodies,
+        binary_hashes: bool,
+        encoded: bool,
+    ) -> Self {
         Self {
             request_bodies,
-            cache: ContentCache::new(budget, binary_hashes),
+            cache: ContentCache::new(budget, binary_hashes, encoded),
             kept: vec![],
             kept_nodes: vec![],
             walk: None,

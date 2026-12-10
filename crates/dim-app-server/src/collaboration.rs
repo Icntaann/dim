@@ -507,7 +507,7 @@ impl Collaboration {
         config.cwd = leader.config().cwd.clone();
         config.tool_mode = leader
             .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
-            .map(|registry| registry.tool_mode())
+            .map(|registry| registry.mode())
             .map_err(|error| member_create_failed(error.to_string()))?;
         config.permission_policy = permission;
         config.collaboration_role = CollaborationRole::Member;
@@ -1222,32 +1222,43 @@ impl CollaborationSession {
             return Ok(closed);
         };
         let (sender, mut receiver) = watch::channel(None);
-        let committed = timeline.append_registered(kind.into(), |event| {
-            let Some((turn_id, request)) = op_turn(&event.kind) else {
-                return Err(AgentError::fault(
-                    "collaboration",
-                    "the committed event is not an operation",
-                ));
-            };
+        let committed = {
+            // The operation is recorded under the state lock held across the
+            // write, so its delivery always finds it.
             let mut state = self.state.lock().unwrap();
-            let branch = state
+            match state
                 .branches
-                .get_mut(branch_id)
+                .get(branch_id)
                 .filter(|branch| !branch.closing)
-                .ok_or_else(|| AgentError::Closed("collaboration".into()))?;
-            branch.ops.insert(
-                event.id.clone(),
-                Op {
-                    turn_id: turn_id.to_owned(),
-                    request,
-                    suppressed: false,
-                    delivered: false,
-                    detail: None,
-                    waiter: Some(sender),
-                },
-            );
-            Ok(())
-        });
+            {
+                None => Err(AgentError::Closed("collaboration".into())),
+                Some(_) => timeline.append(kind.into()).and_then(|event| {
+                    let Some((turn_id, request)) = op_turn(&event.kind) else {
+                        return Err(AgentError::fault(
+                            "collaboration",
+                            "the committed event is not an operation",
+                        ));
+                    };
+                    state
+                        .branches
+                        .get_mut(branch_id)
+                        .expect("an open branch")
+                        .ops
+                        .insert(
+                            event.id.clone(),
+                            Op {
+                                turn_id: turn_id.to_owned(),
+                                request,
+                                suppressed: false,
+                                delivered: false,
+                                detail: None,
+                                waiter: Some(sender),
+                            },
+                        );
+                    Ok(())
+                }),
+            }
+        };
         if let Err(error) = committed {
             return Err(HostError::failed(error.to_string()));
         }
@@ -2654,11 +2665,24 @@ impl CollaborationSession {
         Ok(())
     }
 
-    async fn line_closed(&self, branch_id: &str) -> bool {
-        if self.tree.line(branch_id.to_owned()).is_err() {
-            return true;
+    async fn line_closed(&self, branch_id: &str) -> Option<bool> {
+        if self
+            .tree
+            .line(branch_id.to_owned())
+            .is_ok_and(|line| line.end_event.is_some())
+        {
+            return Some(true);
         }
-        match self
+        let (_, session) = self.collaboration.index.session(&self.session_id)?;
+        let line = match session.line(branch_id) {
+            Ok(line) => Some(line),
+            Err(AgentError::BranchEnded(_) | AgentError::Closed(_)) => return Some(true),
+            Err(_) => None,
+        };
+        if line.as_ref().is_some_and(|line| line.ended()) {
+            return Some(true);
+        }
+        let reply = self
             .scope
             .line_call(LineCall::new(
                 branch_id.to_owned(),
@@ -2667,14 +2691,9 @@ impl CollaborationSession {
                 vec![],
             ))
             .await
-        {
-            Ok(reply) => {
-                serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
-                    .map(|status| status.closed)
-                    .unwrap_or(true)
-            }
-            Err(_) => true,
-        }
+            .ok()??;
+        let status = serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply).ok()?;
+        Some(status.closed || line.is_some_and(|line| line.ended()))
     }
 
     async fn adopt(
@@ -2696,8 +2715,7 @@ impl CollaborationSession {
         if suppressed {
             return Ok(());
         }
-        let closing = self.line_closed(branch_id).await;
-        if closing {
+        if self.line_closed(branch_id).await == Some(true) {
             return Ok(());
         }
         let status = match &data.outcome {
@@ -2746,8 +2764,18 @@ impl CollaborationSession {
         match written {
             Ok(_) => Ok(()),
             Err(RouteError::SessionClosing(_)) => Ok(()),
-            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. }) if closing => Ok(()),
-            Err(RouteError::Owner { .. }) if closing => Ok(()),
+            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
+                if self.line_closed(branch_id).await == Some(true) =>
+            {
+                Ok(())
+            }
+            Err(RouteError::Owner {
+                code: Some(code), ..
+            }) if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded")
+                && self.line_closed(branch_id).await == Some(true) =>
+            {
+                Ok(())
+            }
             Err(error) => Err(AgentError::from(error)),
         }
     }
@@ -2800,7 +2828,7 @@ impl CollaborationSession {
         }
     }
 
-    async fn unload(self: &Arc<Self>, branch_id: &str) {
+    async fn unload(self: &Arc<Self>, branch_id: &str, branch_closing: bool) {
         let tasks = {
             let mut state = self.state.lock().unwrap();
             let Some(branch) = state.branches.get_mut(branch_id) else {
@@ -2813,8 +2841,7 @@ impl CollaborationSession {
         self.retire_branch_approvals(branch_id).await;
         tasks.close();
         tasks.wait().await;
-        let closing = self.tree.line(branch_id.to_owned()).is_err_and(|_| true)
-            || self.line_closed(branch_id).await;
+        let closing = branch_closing || self.line_closed(branch_id).await == Some(true);
         let (ops, members): (Vec<String>, Vec<String>) = {
             let state = self.state.lock().unwrap();
             let ops = state
@@ -3444,7 +3471,7 @@ fn agent_definition(
             properties["prompt"] = json!({"type": "string",
                 "description": "The message that gives the member this task. A new member starts from this message alone."});
             properties["title"] = json!({"type": "string", "minLength": 1,
-                "description": "Short, nonblank single-line title for this task in the background task list; separate from prompt and the Agent profile name."});
+                "description": "A 2-5 word noun phrase naming what the task does, such as \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the prompt and the Agent profile name."});
             properties["profile"] = json!({
                 "type": "object",
                 "required": ["name", "description"],
@@ -3640,7 +3667,8 @@ impl DynPlugin for CollaborationSessionPlugin {
                         && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
                 }),
             });
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: agent_definition(
@@ -3705,8 +3733,11 @@ impl DynPlugin for CollaborationTimelinePlugin {
             let branch_id = phase.identity().branch_id;
             let owner = service.clone();
             let unloading = branch_id.clone();
+            let unloading_phase = phase.clone();
             ctx.effect(move || async move {
-                owner.unload(&unloading).await;
+                let branch_closing =
+                    unloading_phase.phase() >= dim_agent_runtime::BranchPhase::Closing;
+                owner.unload(&unloading, branch_closing).await;
                 Ok(())
             })?;
             let consumer = service.clone();

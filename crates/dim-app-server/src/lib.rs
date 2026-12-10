@@ -8,6 +8,9 @@ pub mod collaboration;
 mod collaboration_model_policy;
 pub mod compaction_settings;
 mod connection;
+#[cfg(test)]
+#[path = "../tests/fixtures/content_encoding.rs"]
+mod content_encoding_fixture;
 mod control;
 mod exec_shell_settings;
 mod execution_settings;
@@ -55,13 +58,16 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
+#[cfg(feature = "testing")]
+pub use agents::SessionsTestBackend;
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
-    SessionRequest, Sessions, SessionsError, SessionsFailure, SessionsReply,
+    SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsFailure, SessionsReply,
 };
 use collaboration::CollaborationPlugin;
+pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
 pub use control::AssemblyProbe;
@@ -1577,7 +1583,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     let addresses = root
         .get::<ListenAddresses>()
-        .ok_or_else(|| ServerError::Configuration("listener addresses missing".into()))?;
+        .ok_or_else(|| ServerError::Configuration("listener addresses missing".into()))?
+        .read()
+        .map_err(|error| ServerError::Configuration(error.to_string()))?;
+    let websocket_address = match &addresses.websocket_address {
+        Some(address) => Some(address.parse().map_err(|error| {
+            ServerError::Configuration(format!("bound websocket address: {error}"))
+        })?),
+        None => None,
+    };
     #[cfg(feature = "testing")]
     if let Some(hold) = &config.publication_hold {
         hold.wait().await;
@@ -1589,9 +1603,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let task = tokio::spawn(coordinate(root.clone(), handle.clone()));
     startup.armed = false;
     Ok(RunningServer {
-        unix_path: addresses.unix_path.clone(),
-        pipe_name: addresses.pipe_name.clone(),
-        websocket_address: addresses.websocket_address,
+        unix_path: addresses.unix_path.map(PathBuf::from),
+        pipe_name: addresses.pipe_name,
+        websocket_address,
         root,
         config,
         processes,
@@ -1616,6 +1630,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
+    catalog.register_shared(dim_agent_runtime::names::name_of::<
+        ui_extensions::UiExtensions,
+    >());
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
     register::<settings::Settings>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
@@ -1637,8 +1654,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     register::<plugin_files::PluginFiles>(catalog, None);
+    catalog.register_shared(dim_agent_runtime::names::name_of::<CallChannel>());
     for name in [
-        "callChannel",
         "pluginFiles",
         "processActivity",
         "sessions",
@@ -1673,7 +1690,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("timelineFactory", "control"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
-        ("uiExtensions", "control"),
         ("uiHost", "control"),
     ] {
         builder.internal_name(name, reason);

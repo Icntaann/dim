@@ -570,10 +570,11 @@ impl rutis::host::DynPlugin for ProbeContributor {
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
-        use dim_agent_capabilities::tool_registry::{ToolContribution, definition};
+        use dim_agent_capabilities::tool_registry::{ToolContribution, ToolRegistry, definition};
         Box::pin(async move {
             let tools = ctx.require_at(&self.1)?;
-            tools.register(
+            ToolRegistry::register_contribution(
+                &tools,
                 ctx,
                 ToolContribution {
                     definition: definition("probe", "Count calls", json!({"type":"object"})),
@@ -940,7 +941,7 @@ async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new
     .await
     .unwrap();
     let mut client = Client::new_version(&server, false, 3).await;
-    let created = client.rpc("session.create", create(json!([]))).await;
+    let created = client.rpc("session.create", create(json!(["wait"]))).await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = server.agent().unwrap().get_session(&sid).unwrap();

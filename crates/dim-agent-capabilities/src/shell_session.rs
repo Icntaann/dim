@@ -24,6 +24,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const OUTPUT_LIMIT_BYTES: u64 = 16_000;
 const MAX_TIMEOUT_MS: u64 = 3_600_000;
+pub(crate) const INVALID_TITLE_REASON: &str =
+    "execute title must be a nonblank single-line string.";
 const DESCRIPTION_CHARS: usize = 200;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const INIT_RETRY: Duration = Duration::from_secs(1);
@@ -54,6 +56,7 @@ pub struct CallContext {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellCommandRequest {
     pub command: String,
+    pub title: Option<String>,
     pub context: CallContext,
     pub timeout_ms: u64,
     pub run_in_background: bool,
@@ -68,6 +71,7 @@ pub struct ShellCommandError {
 
 struct QueuedCommand {
     command: String,
+    title: Option<String>,
     timeout_ms: u64,
     run_in_background: bool,
     cancel: CancellationToken,
@@ -148,6 +152,14 @@ impl ShellSession {
         &self,
         request: ShellCommandRequest,
     ) -> Result<ToolResult, ShellCommandError> {
+        if request.title.as_deref().is_some_and(|title| {
+            title.trim().is_empty()
+                || title.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+        }) {
+            return Err(ShellCommandError {
+                reason: INVALID_TITLE_REASON.into(),
+            });
+        }
         let this = self
             .this
             .get()
@@ -166,6 +178,7 @@ impl ShellSession {
         let _dropped = cancel.clone().drop_guard();
         self.run(
             request.command,
+            request.title,
             request.context,
             request.timeout_ms,
             request.run_in_background,
@@ -178,6 +191,7 @@ impl ShellSession {
     async fn run(
         self: &Arc<Self>,
         command: String,
+        title: Option<String>,
         context: CallContext,
         timeout_ms: u64,
         run_in_background: bool,
@@ -189,6 +203,7 @@ impl ShellSession {
             let mut inner = self.inner.lock().await;
             inner.queue.push_back(QueuedCommand {
                 command,
+                title,
                 timeout_ms,
                 run_in_background,
                 cancel: cancel.clone(),
@@ -246,11 +261,12 @@ impl ShellSession {
         }
         let reset_note = self.ensure_shell().await.map_err(|e| e.to_string())?;
         let mut result = if queued.run_in_background && !self.config.member {
-            self.run_background(&queued.command, &queued.context)
+            self.run_background(&queued.command, queued.title.as_deref(), &queued.context)
                 .await?
         } else {
             self.run_foreground(
                 &queued.command,
+                queued.title.as_deref(),
                 &queued.context,
                 queued.timeout_ms,
                 &queued.cancel,
@@ -697,6 +713,7 @@ impl ShellSession {
     async fn run_foreground(
         self: &Arc<Self>,
         command: &str,
+        title: Option<&str>,
         context: &CallContext,
         timeout_ms: u64,
         cancel: &CancellationToken,
@@ -789,7 +806,7 @@ impl ShellSession {
                         .await
                         .map(|result| ran(result, command, None))
                 } else {
-                    self.occupy_current(command, &command_id, &output_path, context)
+                    self.occupy_current(command, title, &command_id, &output_path, context)
                         .await
                         .map(|result| ran(result, command, None))
                 }
@@ -960,6 +977,7 @@ impl ShellSession {
     async fn occupy_current(
         self: &Arc<Self>,
         command: &str,
+        title: Option<&str>,
         command_id: &str,
         output_path: &Path,
         context: &CallContext,
@@ -990,7 +1008,7 @@ impl ShellSession {
                 task_id: command_id.to_owned(),
                 host_task_id: command_id.to_owned(),
                 description: describe(command),
-                title: None,
+                title: title.map(str::to_owned),
                 output_path: output_path.to_string_lossy().into_owned(),
             })
             .await
@@ -1028,6 +1046,7 @@ impl ShellSession {
     async fn run_background(
         self: &Arc<Self>,
         command: &str,
+        title: Option<&str>,
         context: &CallContext,
     ) -> Result<ToolResult, String> {
         let task_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
@@ -1090,7 +1109,7 @@ impl ShellSession {
                 task_id: task_id.clone(),
                 host_task_id: task_id,
                 description,
-                title: None,
+                title: title.map(str::to_owned),
                 output_path: output_path_text,
             })
             .await

@@ -78,7 +78,8 @@ impl rutis::host::DynPlugin for ProbePlugin {
             *self.0.timeline.lock().unwrap() = Some(timeline.clone());
             *self.0.dispatcher.lock().unwrap() = Some(dispatcher.clone());
             let probe = self.0.clone();
-            timeline.before(
+            dim_agent_runtime::testing::timeline_before(
+                &timeline,
                 ctx,
                 "approval-test-final-fields",
                 &["approval/request", "approval/respond", "approval/cancelled"],
@@ -458,7 +459,7 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
     let (server, session, mut client, _) = setup_version(false, probe.clone(), 3).await;
     let timeline = probe.timeline.lock().unwrap().clone().unwrap();
     let batch = timeline
-        .append_batch_registered(
+        .append_batch(
             ["first in batch", GATE_INPUT]
                 .into_iter()
                 .map(|text| {
@@ -469,7 +470,6 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
                     .into()
                 })
                 .collect(),
-            |_| Ok(()),
         )
         .unwrap();
     reached(&probe.entered, "the approval dispatch gate").await;
@@ -2214,7 +2214,8 @@ async fn a_temporary_mcp_approval_names_its_owner_per_receiving_connection() {
     let registry = registry.get().expect("the Session mounts a ToolRegistry");
     let named = |server_id: &str| {
         registry
-            .definitions()
+            .declarations()
+            .tools
             .into_iter()
             .find(|definition| {
                 definition.metadata.as_ref().is_some_and(|metadata| {

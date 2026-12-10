@@ -3,7 +3,8 @@ use crate::core::TailLock;
 use crate::lifecycle::{CloseOnce, guarded};
 use crate::*;
 use dim_agent_types::{
-    AgentEvent, EventKind, InputMessageData, InterruptScope, StopInterruptData, TimelinePosition,
+    AgentEvent, BranchEndData, EventKind, InputMessageData, InterruptScope, StopInterruptData,
+    TimelinePosition,
 };
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberView};
@@ -270,9 +271,6 @@ impl BranchRuntime {
             self.lifecycle.advance(BranchPhase::Active);
         }
     }
-    pub fn branch(self: &Arc<Self>) -> Branch {
-        Branch(self.clone())
-    }
     pub fn face(self: &Arc<Self>) -> TimelineContext {
         TimelineContext { line: self.clone() }
     }
@@ -289,8 +287,23 @@ impl BranchRuntime {
     pub fn is_closing(&self) -> bool {
         self.close.started()
     }
-    pub fn mark_ended(&self, sequence: u64) {
-        self.ended.store(sequence, Ordering::Release);
+    /// Writes this line's `branch/end` and marks the line ended in the same
+    /// commit, so every input is ordered either before the end or refused
+    /// with `BranchEnded`.
+    ///
+    /// Fails with `BranchEnded` when the line has already ended.
+    pub fn end(&self, data: BranchEndData) -> Result<Arc<AgentEvent>> {
+        let mut events = self.timeline.append_batch_registered(
+            vec![EventKind::BranchEnd(data).into()],
+            |events| {
+                if self.ended() {
+                    return Err(AgentError::BranchEnded(self.id.clone()));
+                }
+                self.ended.store(events[0].sequence, Ordering::Release);
+                Ok(())
+            },
+        )?;
+        Ok(events.pop().expect("single-event batch returned one event"))
     }
     pub fn ended(&self) -> bool {
         self.end_event().is_some()
@@ -335,7 +348,7 @@ impl BranchRuntime {
     pub(crate) fn watch(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
-    pub(crate) fn dispatch(&self) -> crate::core::DispatchSnapshot {
+    pub fn dispatch(&self) -> crate::core::DispatchSnapshot {
         self.progress.snapshot()
     }
 
@@ -416,9 +429,6 @@ impl BranchRuntime {
     pub(crate) fn state_cell<S: Clone + Send + Sync + 'static>(&self) -> Option<Arc<StateCell<S>>> {
         self.ctx
             .get_at::<StateCell<S>>(&self.scope.key::<StateCell<S>>())
-    }
-    pub(crate) async fn input(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
-        self.input_commit(data).await.map(|(event, _)| event)
     }
     fn check_input(&self, data: &InputMessageData) -> Result<()> {
         if let Some(error) = self.progress.failure() {
@@ -749,16 +759,16 @@ impl BranchRuntime {
         if let Some(error) = self.progress.failure() {
             return Err(error);
         }
-        let interrupt = self.timeline.append_registered(
-            EventKind::StopInterrupt(StopInterruptData { reason, scope }).into(),
-            |event| {
+        let interrupt = self.timeline.append_batch_registered(
+            vec![EventKind::StopInterrupt(StopInterruptData { reason, scope }).into()],
+            |events| {
                 if let Some(written) = written {
-                    written.store(event.sequence, Ordering::Release);
+                    written.store(events[0].sequence, Ordering::Release);
                 }
                 Ok(())
             },
         )?;
-        Ok(interrupt.sequence)
+        Ok(interrupt[0].sequence)
     }
     async fn stop_inner(
         &self,

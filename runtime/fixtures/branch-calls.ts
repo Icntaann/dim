@@ -56,6 +56,17 @@ export async function readByCalls(
     args: [{ timeoutMs: 1000 }],
   })
   const waitReason: string = waited.reason
+  const ran = await scope.lineCall({
+    lineId: 'main',
+    service: 'codeModeLine',
+    method: 'run',
+    args: [{
+      outerCallId: 'call-1',
+      code: 'return 1;',
+      context: { turnId: 'turn-1', requestId: 'req-1', branchId: 'main' },
+    }],
+  })
+  const ranContent = ran.content
   const hostDeclarations = await scope.call({
     service: 'toolHost',
     method: 'declarations',
@@ -66,7 +77,7 @@ export async function readByCalls(
     method: 'ordering',
     args: [{ id: 'c1', name: 'read', input: {} }],
   })
-  void [status, committed, loaderInstance, removed, waitReason, hostDeclarations, hostOrder]
+  void [status, committed, loaderInstance, removed, waitReason, ranContent, hostDeclarations, hostOrder]
 
   // @ts-expect-error a service the route does not resolve is refused.
   void scope.lineCall({ lineId: 'main', service: 'inputQueueX', method: 'withdraw', args: [] })
@@ -92,6 +103,10 @@ export async function readByCalls(
   void sessions.call({ lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
   // @ts-expect-error `lineCall` takes no `sessionId`: it reaches its own Session only.
   void scope.lineCall({ sessionId, lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
+  // @ts-expect-error codeModeLine.run requires outerCallId, code, and context.
+  void scope.lineCall({ lineId: 'main', service: 'codeModeLine', method: 'run', args: [{ code: 'return 1;' }] })
+  // @ts-expect-error codeModeLine is a line face, not a Session face.
+  void scope.call({ service: 'codeModeLine', method: 'run', args: [] })
   // @ts-expect-error `SessionScope.call` takes neither `lineId` nor `sessionId`.
   void scope.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
 

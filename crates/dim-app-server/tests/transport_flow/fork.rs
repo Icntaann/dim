@@ -209,7 +209,7 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
         rows(
             "SELECT COUNT(*) FROM timeline_content c WHERE c.session_id=?1 AND ?2<>'' AND NOT EXISTS \
              (SELECT 1 FROM timeline_events e WHERE e.session_id=?1 AND instr(e.body, lower(hex(c.hash))) > 0) AND NOT EXISTS \
-             (SELECT 1 FROM timeline_content n WHERE n.session_id=?1 AND n.kind='node' AND instr(n.body, lower(hex(c.hash))) > 0)"
+             (SELECT 1 FROM timeline_content n WHERE n.session_id=?1 AND n.kind='node' AND instr(coalesce(n.refs,n.body), lower(hex(c.hash))) > 0)"
         ),
         0,
         "every copied content row is referenced by a copied event or is the parent of a copied node"
@@ -1043,9 +1043,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             ]);
         }
         for batch in facts.chunks(256) {
-            timeline
-                .append_batch_registered(batch.to_vec(), |_| Ok(()))
-                .unwrap();
+            timeline.append_batch(batch.to_vec()).unwrap();
         }
         let retained = timeline
             .append(
@@ -1079,21 +1077,18 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             .unwrap();
         let ended = timeline.append(ended_task("pending-task").into()).unwrap();
         timeline
-            .append_batch_registered(
-                vec![
-                    wake("pending-wake", &ended.id),
-                    EventKind::InputApplied(InputAppliedData {
-                        input_id: "pending-wake".into(),
-                        mode: Some(InputMode::Steer),
-                    })
-                    .into(),
-                    EventKind::InputConsumed(InputConsumedData {
-                        input_id: "pending-wake".into(),
-                    })
-                    .into(),
-                ],
-                |_| Ok(()),
-            )
+            .append_batch(vec![
+                wake("pending-wake", &ended.id),
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "pending-wake".into(),
+                    mode: Some(InputMode::Steer),
+                })
+                .into(),
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: "pending-wake".into(),
+                })
+                .into(),
+            ])
             .unwrap();
         let rested_at = timeline.committed();
         native.close().await.unwrap();

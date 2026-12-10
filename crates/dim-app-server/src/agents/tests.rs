@@ -559,7 +559,6 @@ async fn agent_creation_timeout_shuts_down_late_instance_under_original_admissio
             product_home: Some(home.path().to_owned()),
             target_home: Some(home.path().join("native")),
             session_execution: false,
-            startup_timeout: Duration::from_millis(250),
             ..Default::default()
         },
     )
