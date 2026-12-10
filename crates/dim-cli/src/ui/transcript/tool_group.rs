@@ -959,9 +959,6 @@ fn classify(call: Call<'_>) -> Item<'_> {
         }
         "exec" | "bash" => {
             let command = call.string("command").unwrap_or("").to_owned();
-            if call.title().is_some() {
-                return Item::Command { call, command };
-            }
             let output = call.exit_code.filter(|code| *code != 0).and_then(|code| {
                 let note = format!("Command exited with code {code}.");
                 call.result
@@ -1130,7 +1127,7 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
         PhraseKey::Search => format!("{} {}", verb("ran", "running"), counted(n, SEARCH)),
         PhraseKey::Skill => format!("{} {}", verb("read", "reading"), counted(n, SKILL)),
         PhraseKey::Explore => {
-            let files = explore_file_paths(members).len();
+            let files = explore_file_count(members);
             let pages = members
                 .iter()
                 .filter(|item| item.explore_kind() == Some(ExploreKind::Page))
@@ -1184,14 +1181,45 @@ fn phrase(key: PhraseKey, members: &[&Item<'_>]) -> Vec<Span> {
 fn explore_file_paths(members: &[&Item<'_>]) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for item in members {
-        if item.explore_kind() == Some(ExploreKind::File) {
-            let path = item.call().path();
-            if !path.is_empty() && !paths.iter().any(|seen| seen.as_str() == path) {
+        if item.explore_kind() != Some(ExploreKind::File) {
+            continue;
+        }
+        let call = item.call();
+        let path = call.path();
+        if !path.is_empty() {
+            if !paths.iter().any(|seen| seen.as_str() == path) {
                 paths.push(path.to_owned());
+            }
+        } else if matches!(call.name.as_str(), "exec" | "bash") {
+            for arg in command_file_args(call.string("command").unwrap_or("")) {
+                if !paths.iter().any(|seen| seen.as_str() == arg) {
+                    paths.push(arg.to_owned());
+                }
             }
         }
     }
     paths
+}
+
+fn explore_file_count(members: &[&Item<'_>]) -> usize {
+    let named = explore_file_paths(members).len();
+    let unnamed = members
+        .iter()
+        .filter(|item| item.explore_kind() == Some(ExploreKind::File))
+        .filter(|item| {
+            let call = item.call();
+            call.path().is_empty()
+                && (!matches!(call.name.as_str(), "exec" | "bash")
+                    || command_file_args(call.string("command").unwrap_or("")).is_empty())
+        })
+        .count();
+    named + unnamed
+}
+
+fn command_file_args(command: &str) -> Vec<&str> {
+    let mut words = command.split_whitespace();
+    words.next();
+    words.filter(|word| !word.starts_with('-')).collect()
 }
 
 fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
@@ -1232,7 +1260,7 @@ fn explore_spans(members: &[&Item<'_>], names: bool) -> Vec<Span> {
             .filter(|item| item.explore_kind() == Some(kind))
             .count()
     };
-    let files = explore_file_paths(members).len();
+    let files = explore_file_count(members);
     let parts: Vec<String> = [
         (ExploreKind::File, FILE, files),
         (ExploreKind::Page, WEB_PAGE, count(ExploreKind::Page)),

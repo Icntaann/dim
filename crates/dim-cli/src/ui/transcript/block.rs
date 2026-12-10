@@ -610,31 +610,34 @@ mod tests {
     }
 
     #[test]
-    fn a_titled_read_only_command_stays_out_of_an_explore_group() {
-        let titled = [
-            call(
-                "exec",
-                json!({"command": "rg TODO src/", "title": "Find TODO markers"}),
-                Some("src/a.rs:1: TODO"),
-            ),
-            call("read", json!({"path": "src/lib.rs"}), Some("ok")),
-        ];
+    fn a_read_only_exec_header_names_the_file_it_reads() {
+        let single = [call(
+            "exec",
+            json!({"command": "cat Cargo.toml", "title": "Inspect the manifest"}),
+            Some("[package]"),
+        )];
         assert_eq!(
-            drawn(&titled, Detail::Collapsed, 120),
-            ["✓ Ran 1 command (Find TODO markers), read 1 file"]
+            drawn(&single, Detail::Collapsed, 120),
+            ["✓ Explored 1 file (Cargo.toml) · cat"]
         );
 
-        let untitled = [
+        let mixed = [
             call(
                 "exec",
-                json!({"command": "rg TODO src/"}),
-                Some("src/a.rs:1: TODO"),
+                json!({"command": "cat Cargo.toml", "title": "Inspect the manifest"}),
+                Some("[package]"),
             ),
             call("read", json!({"path": "src/lib.rs"}), Some("ok")),
         ];
         assert_eq!(
-            drawn(&untitled, Detail::Collapsed, 120),
-            ["✓ Explored 1 file, 1 search (lib.rs) · rg"]
+            drawn(&mixed, Detail::Collapsed, 120),
+            ["✓ Explored 2 files (Cargo.toml, lib.rs) · cat"]
+        );
+
+        let unnamed = [call("exec", json!({"command": "cat"}), Some("input"))];
+        assert_eq!(
+            drawn(&unnamed, Detail::Collapsed, 120),
+            ["✓ Explored 1 file · cat"]
         );
     }
 
