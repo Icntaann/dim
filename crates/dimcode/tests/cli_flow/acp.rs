@@ -6079,6 +6079,76 @@ fn acp_stdio_names_each_tool_call_with_its_object_kind_and_location() {
 }
 
 #[test]
+fn acp_stdio_keeps_a_diff_for_whitespace_only_writes() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[],"through":8,"nextAfter":8,"done":true}));
+        let submit = wire.read("session.submit");
+        let input = event(9,"input","input","message",json!({"submission_id":submit["params"]["submissionId"],"user":submit["params"]["user"],"mode":"queue"}));
+        wire.reply(&submit, json!({"event":input}));
+        let fact = |wire: &mut Wire, value: Value| wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":value}));
+        fact(wire, event(10,"start","turn","start",json!({"turn_id":"turn"})));
+        fact(wire, event(11,"consumed","input","consumed",json!({"input_id":"input"})));
+        fact(wire, event(12,"newline","step","tool-use",json!({"turn_id":"turn","request_id":"model","call":{"id":"newline","name":"write","input":{"path":"newline.txt","content":"\n"}}})));
+        fact(wire, event(13,"newline-done","step","tool-result",json!({"turn_id":"turn","request_id":"model","call_event_id":"newline","results":[{"call_id":"newline","result":{"content":"Wrote newline.txt","structuredContent":{"path":"newline.txt","bytesWritten":1,"revision":"r1","diff":"--- /dev/null\n+++ newline.txt\n@@ -0,0 +1 @@\n+\n"}}}]})));
+        fact(wire, event(14,"spaces","step","tool-use",json!({"turn_id":"turn","request_id":"model","call":{"id":"spaces","name":"write","input":{"path":"spaces.txt","content":"   "}}})));
+        fact(wire, event(15,"spaces-done","step","tool-result",json!({"turn_id":"turn","request_id":"model","call_event_id":"spaces","results":[{"call_id":"spaces","result":{"content":"Wrote spaces.txt","structuredContent":{"path":"spaces.txt","bytesWritten":3,"revision":"r1","diff":"--- /dev/null\n+++ spaces.txt\n@@ -0,0 +1 @@\n+   \n"}}}]})));
+        fact(wire, event(16,"end","turn","end",json!({"turn_id":"turn","status":"completed","reason":"end_turn"})));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"write blank files"}]}),
+    );
+    let response = peer.response(3);
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| update["toolCallId"].is_string())
+        .collect();
+    let result = |name: &str| {
+        updates
+            .iter()
+            .find(|update| {
+                update["toolCallId"] == json!(["main", "model", name]).to_string()
+                    && update["status"] == "completed"
+            })
+            .unwrap_or_else(|| panic!("no result for {name}: {updates:?}"))
+    };
+    assert_eq!(
+        result("newline")["content"],
+        json!([
+            {"type":"diff","path":cwd.join("newline.txt").to_str().unwrap(),"newText":"\n"},
+            {"type":"content","content":{"type":"text","text":"Wrote newline.txt"}}
+        ]),
+        "a newline-only write keeps its diff"
+    );
+    assert_eq!(
+        result("spaces")["content"],
+        json!([
+            {"type":"diff","path":cwd.join("spaces.txt").to_str().unwrap(),"newText":"   "},
+            {"type":"content","content":{"type":"text","text":"Wrote spaces.txt"}}
+        ]),
+        "a space-only write keeps its diff"
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
 fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
     let home = Home::new();
     let daemon = home.daemon(move |wire| {

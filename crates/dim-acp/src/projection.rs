@@ -286,6 +286,13 @@ fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
         .filter(|value| !value.trim().is_empty())
 }
 
+fn content<'a>(input: &'a Value) -> Option<&'a str> {
+    input
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 fn number(input: &Value, field: &str) -> Option<u64> {
     input.get(field).and_then(Value::as_u64)
 }
@@ -538,7 +545,7 @@ fn file_changes(cwd: &Path, call: &Call, result: &ToolResult) -> Vec<acp::ToolCa
         return Vec::new();
     };
     match call.name.as_str() {
-        "write" if created(result) => argument(&call.input, "content")
+        "write" if created(result) => content(&call.input)
             .map(|content| vec![acp::ToolCallContent::Diff(acp::Diff::new(path, content))])
             .unwrap_or_default(),
         "edit" => replacements(&call.input)
