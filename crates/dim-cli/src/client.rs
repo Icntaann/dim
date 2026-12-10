@@ -151,11 +151,12 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const START_LOCK_TIMEOUT: Duration =
     Duration::from_secs(DAEMON_SHUTDOWN_TIMEOUT.as_secs() + DAEMON_START_TIMEOUT.as_secs() + 10);
-const STARTUP_NOTE: &str = "dimcode.sqlite.startup";
 const STARTUP_POLL: Duration = Duration::from_millis(50);
 const CLIENT_PROTOCOL_FLOOR: u32 = 3;
 
 pub(crate) fn startup_note_for(database: &Path) -> std::path::PathBuf {
+    let resolved = database.canonicalize();
+    let database = resolved.as_deref().unwrap_or(database);
     let mut note = database.as_os_str().to_os_string();
     note.push(".startup");
     std::path::PathBuf::from(note)
@@ -473,11 +474,9 @@ impl<'a> StartupWait<'a> {
             }
             self.observe(None);
             if self.expired() {
-                return Err(format!(
-                    "App Server did not answer hello during startup; see {}",
-                    self.note.with_file_name("daemon.log").display()
-                )
-                .into());
+                return Err(
+                    "App Server did not answer hello during startup; see daemon.log".into(),
+                );
             }
         }
     }
@@ -485,9 +484,13 @@ impl<'a> StartupWait<'a> {
 
 async fn start_lock(native_home: &Path, wait: &mut StartupWait<'_>) -> Result<std::fs::File> {
     let file = open_start_lock(native_home)?;
+    wait.rebind(start_lock_timeout());
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => {
+                wait.rebind(daemon_start_timeout());
+                return Ok(file);
+            }
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
@@ -912,7 +915,7 @@ pub(crate) async fn connect_local(
             return Err("Rust home must be private (0700) and owned by the current user".into());
         }
     }
-    let startup_note = native_home.join(STARTUP_NOTE);
+    let startup_note = startup_note_for(&native_home.join("dimcode.sqlite"));
     #[cfg(unix)]
     let endpoint = native_home.join("daemon.sock");
     #[cfg(windows)]
@@ -932,11 +935,8 @@ pub(crate) async fn connect_local(
         _ => start && server.embedded,
     };
     let mut wait = StartupWait::new(&startup_note, daemon_start_timeout(), locale);
-    let _start_lock = if start && server.embedded {
-        wait.rebind(start_lock_timeout());
-        let lock = start_lock(&native_home, &mut wait).await?;
-        wait.rebind(daemon_start_timeout());
-        Some(lock)
+    let mut startup_lock = if start && server.embedded {
+        Some(start_lock(&native_home, &mut wait).await?)
     } else {
         None
     };
@@ -1110,7 +1110,10 @@ pub(crate) async fn connect_local(
             if let Some((diagnostic, StartupFailure::MigrationRequired(from))) = &cause
                 && server.embedded
             {
-                confirm_offline_migration(options, diagnostic)?;
+                drop(startup_lock.take());
+                confirm_offline_migration(options, &home, diagnostic)?;
+                startup_lock = Some(start_lock(&native_home, &mut wait).await?);
+                waiting = another_daemon_starting(&startup_note);
                 command.args(["--offline-migration-from", &from.to_string()]);
                 child = None;
                 continue;
@@ -1152,8 +1155,10 @@ pub(crate) async fn connect_local(
     }
 }
 
-fn confirm_offline_migration(options: &Options, diagnostic: &str) -> Result<()> {
-    let migrate = crate::sanitize::safe(&format!("{} daemon migrate", invocation(options)));
+fn confirm_offline_migration(options: &Options, home: &Path, diagnostic: &str) -> Result<()> {
+    let program = shell_word(&crate::update::entry_command());
+    let home = shell_word(&home.display().to_string());
+    let migrate = crate::sanitize::safe(&format!("{program} --home {home} daemon migrate"));
     if options.json
         || matches!(options.action, crate::args::Action::Acp { .. })
         || !io::stdin().is_terminal()

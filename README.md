@@ -29,7 +29,7 @@ dim
 
 If you used the legacy v2 CLI, beta shows a one-time notice when it finds a legacy database. You can keep using beta and postpone the import indefinitely. When ready, close the legacy CLI and Desktop, then run `dimcode migration`. Use `dimcode migration list` to check progress or `dimcode migration retry TASK` to resume an interrupted import.
 
-If a native store needs an offline rewrite, Dim asks before starting it. Press Ctrl+C to leave the store unchanged. In a noninteractive environment, startup stops and asks you to run `dimcode daemon migrate` separately.
+When Dim starts its bundled App Server and the native store needs an offline rewrite, it asks before starting the rewrite. Press Ctrl+C to leave the store unchanged. In a noninteractive environment, startup stops and asks you to run `dimcode daemon migrate` separately. An App Server selected explicitly or started separately keeps its own migration behavior.
 
 To stay on the **Rust alpha**, install `dimcode-alpha` and launch it with `dima`:
 

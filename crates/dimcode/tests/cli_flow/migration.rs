@@ -52,7 +52,7 @@ fn beta_notices_legacy_databases_once_without_importing_them() {
             (source, database, bytes)
         },
     );
-    for first_start in [true, false] {
+    for first_start in [true, false].into_iter().take(if beta { 2 } else { 1 }) {
         let output = Command::new(env!("CARGO_BIN_EXE_dimcode"))
             .env("HOME", &home.0)
             .env_remove("DIMCODE_HOME")

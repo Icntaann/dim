@@ -8211,8 +8211,9 @@ fn daemon_vacuum_reclaims_an_offline_store() {
 fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() {
     use dim_app_server::storage::{STORE_FORMAT, SqliteStorage};
     let home = Home::new();
-    let database = home.0.join("rust/dimcode.sqlite");
+    let database = home.0.join("native.sqlite");
     let held = SqliteStorage::open(database.clone()).unwrap();
+    std::os::unix::fs::symlink(&database, home.0.join("rust/dimcode.sqlite")).unwrap();
     let busy = home.command().args(["daemon", "migrate"]).output().unwrap();
     assert!(
         !busy.status.success(),
@@ -8278,8 +8279,11 @@ fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() 
     )
     .unwrap();
     let settings = |home: &Home| {
-        let mut command = home.command();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dimcode"));
         command
+            .env_remove("TMUX")
+            .env("DIMCODE_HOME", &home.0)
+            .env("DIMCODE_UPDATE_CHECK", "0")
             .arg("--model-config")
             .arg(&model)
             .args(["settings", "list"]);
@@ -8288,7 +8292,8 @@ fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() 
     let blocked = settings(&home).output().unwrap();
     assert!(!blocked.status.success());
     let reason = String::from_utf8_lossy(&blocked.stderr);
-    assert!(reason.contains("daemon migrate"), "{reason}");
+    let migrate = format!("--home {} daemon migrate", home.0.display());
+    assert!(reason.contains(&migrate), "{reason}");
     assert!(!reason.contains("[y/N]"), "{reason}");
     assert!(fs::read(&database).unwrap() == before);
 
@@ -8296,6 +8301,13 @@ fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() 
     cancelled.until("Store size:");
     cancelled.until("Free space needed:");
     cancelled.until("Rewrite the store now? [y/N]");
+    let concurrent = settings(&home)
+        .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "250")
+        .output()
+        .unwrap();
+    assert!(!concurrent.status.success());
+    let reason = String::from_utf8_lossy(&concurrent.stderr);
+    assert!(reason.contains(&migrate), "{reason}");
     assert!(fs::read(&database).unwrap() == before);
     cancelled.write(b"\x03");
     assert!(!cancelled.wait().success());
@@ -8324,7 +8336,7 @@ fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() 
     );
     assert!(stdout.contains("Backup saved at "), "{stdout}");
     assert!(
-        home.0.join("rust/dimcode.sqlite.v61.bak").is_file(),
+        database.with_extension("sqlite.v61.bak").is_file(),
         "backup file must be saved beside the database"
     );
 

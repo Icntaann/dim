@@ -1010,6 +1010,8 @@ pub fn assembly_report_interval() -> Duration {
 
 impl AssemblyProgress {
     pub(crate) fn new(database: &Path, handle: tokio::runtime::Handle) -> Self {
+        let resolved = database.canonicalize();
+        let database = resolved.as_deref().unwrap_or(database);
         Self {
             note: startup_note_path(database),
             handle,
