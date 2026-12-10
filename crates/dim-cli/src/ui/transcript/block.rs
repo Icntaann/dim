@@ -1512,11 +1512,11 @@ mod tests {
         )];
         assert_eq!(
             drawn(&rows, Detail::Collapsed, 80),
-            ["✓ Explored 1 file · cat"]
+            ["✓ Explored 1 file (Cargo.toml) · cat"]
         );
         assert_eq!(
             drawn(&rows, Detail::Summary, 80),
-            ["✓ Explored 1 file", "  ✓ Exec · cat Cargo.toml"]
+            ["✓ Explored 1 file (Cargo.toml)", "  ✓ Exec · cat Cargo.toml"]
         );
     }
 }
