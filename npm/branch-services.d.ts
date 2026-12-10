@@ -2068,6 +2068,12 @@ export interface Dispatcher {
   reached(sequence: number | bigint): Promise<void>
 }
 
+/** A recovery snapshot and the event it is anchored to. */
+export type AnchoredSnapshot = {
+  snapshot: import('./plugin.js').TimelineRecoverySnapshot
+  anchor: import('./plugin.js').BranchEvent
+}
+
 export type PublicationState = {
   published: number | bigint
   closed: boolean
@@ -2080,6 +2086,20 @@ export interface Timeline {
   append(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }): Promise<import('./plugin.js').BranchEvent>
   /** @throws {AgentErrorThrown} */
   appendWithCreateAt(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }, createAt: number | bigint): Promise<import('./plugin.js').BranchEvent>
+  /**
+   * Writes a batch of events, all or none.
+   * @throws {AgentErrorThrown}
+   */
+  appendBatch(originals: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }[]): Promise<import('./plugin.js').BranchEvent[]>
+  /**
+   * Writes a batch only while the last allocated sequence is still
+   * `expected`.
+   *
+   * When another batch was written after `expected`, published or not, it
+   * writes nothing and returns no events.
+   * @throws {AgentErrorThrown}
+   */
+  appendAt(expected: number | bigint, originals: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }[]): Promise<import('./plugin.js').BranchEvent[] | null>
   sequence(): Promise<number | bigint>
   committed(): Promise<number | bigint>
   hasPending(): Promise<boolean>
@@ -2094,6 +2114,17 @@ export interface Timeline {
   batchEndAt(sequence: number | bigint): Promise<number | bigint>
   /** @throws {AgentErrorThrown} */
   segments(through: number | bigint): Promise<[string, number | bigint][]>
+  /**
+   * The newest recovery snapshot saved by `interpreter` on `branch` at or
+   * below `cut`, with the event it is anchored to.
+   *
+   * `branch` is this line or one of its ancestors, and `cut` lies within
+   * that segment of this line's history. A snapshot whose anchor event is
+   * missing or has another identity is not returned. Reading the
+   * snapshot's state is the interpreter's job.
+   * @throws {AgentErrorThrown}
+   */
+  snapshot(branch: string, cut: number | bigint, interpreter: string): Promise<AnchoredSnapshot | null>
   /** @throws {AgentErrorThrown} */
   saveSnapshot(snapshot: import('./plugin.js').TimelineRecoverySnapshot): Promise<void>
   publicationState(): Promise<PublicationState>

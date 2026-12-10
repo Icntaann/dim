@@ -44,7 +44,7 @@ impl ConfigurationPublisher {
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
         inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
-        register: impl FnOnce(&[Arc<AgentEvent>]) -> dim_agent_runtime::Result<()> + Send,
+        write: impl FnOnce(Vec<EventDraft>) -> dim_agent_runtime::Result<Vec<Arc<AgentEvent>>> + Send,
     ) -> dim_agent_runtime::Result<Option<u64>> {
         let (before, previous_configuration) = adopted;
         if changes.is_empty() {
@@ -65,7 +65,7 @@ impl ConfigurationPublisher {
                 })
             });
             if same_model && same_tools {
-                register(&[])?;
+                write(Vec::new())?;
                 return Ok(None);
             }
         }
@@ -218,16 +218,11 @@ impl ConfigurationPublisher {
             let data = self.rerendered_configuration(before, previous_configuration, settings);
             drafts.push(EventKind::ContextConfigured(data).into());
         }
-        if drafts.is_empty() {
-            register(&[])?;
-            return Ok(None);
-        }
-        let published = self.timeline.append_batch_registered(drafts, register)?;
-        let sequence = published
-            .last()
-            .expect("non-empty publication batch")
-            .sequence;
-        Ok(Some(sequence))
+        // The caller writes the drafts, so it can check its own state and
+        // record the result under its own lock; it is called with no drafts
+        // too, to run that check.
+        let published = write(drafts)?;
+        Ok(published.last().map(|event| event.sequence))
     }
 
     pub(crate) async fn adopt_guide(
@@ -246,18 +241,14 @@ impl ConfigurationPublisher {
         if data.system == previous.system {
             return Ok(());
         }
-        let appended = self.timeline.append_batch_registered(
-            vec![EventKind::ContextConfigured(data).into()],
-            |_| {
-                if self.closing() {
-                    Err(AgentError::Cancelled(
-                        "the branch closed before its guide adoption".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        if self.closing() {
+            return Err(AgentError::Cancelled(
+                "the branch closed before its guide adoption".into(),
+            ));
+        }
+        let appended = self
+            .timeline
+            .append_batch(vec![EventKind::ContextConfigured(data).into()])?;
         self.await_published(
             appended
                 .last()
