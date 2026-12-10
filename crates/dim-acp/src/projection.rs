@@ -286,7 +286,7 @@ fn argument<'a>(input: &'a Value, field: &str) -> Option<&'a str> {
         .filter(|value| !value.trim().is_empty())
 }
 
-fn content<'a>(input: &'a Value) -> Option<&'a str> {
+fn content(input: &Value) -> Option<&str> {
     input
         .get("content")
         .and_then(Value::as_str)
