@@ -84,10 +84,10 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::BranchType => "the outward Branch type",
         Kind::WideErrorCode => "a data-face error whose code is wide `string`",
         Kind::PluginCapturedService => {
-            "a DynPlugin field capturing a service directly instead of Key<T>"
+            "a plugin field capturing a service directly instead of Key<T>"
         }
         Kind::CrossScopePluginState => {
-            "a Session/branch DynPlugin field holding mutable or async state across scopes"
+            "a Session/branch plugin field holding mutable or async state across scopes"
         }
         Kind::LossyServicePath => "a #[rutis::service] method calling .to_string_lossy()",
     }
@@ -162,15 +162,34 @@ pub fn check(root: &Path) -> Result<()> {
 #[derive(Default)]
 struct Metadata {
     services: BTreeSet<(String, String)>,
-    all_service_types: BTreeSet<String>,
+    unique_service_names: BTreeSet<String>,
     service_name_to_type: BTreeMap<String, String>,
-    dyn_plugins: BTreeSet<(String, String)>,
-    scoped_mount_plugins: BTreeSet<(String, String)>,
+    plugins: BTreeSet<(String, String)>,
+    plugin_counts_by_crate: BTreeMap<(String, String), usize>,
+    provided_services: BTreeMap<(String, String), BTreeSet<String>>,
+    scoped_mounts: BTreeSet<(String, String, Option<String>, String)>,
     struct_refs: BTreeMap<(String, String), BTreeSet<String>>,
     scoped_service_names: BTreeSet<String>,
     scoped_service_types: BTreeSet<String>,
     stateful_types: BTreeSet<(String, String)>,
     unique_stateful_names: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct KeyAliases {
+    generic: BTreeSet<String>,
+    concrete: BTreeMap<String, String>,
+}
+
+impl KeyAliases {
+    fn for_items(items: &[syn::Item]) -> Self {
+        let mut aliases = Self {
+            generic: BTreeSet::from(["Key".to_owned()]),
+            concrete: BTreeMap::new(),
+        };
+        collect_key_aliases(items, &mut aliases);
+        aliases
+    }
 }
 
 pub fn violations(root: &Path) -> Result<Vec<Rule>> {
@@ -192,6 +211,7 @@ pub fn violations(root: &Path) -> Result<Vec<Rule>> {
         ]),
         ..Metadata::default()
     };
+    let mut non_test_services = BTreeSet::new();
     for (file, ast) in &parsed {
         let krate = crate_name(file);
         service_types(krate, &ast.items, &mut meta.services);
@@ -199,15 +219,23 @@ pub fn violations(root: &Path) -> Result<Vec<Rule>> {
             continue;
         }
         let runtime_infra = is_runtime_assembly_file(file);
-        let mut key_aliases = BTreeSet::from(["Key".to_owned()]);
-        collect_key_aliases(&ast.items, &mut key_aliases);
-        collect_metadata(&ast.items, krate, runtime_infra, &key_aliases, &mut meta);
+        let key_aliases = KeyAliases::for_items(&ast.items);
+        collect_metadata(
+            &ast.items,
+            file,
+            krate,
+            runtime_infra,
+            &key_aliases,
+            &mut non_test_services,
+            &mut meta,
+        );
     }
     for name in &meta.scoped_service_names {
         if let Some(ty) = meta.service_name_to_type.get(name) {
             meta.scoped_service_types.insert(ty.clone());
         }
     }
+    meta.unique_service_names = compute_unique_services(&non_test_services, &meta.struct_refs);
     let (stateful_types, unique_stateful_names) = compute_stateful(&meta.struct_refs);
     meta.stateful_types = stateful_types;
     meta.unique_stateful_names = unique_stateful_names;
@@ -215,8 +243,7 @@ pub fn violations(root: &Path) -> Result<Vec<Rule>> {
     for (file, ast) in &parsed {
         let krate = crate_name(file);
         let in_test = is_test_file(file);
-        let mut key_aliases = BTreeSet::from(["Key".to_owned()]);
-        collect_key_aliases(&ast.items, &mut key_aliases);
+        let key_aliases = KeyAliases::for_items(&ast.items);
         scan(
             &ast.items,
             file,
@@ -230,6 +257,23 @@ pub fn violations(root: &Path) -> Result<Vec<Rule>> {
     wide_error_codes(root, &mut found)?;
     found.sort();
     Ok(found)
+}
+
+fn compute_unique_services(
+    services: &BTreeSet<(String, String)>,
+    struct_refs: &BTreeMap<(String, String), BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let non_service_names: BTreeSet<&str> = struct_refs
+        .keys()
+        .filter(|key| !services.contains(*key))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    services
+        .iter()
+        .map(|(_, name)| name)
+        .filter(|name| !non_service_names.contains(name.as_str()))
+        .cloned()
+        .collect()
 }
 
 fn wide_error_codes(root: &Path, found: &mut Vec<Rule>) -> Result<()> {
@@ -263,7 +307,7 @@ fn wide_error_codes(root: &Path, found: &mut Vec<Rule>) -> Result<()> {
     Ok(())
 }
 
-fn is_test_file(file: &str) -> bool {
+pub(crate) fn is_test_file(file: &str) -> bool {
     file.ends_with("/tests.rs")
         || file.ends_with("/testing.rs")
         || file.contains("/tests/")
@@ -277,39 +321,78 @@ fn is_runtime_assembly_file(file: &str) -> bool {
     )
 }
 
-fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+pub(crate) fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if !attr.path().is_ident("cfg") {
             return false;
         }
-        let mut has_test = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("test") {
-                has_test = true;
-            } else if meta.path.is_ident("any") || meta.path.is_ident("all") {
-                let _ = meta.parse_nested_meta(|inner| {
-                    if inner.path.is_ident("test") {
-                        has_test = true;
-                    }
-                    Ok(())
-                });
-            }
+        let mut test_only = false;
+        let parsed = attr.parse_nested_meta(|meta| {
+            test_only = cfg_meta_is_test_only(&meta)?;
             Ok(())
         });
-        has_test
+        parsed.is_ok() && test_only
     })
 }
 
-fn collect_key_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>) {
-    fn walk_tree(tree: &syn::UseTree, aliases: &mut BTreeSet<String>) {
+fn cfg_meta_is_test_only(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
+    if meta.path.is_ident("test") {
+        return Ok(true);
+    }
+    if meta.path.is_ident("feature") {
+        let value: syn::LitStr = meta.value()?.parse()?;
+        return Ok(value.value() == "testing");
+    }
+    if meta.path.is_ident("all") {
+        let mut any_test = false;
+        meta.parse_nested_meta(|inner| {
+            if cfg_meta_is_test_only(&inner)? {
+                any_test = true;
+            }
+            Ok(())
+        })?;
+        return Ok(any_test);
+    }
+    if meta.path.is_ident("any") {
+        let mut count = 0usize;
+        let mut all_test = true;
+        meta.parse_nested_meta(|inner| {
+            count += 1;
+            if !cfg_meta_is_test_only(&inner)? {
+                all_test = false;
+            }
+            Ok(())
+        })?;
+        return Ok(count > 0 && all_test);
+    }
+    if meta.path.is_ident("not") {
+        meta.parse_nested_meta(|inner| {
+            let _ = cfg_meta_is_test_only(&inner)?;
+            Ok(())
+        })?;
+        return Ok(false);
+    }
+    if meta.input.peek(syn::Token![=]) {
+        let _: syn::Expr = meta.value()?.parse()?;
+    } else if meta.input.peek(syn::token::Paren) {
+        meta.parse_nested_meta(|inner| {
+            let _ = cfg_meta_is_test_only(&inner)?;
+            Ok(())
+        })?;
+    }
+    Ok(false)
+}
+
+fn collect_key_aliases(items: &[syn::Item], aliases: &mut KeyAliases) {
+    fn walk_tree(tree: &syn::UseTree, generic: &mut BTreeSet<String>) {
         match tree {
             syn::UseTree::Rename(rename) if rename.ident == "Key" => {
-                aliases.insert(rename.rename.to_string());
+                generic.insert(rename.rename.to_string());
             }
-            syn::UseTree::Path(path) => walk_tree(&path.tree, aliases),
+            syn::UseTree::Path(path) => walk_tree(&path.tree, generic),
             syn::UseTree::Group(group) => {
                 for item in &group.items {
-                    walk_tree(item, aliases);
+                    walk_tree(item, generic);
                 }
             }
             _ => {}
@@ -317,7 +400,7 @@ fn collect_key_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>) {
     }
     for item in items {
         match item {
-            syn::Item::Use(item_use) => walk_tree(&item_use.tree, aliases),
+            syn::Item::Use(item_use) => walk_tree(&item_use.tree, &mut aliases.generic),
             syn::Item::Mod(module) if !is_cfg_test(&module.attrs) => {
                 if let Some((_, items)) = &module.content {
                     collect_key_aliases(items, aliases);
@@ -326,20 +409,47 @@ fn collect_key_aliases(items: &[syn::Item], aliases: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+    for item in items {
+        if let syn::Item::Type(alias) = item
+            && !is_cfg_test(&alias.attrs)
+            && let syn::Type::Path(path) = &*alias.ty
+            && let Some(last) = path.path.segments.last()
+            && matches!(last.arguments, syn::PathArguments::AngleBracketed(_))
+            && aliases.generic.contains(&last.ident.to_string())
+        {
+            if alias.generics.params.is_empty() {
+                if let Some(target) = first_type_arg(&last.arguments) {
+                    aliases.concrete.insert(alias.ident.to_string(), target);
+                }
+            } else {
+                aliases.generic.insert(alias.ident.to_string());
+            }
+        }
+    }
 }
 
 fn collect_metadata(
     items: &[syn::Item],
+    file: &str,
     crate_name: &str,
     runtime_infra: bool,
-    key_aliases: &BTreeSet<String>,
+    key_aliases: &KeyAliases,
+    non_test_services: &mut BTreeSet<(String, String)>,
     meta: &mut Metadata,
 ) {
     for item in items {
         match item {
             syn::Item::Mod(module) if !is_cfg_test(&module.attrs) => {
                 if let Some((_, items)) = &module.content {
-                    collect_metadata(items, crate_name, runtime_infra, key_aliases, meta);
+                    collect_metadata(
+                        items,
+                        file,
+                        crate_name,
+                        runtime_infra,
+                        key_aliases,
+                        non_test_services,
+                        meta,
+                    );
                 }
             }
             syn::Item::Struct(structure) if !is_cfg_test(&structure.attrs) => {
@@ -362,43 +472,69 @@ fn collect_metadata(
                     }
                 }
             }
+            syn::Item::Type(alias) if !is_cfg_test(&alias.attrs) => {
+                let entry = meta
+                    .struct_refs
+                    .entry((crate_name.to_owned(), alias.ident.to_string()))
+                    .or_default();
+                collect_type_idents(&alias.ty, key_aliases, entry);
+            }
             syn::Item::Impl(block) if !is_cfg_test(&block.attrs) => {
-                let ty = type_name(&block.self_ty);
-                if block.attrs.iter().any(is_service_attribute) && !ty.is_empty() {
-                    meta.all_service_types.insert(ty.clone());
+                let ty = crate::types::type_name(&block.self_ty);
+                if block.attrs.iter().any(crate::types::is_service) && !ty.is_empty() {
+                    non_test_services.insert((crate_name.to_owned(), ty.clone()));
                     meta.service_name_to_type
-                        .insert(service_catalog_name(block, &ty), ty.clone());
+                        .insert(crate::types::service_name(block), ty.clone());
                 }
-                if !runtime_infra
+                let is_plugin_impl = !runtime_infra
                     && block
                         .trait_
                         .as_ref()
                         .and_then(|(_, path, _)| path.segments.last())
-                        .is_some_and(|segment| segment.ident == "DynPlugin")
-                    && !ty.is_empty()
-                {
-                    meta.dyn_plugins.insert((crate_name.to_owned(), ty.clone()));
+                        .is_some_and(|segment| {
+                            matches!(segment.ident.to_string().as_str(), "DynPlugin" | "Plugin")
+                        })
+                    && !ty.is_empty();
+                if is_plugin_impl && meta.plugins.insert((file.to_owned(), ty.clone())) {
+                    *meta
+                        .plugin_counts_by_crate
+                        .entry((crate_name.to_owned(), ty.clone()))
+                        .or_default() += 1;
                 }
                 let mut visitor = RegistrationVisitor {
+                    file,
                     crate_name,
                     self_ty: if ty.is_empty() { None } else { Some(&ty) },
-                    scoped_mount_plugins: &mut meta.scoped_mount_plugins,
+                    scoped_mounts: &mut meta.scoped_mounts,
                     scoped_service_names: &mut meta.scoped_service_names,
                     scoped_service_types: &mut meta.scoped_service_types,
+                };
+                let mut provider = ProvidedServiceVisitor {
+                    types: BTreeSet::new(),
                 };
                 for item in &block.items {
                     if let syn::ImplItem::Fn(function) = item
                         && !is_cfg_test(&function.attrs)
                     {
                         visitor.visit_block(&function.block);
+                        if is_plugin_impl {
+                            provider.visit_block(&function.block);
+                        }
                     }
+                }
+                if is_plugin_impl && !provider.types.is_empty() {
+                    meta.provided_services
+                        .entry((file.to_owned(), ty))
+                        .or_default()
+                        .extend(provider.types);
                 }
             }
             syn::Item::Fn(function) if !is_cfg_test(&function.attrs) => {
                 let mut visitor = RegistrationVisitor {
+                    file,
                     crate_name,
                     self_ty: None,
-                    scoped_mount_plugins: &mut meta.scoped_mount_plugins,
+                    scoped_mounts: &mut meta.scoped_mounts,
                     scoped_service_names: &mut meta.scoped_service_names,
                     scoped_service_types: &mut meta.scoped_service_types,
                 };
@@ -409,51 +545,35 @@ fn collect_metadata(
     }
 }
 
-fn service_catalog_name(block: &syn::ItemImpl, ty: &str) -> String {
-    for attr in &block.attrs {
-        if !is_service_attribute(attr) {
-            continue;
-        }
-        let mut explicit = None;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let value: syn::LitStr = meta.value()?.parse()?;
-                explicit = Some(value.value());
-            }
-            Ok(())
-        });
-        if let Some(name) = explicit {
-            return name;
-        }
-    }
-    catalog_name(ty)
+struct ProvidedServiceVisitor {
+    types: BTreeSet<String>,
 }
 
-fn catalog_name(type_name: &str) -> String {
-    let chars: Vec<char> = type_name.chars().collect();
-    let upper = chars.iter().take_while(|c| c.is_uppercase()).count();
-    let lower = if upper > 1 && upper < chars.len() && chars[upper].is_lowercase() {
-        upper - 1
-    } else {
-        upper.max(1).min(chars.len())
-    };
-    chars
-        .iter()
-        .enumerate()
-        .flat_map(|(index, c)| {
-            if index < lower {
-                c.to_lowercase().collect::<Vec<_>>()
-            } else {
-                vec![*c]
+impl<'ast> Visit<'ast> for ProvidedServiceVisitor {
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if matches!(
+            node.method.to_string().as_str(),
+            "provide" | "provide_as" | "provide_at"
+        ) && let Some(turbofish) = &node.turbofish
+        {
+            for arg in &turbofish.args {
+                if let syn::GenericArgument::Type(ty) = arg {
+                    let name = crate::types::type_name(ty);
+                    if !name.is_empty() {
+                        self.types.insert(name);
+                    }
+                }
             }
-        })
-        .collect()
+        }
+        visit::visit_expr_method_call(self, node);
+    }
 }
 
 struct RegistrationVisitor<'a> {
+    file: &'a str,
     crate_name: &'a str,
     self_ty: Option<&'a str>,
-    scoped_mount_plugins: &'a mut BTreeSet<(String, String)>,
+    scoped_mounts: &'a mut BTreeSet<(String, String, Option<String>, String)>,
     scoped_service_names: &'a mut BTreeSet<String>,
     scoped_service_types: &'a mut BTreeSet<String>,
 }
@@ -473,9 +593,13 @@ impl<'ast> Visit<'ast> for RegistrationVisitor<'_> {
                 );
             }
         }
-        if matches!(method.as_str(), "session" | "branch")
-            || node.args.iter().any(is_scoped_part_scope)
-        {
+        let mounts_scoped = matches!(
+            method.as_str(),
+            "session_extension_part" | "branch_extension_part"
+        ) || (matches!(method.as_str(), "session" | "branch")
+            && node.args.len() >= 2)
+            || node.args.iter().any(is_scoped_part_scope);
+        if mounts_scoped {
             let mut collector = ConstructedTypeCollector {
                 self_ty: self.self_ty,
                 types: BTreeSet::new(),
@@ -483,15 +607,20 @@ impl<'ast> Visit<'ast> for RegistrationVisitor<'_> {
             for arg in &node.args {
                 collector.visit_expr(arg);
             }
-            for ty in collector.types {
-                self.scoped_mount_plugins
-                    .insert((self.crate_name.to_owned(), ty));
+            for (module_hint, ty) in collector.types {
+                self.scoped_mounts.insert((
+                    self.crate_name.to_owned(),
+                    self.file.to_owned(),
+                    module_hint,
+                    ty,
+                ));
             }
         }
         visit::visit_expr_method_call(self, node);
     }
 
     fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        let mut mounts_scoped = node.args.iter().any(is_scoped_part_scope);
         if let syn::Expr::Path(path) = &*node.func
             && let Some(last) = path.path.segments.last()
         {
@@ -515,10 +644,13 @@ impl<'ast> Visit<'ast> for RegistrationVisitor<'_> {
                         );
                     }
                 }
+                "session_extension_part" | "branch_extension_part" => {
+                    mounts_scoped = true;
+                }
                 _ => {}
             }
         }
-        if node.args.iter().any(is_scoped_part_scope) {
+        if mounts_scoped {
             let mut collector = ConstructedTypeCollector {
                 self_ty: self.self_ty,
                 types: BTreeSet::new(),
@@ -526,9 +658,13 @@ impl<'ast> Visit<'ast> for RegistrationVisitor<'_> {
             for arg in &node.args {
                 collector.visit_expr(arg);
             }
-            for ty in collector.types {
-                self.scoped_mount_plugins
-                    .insert((self.crate_name.to_owned(), ty));
+            for (module_hint, ty) in collector.types {
+                self.scoped_mounts.insert((
+                    self.crate_name.to_owned(),
+                    self.file.to_owned(),
+                    module_hint,
+                    ty,
+                ));
             }
         }
         visit::visit_expr_call(self, node);
@@ -537,19 +673,38 @@ impl<'ast> Visit<'ast> for RegistrationVisitor<'_> {
 
 struct ConstructedTypeCollector<'a> {
     self_ty: Option<&'a str>,
-    types: BTreeSet<String>,
+    types: BTreeSet<(Option<String>, String)>,
+}
+
+fn module_hint(segments: &[String], ty_index: usize) -> Option<String> {
+    if ty_index == 0 {
+        return None;
+    }
+    let prev = &segments[ty_index - 1];
+    if matches!(prev.as_str(), "crate" | "super" | "self")
+        || prev.chars().next().is_none_or(char::is_uppercase)
+    {
+        return None;
+    }
+    Some(prev.clone())
 }
 
 impl<'ast> Visit<'ast> for ConstructedTypeCollector<'_> {
     fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
-        if let Some(last) = node.path.segments.last() {
-            let ident = last.ident.to_string();
-            if ident == "Self" {
+        let segments: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if let Some(last) = segments.last() {
+            if last == "Self" {
                 if let Some(self_ty) = self.self_ty {
-                    self.types.insert(self_ty.to_owned());
+                    self.types.insert((None, self_ty.to_owned()));
                 }
             } else {
-                self.types.insert(ident);
+                let hint = module_hint(&segments, segments.len() - 1);
+                self.types.insert((hint, last.clone()));
             }
         }
         visit::visit_expr_struct(self, node);
@@ -567,19 +722,24 @@ impl<'ast> Visit<'ast> for ConstructedTypeCollector<'_> {
                 if last.chars().next().is_some_and(char::is_uppercase) {
                     if last == "Self" {
                         if let Some(self_ty) = self.self_ty {
-                            self.types.insert(self_ty.to_owned());
+                            self.types.insert((None, self_ty.to_owned()));
                         }
                     } else {
-                        self.types.insert(last.clone());
+                        let hint = module_hint(&segments, segments.len() - 1);
+                        self.types.insert((hint, last.clone()));
                     }
                 } else if segments.len() >= 2 {
-                    let owner = &segments[segments.len() - 2];
+                    let owner_index = segments.len() - 2;
+                    let owner = &segments[owner_index];
                     if owner == "Self" {
-                        if let Some(self_ty) = self.self_ty {
-                            self.types.insert(self_ty.to_owned());
+                        if last == "new"
+                            && let Some(self_ty) = self.self_ty
+                        {
+                            self.types.insert((None, self_ty.to_owned()));
                         }
                     } else if owner.chars().next().is_some_and(char::is_uppercase) {
-                        self.types.insert(owner.clone());
+                        let hint = module_hint(&segments, owner_index);
+                        self.types.insert((hint, owner.clone()));
                     }
                 }
             }
@@ -588,18 +748,55 @@ impl<'ast> Visit<'ast> for ConstructedTypeCollector<'_> {
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if let Some(last) = node.path.segments.last() {
-            let ident = last.ident.to_string();
-            if ident == "Self" {
-                if let Some(self_ty) = self.self_ty {
-                    self.types.insert(self_ty.to_owned());
-                }
-            } else if ident.chars().next().is_some_and(char::is_uppercase) {
-                self.types.insert(ident);
-            }
+        let segments: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        if let Some(last) = segments.last()
+            && last != "Self"
+            && last.chars().next().is_some_and(char::is_uppercase)
+        {
+            let hint = module_hint(&segments, segments.len() - 1);
+            self.types.insert((hint, last.clone()));
         }
         visit::visit_expr_path(self, node);
     }
+}
+
+fn file_matches_module(file: &str, module: &str) -> bool {
+    let path = Path::new(file);
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    if stem == Some(module) {
+        return true;
+    }
+    stem == Some("mod")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some(module)
+}
+
+fn is_mounted_scoped(meta: &Metadata, crate_name: &str, file: &str, struct_name: &str) -> bool {
+    let unique_in_crate = meta
+        .plugin_counts_by_crate
+        .get(&(crate_name.to_owned(), struct_name.to_owned()))
+        .copied()
+        .unwrap_or(0)
+        <= 1;
+    meta.scoped_mounts
+        .iter()
+        .any(|(krate, mount_file, hint, ty)| {
+            if krate != crate_name || ty != struct_name {
+                return false;
+            }
+            match hint {
+                Some(module) => file_matches_module(file, module),
+                None => mount_file == file || unique_in_crate,
+            }
+        })
 }
 
 fn is_scoped_part_scope(expr: &syn::Expr) -> bool {
@@ -674,24 +871,27 @@ fn first_type_arg(arguments: &syn::PathArguments) -> Option<String> {
         let syn::GenericArgument::Type(ty) = argument else {
             return None;
         };
-        let name = type_name(ty);
+        let name = crate::types::type_name(ty);
         if name.is_empty() { None } else { Some(name) }
     })
 }
 
-fn is_key_segment(segment: &syn::PathSegment, key_aliases: &BTreeSet<String>) -> bool {
+fn is_generic_key_segment(segment: &syn::PathSegment, key_aliases: &KeyAliases) -> bool {
     matches!(segment.arguments, syn::PathArguments::AngleBracketed(_))
-        && key_aliases.contains(&segment.ident.to_string())
+        && key_aliases.generic.contains(&segment.ident.to_string())
 }
 
-fn collect_type_idents(ty: &syn::Type, key_aliases: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+fn collect_type_idents(ty: &syn::Type, key_aliases: &KeyAliases, out: &mut BTreeSet<String>) {
     match ty {
         syn::Type::Path(path) => {
             let Some(last) = path.path.segments.last() else {
                 return;
             };
             let ident = last.ident.to_string();
-            if ident == "PhantomData" || is_key_segment(last, key_aliases) {
+            if ident == "PhantomData"
+                || is_generic_key_segment(last, key_aliases)
+                || key_aliases.concrete.contains_key(&ident)
+            {
                 return;
             }
             out.insert(ident);
@@ -718,16 +918,20 @@ fn collect_type_idents(ty: &syn::Type, key_aliases: &BTreeSet<String>, out: &mut
     }
 }
 
-fn collect_key_targets(ty: &syn::Type, key_aliases: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+fn collect_key_targets(ty: &syn::Type, key_aliases: &KeyAliases, out: &mut BTreeSet<String>) {
     match ty {
         syn::Type::Path(path) => {
             let Some(last) = path.path.segments.last() else {
                 return;
             };
-            if is_key_segment(last, key_aliases) {
+            if is_generic_key_segment(last, key_aliases) {
                 if let Some(target) = first_type_arg(&last.arguments) {
                     out.insert(target);
                 }
+                return;
+            }
+            if let Some(target) = key_aliases.concrete.get(&last.ident.to_string()) {
+                out.insert(target.clone());
                 return;
             }
             if let syn::PathArguments::AngleBracketed(args) = &last.arguments {
@@ -815,8 +1019,11 @@ impl<'ast> Visit<'ast> for LossyPathFinder {
 fn service_types(crate_name: &str, items: &[syn::Item], services: &mut BTreeSet<(String, String)>) {
     for item in items {
         match item {
-            syn::Item::Impl(block) if block.attrs.iter().any(is_service_attribute) => {
-                services.insert((crate_name.to_owned(), type_name(&block.self_ty)));
+            syn::Item::Impl(block) if block.attrs.iter().any(crate::types::is_service) => {
+                services.insert((
+                    crate_name.to_owned(),
+                    crate::types::type_name(&block.self_ty),
+                ));
             }
             syn::Item::Mod(module) => {
                 if let Some((_, items)) = &module.content {
@@ -861,7 +1068,7 @@ fn scan(
     file: &str,
     crate_name: &str,
     in_test: bool,
-    key_aliases: &BTreeSet<String>,
+    key_aliases: &KeyAliases,
     meta: &Metadata,
     found: &mut Vec<Rule>,
 ) {
@@ -906,19 +1113,20 @@ fn scan(
                 if !in_test
                     && !is_cfg_test(&structure.attrs)
                     && meta
-                        .dyn_plugins
-                        .contains(&(crate_name.to_owned(), struct_name.clone()))
+                        .plugins
+                        .contains(&(file.to_owned(), struct_name.clone()))
                 {
                     let mut key_targets = BTreeSet::new();
                     for field in &structure.fields {
                         collect_key_targets(&field.ty, key_aliases, &mut key_targets);
                     }
-                    let is_scoped_plugin = meta
-                        .scoped_mount_plugins
-                        .contains(&(crate_name.to_owned(), struct_name.clone()))
+                    let is_scoped_plugin = is_mounted_scoped(meta, crate_name, file, &struct_name)
                         || key_targets
                             .iter()
                             .any(|target| meta.scoped_service_types.contains(target));
+                    let provided = meta
+                        .provided_services
+                        .get(&(file.to_owned(), struct_name.clone()));
                     for (index, field) in structure.fields.iter().enumerate() {
                         let name = match &field.ident {
                             Some(ident) => ident.to_string(),
@@ -927,7 +1135,12 @@ fn scan(
                         let mut idents = BTreeSet::new();
                         collect_type_idents(&field.ty, key_aliases, &mut idents);
                         let captured_service = idents.iter().any(|ident| {
-                            ident != &struct_name && meta.all_service_types.contains(ident)
+                            ident != &struct_name
+                                && !provided.is_some_and(|set| set.contains(ident))
+                                && (meta
+                                    .services
+                                    .contains(&(crate_name.to_owned(), ident.clone()))
+                                    || meta.unique_service_names.contains(ident))
                         });
                         if captured_service {
                             found.push(rule(
@@ -958,8 +1171,8 @@ fn scan(
                 }
             }
             syn::Item::Impl(block) => {
-                let ty = type_name(&block.self_ty);
-                let service = block.attrs.iter().any(is_service_attribute);
+                let ty = crate::types::type_name(&block.self_ty);
+                let service = block.attrs.iter().any(crate::types::is_service);
                 for method in &block.items {
                     let syn::ImplItem::Fn(method) = method else {
                         continue;
@@ -968,14 +1181,16 @@ fn scan(
                         let skipped = method
                             .attrs
                             .iter()
-                            .any(|attr| is_service_attribute(attr) && skips(attr));
+                            .any(|attr| crate::types::is_service(attr) && skips(attr));
                         if skipped {
                             found.push(rule(
                                 Kind::ServiceSkip,
                                 format!("{ty}::{}", method.sig.ident),
                             ));
-                        }
-                        if !in_test && !is_cfg_test(&block.attrs) && !is_cfg_test(&method.attrs) {
+                        } else if !in_test
+                            && !is_cfg_test(&block.attrs)
+                            && !is_cfg_test(&method.attrs)
+                        {
                             let mut finder = LossyPathFinder { found: false };
                             finder.visit_block(&method.block);
                             if finder.found {
@@ -1083,35 +1298,9 @@ fn outward(visibility: &syn::Visibility) -> bool {
     }
 }
 
-fn is_service_attribute(attr: &syn::Attribute) -> bool {
-    path_is_service(attr.path())
-}
-
-fn path_is_service(path: &syn::Path) -> bool {
-    let segments: Vec<String> = path
-        .segments
-        .iter()
-        .map(|segment| segment.ident.to_string())
-        .collect();
-    matches!(segments.as_slice(), [service] if service == "service")
-        || matches!(segments.as_slice(), [root, service] if root == "rutis" && service == "service")
-}
-
 fn skips(attr: &syn::Attribute) -> bool {
     attr.parse_args::<syn::Ident>()
         .is_ok_and(|argument| argument == "skip")
-}
-
-fn type_name(ty: &syn::Type) -> String {
-    match ty {
-        syn::Type::Path(path) => path
-            .path
-            .segments
-            .last()
-            .map(|segment| segment.ident.to_string())
-            .unwrap_or_default(),
-        _ => String::new(),
-    }
 }
 
 #[cfg(test)]
@@ -1198,6 +1387,8 @@ export type WideErrorThrown = RustError<"WideError", string, WideError>
             r#"
 use rutis::host::Key as ServiceKey;
 
+type ConcreteKey = Key<DemoService>;
+
 pub struct DemoService;
 #[rutis::service]
 impl DemoService {
@@ -1207,8 +1398,17 @@ impl DemoService {
 struct GoodPlugin {
     a: Key<DemoService>,
     b: Option<ServiceKey<DemoService>>,
+    c: ConcreteKey,
 }
 impl DynPlugin for GoodPlugin {}
+
+struct OwnerPlugin(Arc<DemoService>);
+impl Plugin for OwnerPlugin {
+    async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+        ctx.provide_as::<DemoService>(self.0.clone())?;
+        Ok(())
+    }
+}
 
 struct BadPlugin {
     direct: Arc<DemoService>,
@@ -1237,6 +1437,8 @@ impl DynPlugin for BadPlugin {}
         std::fs::write(
             &path,
             r#"
+type SharedCounter = Arc<Mutex<u64>>;
+
 struct ImmutableConfig {
     root: PathBuf,
     limit: usize,
@@ -1250,13 +1452,20 @@ struct ProcessPlugin {
     slots: Arc<ProgramSlots>,
     ready: Arc<AtomicBool>,
 }
-impl DynPlugin for ProcessPlugin {}
+impl ProcessPlugin {
+    fn make_session() -> Box<dyn DynPlugin> { todo!() }
+}
+impl DynPlugin for ProcessPlugin {
+    fn apply(&self, ctx: &Ctx) {
+        parts.register(ctx, PartScope::Session, "child", |_| Ok(Some(Self::make_session())));
+    }
+}
 
 struct BranchPlugin {
     branch: Key<BranchLifecycle>,
     config: Arc<ImmutableConfig>,
     slots: Arc<ProgramSlots>,
-    counter: Arc<Mutex<u64>>,
+    counter: SharedCounter,
 }
 impl DynPlugin for BranchPlugin {}
 
@@ -1266,14 +1475,38 @@ struct MountedSessionPlugin {
 }
 impl DynPlugin for MountedSessionPlugin {}
 
-fn mount(parts: &PartRegistry, ctx: &Ctx) {
+struct ExtensionPart {
+    state: Arc<Mutex<u64>>,
+}
+impl Plugin for ExtensionPart {}
+
+#[cfg(any(test, unix))]
+struct UnixBranchPlugin {
+    branch: Key<BranchLifecycle>,
+    lock: Arc<Mutex<u64>>,
+}
+#[cfg(any(test, unix))]
+impl DynPlugin for UnixBranchPlugin {}
+
+fn mount(parts: &PartRegistry, builder: &mut AgentBuilder, ctx: &Ctx) {
     parts.register(ctx, PartScope::Session, "demo", |_| {
         Ok(Some(Box::new(MountedSessionPlugin {
             lock: Arc::new(RwLock::new(String::new())),
             config: ImmutableConfig { root: PathBuf::new(), limit: 1 },
         })))
     });
+    builder.session_extension_part("g", "ext", |_, _| {
+        Ok(Box::new(ExtensionPart { state: Arc::new(Mutex::new(0)) }))
+    });
 }
+
+#[cfg(any(test, feature = "testing"))]
+struct TestingOnlyBranchPlugin {
+    branch: Key<BranchLifecycle>,
+    lock: Arc<Mutex<u64>>,
+}
+#[cfg(any(test, feature = "testing"))]
+impl DynPlugin for TestingOnlyBranchPlugin {}
 
 #[cfg(test)]
 mod tests {
@@ -1297,7 +1530,9 @@ mod tests {
             [
                 "BranchPlugin::counter",
                 "BranchPlugin::slots",
+                "ExtensionPart::state",
                 "MountedSessionPlugin::lock",
+                "UnixBranchPlugin::lock",
             ]
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -1315,6 +1550,10 @@ pub struct DemoFace;
 #[rutis::service]
 impl DemoFace {
     pub fn bad(&self, path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+    #[service(skip)]
+    pub fn skipped(&self, path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
     pub fn good(&self, path: &Path) -> Option<String> {

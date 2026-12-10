@@ -74,7 +74,7 @@ export type ModalityReason = import('./branch-services.js').Reason;
 export type ModalityOption = import('./branch-services.js').OptionSnapshot;
 export type ModalityOperation = import('./branch-services.js').OperationSnapshot;
 export type ModalityCategory = import('./branch-services.js').CategorySnapshot;
-export type ModalitySnapshot = import('./branch-services.js').Snapshot2;
+export type ModalitySnapshot = Awaited<ReturnType<import('./branch-services.js').ModalityTasks['capabilities']>>;
 export type ModalityTaskState = import('./branch-services.js').TaskState;
 export type ModalityTaskRecord = import('./branch-services.js').TaskRecord;
 export type ModalityTaskFileSource = import('./branch-services.js').TaskFileSource;
@@ -243,7 +243,7 @@ export type EventHubType = import('./branch-services.js').TypeDeclaration;
 export type EventHubDeclaration = import('./branch-services.js').DeclareRequest;
 export type EventHubSource = import('./branch-services.js').SourceReport;
 export type EventHubSourcesReply = import('./branch-services.js').SourcesReply;
-export type EventHubOrigin = import('./branch-services.js').Origin2;
+export type EventHubOrigin = EventHubSubscription['origin'];
 export type EventHubSubscribeTarget = import('./branch-services.js').SubscribeTarget;
 export type EventHubSubscribeRequest = import('./branch-services.js').SubscribeRequest;
 export type EventHubSubscribeReply = import('./branch-services.js').SubscribeReply;
@@ -256,11 +256,11 @@ export type EventHubTarget = import('./branch-services.js').ToTarget;
 export type EventHubPublishRequest = import('./branch-services.js').PublishRequest;
 export type EventHubGoneCode = import('./branch-services.js').GoneCode;
 export type EventHubFailedCode = import('./branch-services.js').FailedCode;
-export type EventHubDelivery = import('./branch-services.js').Delivery2;
+export type EventHubDelivery = EventHubPublishReply['deliveries'][number];
 export type EventHubPublishReply = import('./branch-services.js').Receipt;
 export type EventHubErrorCode = import('./branch-services.js').EventHubErrorThrown['code'];
 
-export type ScheduleJobCaller = import('./branch-services.js').Caller;
+export type ScheduleJobCaller = NonNullable<Parameters<import('./branch-services.js').ScheduleJobs['create']>[0]['caller']>;
 export type ScheduleJobSchedule = import('./branch-services.js').Schedule;
 export type ScheduleJobTargetInput = import('./branch-services.js').TargetInput;
 export type ScheduleJobListRequest = import('./branch-services.js').JobListRequest;
@@ -269,14 +269,14 @@ export type ScheduleJobSetEnabledRequest = import('./branch-services.js').SetEna
 export type ScheduleJobHistoryRequest = import('./branch-services.js').JobHistoryRequest;
 export type ScheduleJobWriteRequest = import('./branch-services.js').JobWriteRequest;
 export type SchedulerErrorCode = import('./branch-services.js').SchedulerErrorThrown['code'];
-export type ScheduleJobOrigin = import('./branch-services.js').Origin;
-export type ScheduleJobTarget = import('./branch-services.js').Target;
+export type ScheduleJobOrigin = ScheduleJobView['created_by'];
+export type ScheduleJobTarget = NonNullable<ScheduleJobView['target']>;
 export type ScheduleJobDisabledReason = import('./branch-services.js').DisabledReason;
 export type ScheduleJobView = import('./branch-services.js').JobView;
 export type ScheduleDeliveryState = import('./branch-services.js').DeliveryState;
 export type ScheduleSessionOrigin = 'launch' | 'reuse';
 export type ScheduleReportTo = import('./branch-services.js').ReportTo;
-export type ScheduleDelivery = import('./branch-services.js').Delivery;
+export type ScheduleDelivery = ScheduleJobHistoryReply['runs'][number];
 export type ScheduleJobListItem = import('./branch-services.js').JobListItem;
 export type ScheduleJobListReply = import('./branch-services.js').JobListReply;
 export type ScheduleJobReply = import('./branch-services.js').JobReply;
@@ -345,12 +345,7 @@ export interface ToolDefinition {
     postExecutePaths?: 'path' | 'affectedPaths';
   };
 }
-export interface ToolCall extends SessionRef {
-  turnId: string;
-  callId: string;
-  arguments: JsonObject;
-  config: SessionConfig;
-}
+export type ToolCall = import('./branch-services.js').ForeignToolCall;
 export type ToolContent = string | ContentBlock[];
 export interface BlobRef {
   blobId: string;
@@ -400,7 +395,7 @@ export interface ToolResult {
   effects?: ToolEffect[];
 }
 /** How a registered tool runs a call; `cancelled` settles when the call is cancelled. */
-export type ToolExecute = (call: import('./branch-services.js').ForeignToolCall, cancelled: Promise<void>) => ToolResult | Promise<ToolResult>;
+export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => ToolResult | Promise<ToolResult>;
 
 export type MethodCall = import('./branch-services.js').ForeignMethodCall;
 export interface SessionMethodCall extends Omit<MethodCall, 'params'> {
@@ -427,7 +422,7 @@ export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings
 export type CallChannelErrorCode = import('./branch-services.js').CallChannelError['code'];
 
 export type AccountTitleReply = import('./branch-services.js').TitleReply;
-export type AccountCredential = import('./branch-services.js').CredentialReply2;
+export type AccountCredential = Awaited<ReturnType<import('./branch-services.js').DimAccount['credential']>>;
 
 export interface WorktreeDirectory { repository: string; root: string }
 /** One Session's recorded managed-worktree creation: the Session, the directory's Git common directory and root, and the canonical source workspace the worktree was created from. */

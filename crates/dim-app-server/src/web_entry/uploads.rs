@@ -59,6 +59,7 @@ async fn receive(
     image: bool,
     multipart: &mut Multipart,
 ) -> Result<serde_json::Value, RpcError> {
+    let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
     let index = site
         .ctx
         .get::<crate::agents::AgentIndex>()
@@ -112,7 +113,6 @@ async fn receive(
     {
         return Err(RpcError::invalid("Only one file is accepted"));
     }
-    let loader = site.hub.with_rpc(|rpc| rpc.loader.clone())?;
     let cancel = site.stopping.child_token();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let accepted = crate::methods::session_call(
