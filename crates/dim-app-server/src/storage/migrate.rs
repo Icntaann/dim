@@ -84,6 +84,14 @@ pub struct MigratedStore {
     pub backup: Option<PathBuf>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub enum OfflineMigration {
+    #[default]
+    Allow,
+    RequireConfirmation,
+    ConfirmedFrom(u32),
+}
+
 const TRANSFORMED_TABLES: &[&str] = &[
     "agent_store_format",
     "timeline_events",
@@ -622,7 +630,7 @@ pub fn migrate_store_prepare_with_fault(
             )));
         }
     };
-    prepare_store(&path, fault)
+    prepare_store(&path, OfflineMigration::Allow, fault)
 }
 
 fn migrate_store_locked(
@@ -670,12 +678,16 @@ fn free_bytes_at(_path: &Path) -> Option<u64> {
     None
 }
 
+fn required_migration_bytes(from: u32, before_bytes: u64) -> u64 {
+    let staged_copies = if from < LEGACY_V61_FORMAT { 2 } else { 1 };
+    before_bytes.saturating_mul(staged_copies + 1)
+}
+
 fn require_migration_space(path: &Path, from: u32, before_bytes: u64) -> Result<()> {
     let Some(free) = free_bytes_at(path) else {
         return Ok(());
     };
-    let staged_copies = if from < LEGACY_V61_FORMAT { 2 } else { 1 };
-    let needed = before_bytes.saturating_mul(staged_copies + 1);
+    let needed = required_migration_bytes(from, before_bytes);
     if free >= needed {
         return Ok(());
     }
@@ -731,7 +743,11 @@ fn format_needing_offline_migration(path: &Path) -> Result<Option<u32>> {
     Ok(Some(version))
 }
 
-pub(super) fn prepare_store(path: &Path, fault: Option<fn(&str) -> Result<()>>) -> Result<()> {
+pub(super) fn prepare_store(
+    path: &Path,
+    offline_migration: OfflineMigration,
+    fault: Option<fn(&str) -> Result<()>>,
+) -> Result<()> {
     let pending = has_pending_cutover(path);
     let from = if pending {
         None
@@ -740,6 +756,21 @@ pub(super) fn prepare_store(path: &Path, fault: Option<fn(&str) -> Result<()>>) 
     };
     if !pending && from.is_none() {
         return Ok(());
+    }
+    if let Some(from) = from
+        && !matches!(offline_migration, OfflineMigration::Allow)
+        && !matches!(offline_migration, OfflineMigration::ConfirmedFrom(confirmed) if from == confirmed)
+    {
+        let bytes = store_bytes(path);
+        super::sqlite::write_startup_failure(
+            path,
+            super::sqlite::StartupFailure::MigrationRequired {
+                from,
+                bytes,
+                free_bytes_needed: required_migration_bytes(from, bytes),
+            },
+        );
+        return Err(error("offline migration requires confirmation"));
     }
     match migrate_store_inner(path, None, fault) {
         Ok(_) => Ok(()),
