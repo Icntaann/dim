@@ -19625,7 +19625,7 @@ mod tests {
     }
     const READS: usize = 3;
     const OUTPUT_TOKENS: u64 = 200;
-    const VIEW_WINDOW: u64 = 32_000;
+    const VIEW_WINDOW: u64 = 33_000;
     fn reads_until_the_window_overflows(text: &str) -> Option<Value> {
         if text.contains("You check statements") {
             return (text.len() > VIEW_WINDOW as usize * 4)
@@ -20454,11 +20454,11 @@ mod tests {
                 config: None,
                 metadata: None,
             };
-            let request = judge_request(
-                &judge,
-                &[Message::text(Role::User, text)],
-                &ModelConfig::default(),
-            );
+            let config = ModelConfig {
+                temperature: Some(0.),
+                ..ModelConfig::default()
+            };
+            let request = judge_request(&judge, &[Message::text(Role::User, text)], &config);
             window_facts(VIEW_WINDOW, 200., &request).count_tokens(&request)
         };
         for arm in ["current", "candidate"] {
@@ -20469,9 +20469,16 @@ mod tests {
                 estimate(&export) > VIEW_WINDOW as f64,
                 "{arm}: the raw export is longer than the judge's window"
             );
+            let judge_text = format!(
+                "<statements>\n- id: ran, statement: the run has a transcript\n</statements>\n\n\
+                 <timeline>\n{view}\n</timeline>"
+            );
+            let judge_estimate = estimate(&judge_text);
             assert!(
-                estimate(&view) < (VIEW_WINDOW - OUTPUT_TOKENS) as f64,
-                "{arm}: the view fits the judge's window"
+                judge_estimate < (VIEW_WINDOW - OUTPUT_TOKENS) as f64,
+                "{arm}: the complete judge request fits its window: estimate={judge_estimate}, \
+                 budget={}",
+                VIEW_WINDOW - OUTPUT_TOKENS
             );
             let requests = assert_view_rebuilds(&directory, arm);
             assert!(

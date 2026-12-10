@@ -3090,7 +3090,8 @@ async fn execute_declares_a_required_title_that_allows_whitespace_and_newlines()
         .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
         .unwrap();
     let schema = registry
-        .definitions()
+        .declarations()
+        .tools
         .into_iter()
         .find(|tool| tool.name == "execute")
         .map(|tool| serde_json::to_value(&tool.input_schema).unwrap())
