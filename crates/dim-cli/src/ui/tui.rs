@@ -18348,8 +18348,8 @@ mod tests {
         show(&mut drawn, vec![std::sync::Arc::new(row)]);
         assert!(
             sent.borrow().is_empty(),
-            "collapsed restored groups do not fetch origins: {:?}",
-            sent.borrow()
+            "collapsed restored groups do not fetch origins: {} commands",
+            sent.borrow().len()
         );
         let _ = drawn
             .app
@@ -18361,8 +18361,8 @@ mod tests {
             matches!(sent.borrow().as_slice(), [Command::ToolOrigin {
                 request_id, call_id, ..
             }] if request_id == "request-1" && call_id == "call-1"),
-            "Ctrl+O fetches origins for restored groups: {:?}",
-            sent.borrow()
+            "Ctrl+O fetches origins for restored groups: {} commands",
+            sent.borrow().len()
         );
     }
 
