@@ -21,7 +21,7 @@ struct Home(PathBuf);
 impl Home {
     fn new() -> Self {
         use std::os::unix::fs::PermissionsExt;
-        let directory = PathBuf::from("/tmp").join(format!("dim-mode-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("dim-mode-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(directory.join("work")).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(directory.canonicalize().unwrap())
@@ -739,4 +739,72 @@ async fn a_top_level_call_outside_the_mode_is_refused() {
         calls >= 2,
         "the model is asked again in the same turn: {events:?}"
     );
+}
+
+/// Switching a live Session from `codemode` back to `normal` declares the
+/// classic surface again: the next turn is built from the mode now in force,
+/// not from the one the Session was created with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn switching_a_live_session_to_normal_declares_the_normal_surface_again() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": home.work(), "toolMode": "codemode", "tools": ["branch", "echo", "wait", "codemode", "skill"]}),
+        )
+        .await;
+    let session = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    submit_and_settle(&mut client, &session).await;
+    let names = declared_tools(&server, &session).await;
+    assert_eq!(names, ["codemode"], "codemode declares only its entry: {names:?}");
+
+    let updated = client.update(&session, "normal").await;
+    assert_eq!(updated["result"]["effective"], "normal", "{updated}");
+
+    submit_and_settle(&mut client, &session).await;
+    let names = declared_tools(&server, &session).await;
+    assert!(
+        names.iter().any(|name| name == "echo"),
+        "normal declares the classic tools again: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "codemode"),
+        "normal hides the entry tool: {names:?}"
+    );
+}
+
+async fn submit_and_settle(client: &mut Client, session: &str) {
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "hello"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+}
+
+async fn declared_tools(server: &RunningServer, session: &str) -> Vec<String> {
+    let mut names = last_request(&live_session(server, session))
+        .await
+        .tools
+        .as_ref()
+        .expect("a request declares tools")
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
 }

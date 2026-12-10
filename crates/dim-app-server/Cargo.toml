@@ -30,6 +30,10 @@ path = "tests/routed_call_flow.rs"
 name = "fork_delete_dedup_flow"
 path = "tests/fork_delete_dedup_flow.rs"
 
+[[test]]
+name = "session_tool_mode_flow"
+path = "tests/session_tool_mode_flow.rs"
+
 [dependencies]
 dim-codemode.workspace = true
 dim-agent-runtime.workspace = true
