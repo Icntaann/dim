@@ -2675,7 +2675,7 @@ const scenarios = [
 
       terminal.send('run both');
       terminal.key('Enter');
-      await terminal.waitFor('Ran 2 commands (First command · Second command)', {history: true});
+      await terminal.waitFor('Ran 2 commands', {history: true});
       assert(
         !terminal.capture({history: true}).includes('echo first-command'),
         'the collapsed batch hides its commands',

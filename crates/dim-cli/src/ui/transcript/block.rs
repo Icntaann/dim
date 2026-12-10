@@ -550,10 +550,7 @@ mod tests {
         }));
         let collapsed = drawn(&rows, Detail::Collapsed, 100);
         assert_eq!(collapsed, ["✓ Ran 1 command, read 1 file · cargo"]);
-        assert_eq!(
-            drawn(&titled, Detail::Collapsed, 100),
-            ["✓ Ran 1 command (Check the CLI), read 1 file"]
-        );
+        assert_eq!(drawn(&titled, Detail::Collapsed, 100), collapsed);
         for detail in [Detail::Summary, Detail::Expanded] {
             assert_eq!(drawn(&titled, detail, 100)[0], drawn(&rows, detail, 100)[0]);
         }
@@ -607,79 +604,9 @@ mod tests {
         ];
         assert_eq!(
             drawn(&rows, Detail::Collapsed, 80),
-            ["✓ Ran 2 commands (Run the tests · Build the app)"]
-        );
-        assert_eq!(drawn(&rows, Detail::Summary, 80)[0], "✓ Ran 2 commands");
-        assert_eq!(
-            drawn_fullscreen(&rows, Detail::Collapsed, 80),
-            ["▸ ✓ Ran 2 commands (Run the tests · Build the app)"]
-        );
-    }
-
-    #[test]
-    fn a_partly_titled_command_group_names_programs_only_for_the_untitled_slots() {
-        let rows = [
-            call(
-                "exec",
-                json!({"command": "npm test", "title": "Run the tests"}),
-                Some("ok"),
-            ),
-            call("bash", json!({"command": "cargo build"}), Some("ok")),
-        ];
-        assert_eq!(
-            drawn(&rows, Detail::Collapsed, 100),
-            ["✓ Ran 2 commands (Run the tests · cargo)"]
-        );
-        let mut failed = rows.clone();
-        failed[1].result_is_error = true;
-        failed[1].exit_code = Some(101);
-        assert_eq!(
-            drawn(&failed, Detail::Collapsed, 100),
-            ["✓ Ran 2 commands (Run the tests · cargo) · 1 failed"]
-        );
-        assert_eq!(drawn(&rows, Detail::Summary, 100)[0], "✓ Ran 2 commands");
-        assert_eq!(drawn(&rows, Detail::Expanded, 100)[0], "✓ Ran 2 commands");
-        assert_eq!(
-            drawn(&failed, Detail::Summary, 100)[0],
-            "✓ Ran 2 commands · 1 failed"
-        );
-
-        let untitled = [
-            call("exec", json!({"command": "npm test"}), Some("ok")),
-            call("bash", json!({"command": "npm run build"}), Some("ok")),
-        ];
-        assert_eq!(
-            drawn(&untitled, Detail::Collapsed, 100),
             ["✓ Ran 2 commands · npm ×2"]
         );
-    }
-
-    #[test]
-    fn a_mixed_batch_puts_each_command_title_in_the_single_header() {
-        let rows = [
-            call(
-                "exec",
-                json!({"command": "cargo check", "title": "Check the CLI"}),
-                Some("ok"),
-            ),
-            call("exec", json!({"command": "npm test"}), Some("ok")),
-            call("read", json!({"path": "Cargo.toml"}), Some("manifest")),
-        ];
-        let header = "✓ Ran 2 commands (Check the CLI · npm), read 1 file";
-        assert_eq!(drawn(&rows, Detail::Collapsed, 140), [header]);
-        for detail in [Detail::Summary, Detail::Expanded] {
-            assert_eq!(
-                drawn(&rows, detail, 140)[0],
-                "✓ Ran 2 commands, read 1 file"
-            );
-        }
-
-        let mut untitled = rows.clone();
-        untitled[0].tool_input = Some(json!({ "command": "cargo check" }));
-        assert_eq!(
-            drawn(&untitled, Detail::Collapsed, 140),
-            ["✓ Ran 2 commands, read 1 file · cargo, npm"]
-        );
+        assert_eq!(drawn(&rows, Detail::Summary, 80)[0], "✓ Ran 2 commands");
     }
 
     #[test]
