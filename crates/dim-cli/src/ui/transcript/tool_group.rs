@@ -1015,9 +1015,8 @@ fn explore_command(
     if command.contains(['|', '&', ';', '<', '>', '`', '$', '(', ')', '{', '}', '\n']) {
         return None;
     }
-    let mut words = command.split_whitespace();
-    let program = words.next().unwrap_or("");
-    let args: Vec<&str> = words.filter(|word| !word.starts_with('-')).collect();
+    let program = command.split_whitespace().next().unwrap_or("");
+    let args = command_args(command);
     match program {
         "ls" | "tree" | "find" | "fd" => {
             let listed = output_lines(result);
@@ -1046,6 +1045,29 @@ fn explore_command(
         )),
         _ => None,
     }
+}
+
+fn command_args(command: &str) -> Vec<&str> {
+    let mut words = command.split_whitespace();
+    let program = words.next().unwrap_or("");
+    let value_flags: &[&str] = match program {
+        "head" | "tail" => &["-n", "-c", "--lines", "--bytes"],
+        _ => &[],
+    };
+    let mut args = Vec::new();
+    let mut skip_value = false;
+    for word in words {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if word.starts_with('-') {
+            skip_value = value_flags.contains(&word);
+            continue;
+        }
+        args.push(word);
+    }
+    args
 }
 
 fn header_spans(items: &[&Item<'_>], sections: &[Section]) -> Vec<Span> {
@@ -1191,7 +1213,7 @@ fn explore_file_paths(members: &[&Item<'_>]) -> Vec<String> {
                 paths.push(path.to_owned());
             }
         } else if matches!(call.name.as_str(), "exec" | "execute" | "bash") {
-            for arg in command_file_args(call.string("command").unwrap_or("")) {
+            for arg in command_args(call.string("command").unwrap_or("")) {
                 if !paths.iter().any(|seen| seen.as_str() == arg) {
                     paths.push(arg.to_owned());
                 }
@@ -1210,16 +1232,10 @@ fn explore_file_count(members: &[&Item<'_>]) -> usize {
             let call = item.call();
             call.path().is_empty()
                 && (!matches!(call.name.as_str(), "exec" | "execute" | "bash")
-                    || command_file_args(call.string("command").unwrap_or("")).is_empty())
+                    || command_args(call.string("command").unwrap_or("")).is_empty())
         })
         .count();
     named + unnamed
-}
-
-fn command_file_args(command: &str) -> Vec<&str> {
-    let mut words = command.split_whitespace();
-    words.next();
-    words.filter(|word| !word.starts_with('-')).collect()
 }
 
 fn explore_file_names(members: &[&Item<'_>]) -> Vec<String> {
