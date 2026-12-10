@@ -6119,12 +6119,12 @@ fn acp_stdio_keeps_a_diff_for_whitespace_only_writes() {
         .map(|frame| &frame["params"]["update"])
         .filter(|update| update["toolCallId"].is_string())
         .collect();
+    let id = |name: &str| json!(["main", "model", name]).to_string();
     let result = |name: &str| {
         updates
             .iter()
             .find(|update| {
-                update["toolCallId"] == json!(["main", "model", name]).to_string()
-                    && update["status"] == "completed"
+                update["toolCallId"] == json!(id(name)) && update["status"] == "completed"
             })
             .unwrap_or_else(|| panic!("no result for {name}: {updates:?}"))
     };
