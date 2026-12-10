@@ -1516,7 +1516,10 @@ mod tests {
         );
         assert_eq!(
             drawn(&rows, Detail::Summary, 80),
-            ["✓ Explored 1 file (Cargo.toml)", "  ✓ Exec · cat Cargo.toml"]
+            [
+                "✓ Explored 1 file (Cargo.toml)",
+                "  ✓ Exec · cat Cargo.toml"
+            ]
         );
     }
 }
