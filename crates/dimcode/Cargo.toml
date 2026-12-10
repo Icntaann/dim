@@ -17,6 +17,10 @@ name = "cli_flow"
 path = "tests/cli_flow.rs"
 
 [[test]]
+name = "cli_import_flow"
+path = "tests/cli_import_flow.rs"
+
+[[test]]
 name = "cli_tui_flow"
 path = "tests/cli_tui_flow.rs"
 
@@ -62,6 +66,7 @@ dim-agent-runtime.workspace = true
 dim-agent-capabilities.workspace = true
 
 [dev-dependencies]
+rusqlite = "0.41.1"
 tempfile = "3"
 agent-client-protocol-schema = { version = "=1.12.0", default-features = false }
 base64 = "0.22.1"
@@ -84,7 +89,6 @@ rutis.workspace = true
 rutis-bridge.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-rusqlite = "0.41.1"
 vt100 = "0.15"
 
 [lints]
