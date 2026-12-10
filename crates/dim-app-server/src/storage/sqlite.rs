@@ -20,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 
 pub const FORMAT: u32 = 64;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
-pub const FORMAT_BEFORE_MEMBER_NODES_INDEX: u32 = 63;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
