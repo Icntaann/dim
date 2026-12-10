@@ -272,7 +272,7 @@ describe('TimelineBlockGroup', () => {
       block('notice-1', 'notification'),
     ]
     await nextTick()
-    expect(host.querySelector('[data-testid="timeline-block-group-excerpt"]')?.getAttribute('data-activity')).toBe('tool')
+    expect(host.querySelector('[data-testid="timeline-block-group-excerpt"]')?.getAttribute('title')).toBe('Run the tests')
     expect(activityText(host)).toBe('Run the tests')
 
     blocks.value = [

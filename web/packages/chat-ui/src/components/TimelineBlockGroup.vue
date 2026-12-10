@@ -347,7 +347,6 @@ function requiredNotificationText(block: ChatUiTimelineBlockGroupBlock): string 
       class="timeline-group-excerpt"
       :class="{ 'has-source-gate': activeToolSummary === '' && groupExcerptTruncated }"
       :title="activeToolSummary || groupExcerpt"
-      :data-activity="activeToolSummary === '' ? 'thinking' : 'tool'"
       aria-hidden="true"
       data-testid="timeline-block-group-excerpt"
     >
