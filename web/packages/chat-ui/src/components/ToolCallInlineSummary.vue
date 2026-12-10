@@ -2,7 +2,6 @@
 import { computed, type Component } from 'vue'
 import {
   resolveToolCallInlineIconKey,
-  toolCallSummaryText,
   type ChatUiToolCallInlineAgentInfo,
   type ChatUiToolCallInlineIcons,
   type ChatUiToolCallInlineLabels,
@@ -36,10 +35,11 @@ const emit = defineEmits<{
   'agent-chip-click': []
 }>()
 
-const titleText = computed(() => toolCallSummaryText({
-  ...props.trace,
-  parameterText: props.trace.parameterTitle ?? props.trace.parameterText,
-}))
+const titleText = computed(() => {
+  if (props.trace.displayTitle) return props.trace.displayTitle
+  const title = props.trace.parameterTitle ?? props.trace.parameterText
+  return title ? `${props.trace.labelText} ${title}` : props.trace.labelText
+})
 
 // Glob listing (pattern=* or missing) shows a files icon;
 // glob search and grep both show file-search.

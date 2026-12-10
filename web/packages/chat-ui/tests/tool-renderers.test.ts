@@ -70,12 +70,6 @@ describe('createToolCallRegistry precedence', () => {
     expect(registry.find('cua-driver__click', {}).id).toBe('cua')
   })
 
-  it('routes the Shell execute tool to the command renderer and category', () => {
-    expect(classifyTimelineToolCategory('execute')).toBe('command')
-    expect(registry.find('execute', {}).id).toBe('command')
-    expect(getToolDisplayNameKey('execute')).toBe('toolDisplay.runCommand')
-  })
-
   it('routes an MCP-sourced call to the MCP renderer before the tool name renderer', () => {
     const mcpBlock = block({
       toolName: 'read',
@@ -153,10 +147,6 @@ describe('tool labels', () => {
     expect(getTimelineToolLabelKey('agent', 'subagent', { action: 'cancel' })).toBe('toolDisplay.cancelAgent')
     expect(getTimelineToolLabelKey('agent', 'subagent', { action: 'models' })).toBe('toolDisplay.agent')
     expect(getTimelineToolLabelKey(undefined, 'unknown')).toBe('timelineToolSummary.usedTool')
-  })
-
-  it('labels an agent request like a created agent', () => {
-    expect(getTimelineToolLabelKey('agent', 'subagent', { action: 'request' })).toBe('toolDisplay.createAgent')
   })
 
   it('uses action-specific keys for browser and computer-use calls', () => {

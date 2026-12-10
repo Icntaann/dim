@@ -192,10 +192,7 @@ const agentInfo = computed(() => {
   const action = readString(params, ['action'])
 
   // agentName: prefer params, fall back to structuredContent (cancel result carries it)
-  const agentName = readString(params, ['agentName'])
-    ?? readString(structured, ['agentName'])
-    ?? readString(asRecord(params?.profile), ['name'])
-    ?? readString(params, ['agentId'])
+  const agentName = readString(params, ['agentName']) ?? readString(structured, ['agentName'])
   if (!agentName) return null
 
   // external agents carry agentType in params; cancel result may carry it in structuredContent
@@ -237,7 +234,7 @@ const agentChildSessionId = computed(() => {
 // --- agent panel ---
 interface AgentListItem { taskId: string; agentName: string; taskTitle: string; status: string; providerId?: string; modelId?: string; externalAgentType?: string }
 interface AgentPanelData {
-  action: 'create' | 'request' | 'list' | 'cancel' | 'query_provider_model' | 'query_external_model' | ''
+  action: 'create' | 'list' | 'cancel' | 'query_provider_model' | 'query_external_model' | ''
   prompt?: string
   agents?: AgentListItem[]
   models?: Array<{ providerId: string; modelId: string; semanticText?: string }>
@@ -251,7 +248,7 @@ const agentPanel = computed<AgentPanelData | null>(() => {
   const structured = asRecord(result?.structuredContent)
   const action = readString(params, ['action']) ?? ''
 
-  if (action === 'create' || action === 'request') {
+  if (action === 'create') {
     const prompt = readString(params, ['prompt'])
     return { action, prompt: prompt ?? undefined }
   }
@@ -657,7 +654,7 @@ const hasDetails = computed(() => {
   if (isAgent.value) {
     const panel = agentPanel.value
     if (panel) {
-      if (panel.action === 'create' || panel.action === 'request') return (panel.prompt?.length ?? 0) > 0
+      if (panel.action === 'create') return (panel.prompt?.length ?? 0) > 0
       if (panel.action === 'list') return (panel.agents?.length ?? 0) > 0
       if (panel.action === 'query_provider_model') return (panel.models?.length ?? 0) > 0
       if (panel.action === 'query_external_model') return (panel.externalModels?.models.length ?? 0) > 0 || !!panel.externalModels?.defaultModel
@@ -1222,8 +1219,8 @@ function buildFilePanel(block: ChatUiTimelineToolCallBlock): {
             class="mt-1 max-h-[240px] overflow-auto rounded-md border border-border bg-card"
             data-testid="timeline-tool-agent-panel"
           >
-            <!-- create/request: prompt only -->
-            <template v-if="(agentPanel.action === 'create' || agentPanel.action === 'request') && agentPanel.prompt">
+            <!-- create: prompt only -->
+            <template v-if="agentPanel.action === 'create' && agentPanel.prompt">
               <pre class="px-3 py-2 font-mono text-xs leading-5 text-foreground/80 whitespace-pre-wrap break-words">{{ agentPanel.prompt }}</pre>
             </template>
             <!-- list: agent rows -->

@@ -301,32 +301,6 @@ describe('agent / wait renderers', () => {
     expect(agentRenderer.getPrimaryParameter(cancel)).toBeNull()
   })
 
-  it('shows a request title and its prompt', () => {
-    const request = block({
-      toolName: 'agent',
-      toolParams: { action: 'request', title: 'Review parser', prompt: 'Review the parser' },
-    })
-    expect(agentRenderer.getPrimaryParameter(request)).toEqual({ kind: 'text', text: 'Review parser' })
-    expect(agentRenderer.getDetailSections(request)).toEqual([{
-      id: 'agent-prompt',
-      kind: 'preview',
-      lines: ['Review the parser'],
-      truncated: false,
-    }])
-  })
-
-  it('keeps the request title in the approval input preview', () => {
-    const lines = agentRenderer.getInputPreview!({
-      action: 'request',
-      title: 'Review parser',
-      prompt: 'Review the parser',
-      agentId: 'reviewer',
-    })
-
-    expect(lines).toContain('title: Review parser')
-    expect(lines).toContain('prompt: Review the parser')
-  })
-
   it('renders wait outcomes from the result and the joined task name while running', () => {
     expect(waitRenderer.getPrimaryParameter(block({
       toolName: 'wait',

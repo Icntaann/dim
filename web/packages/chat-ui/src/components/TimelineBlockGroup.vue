@@ -24,7 +24,6 @@ const props = withDefaults(defineProps<{
   notificationTextByBlockId: Readonly<Record<string, string>>
   subagentTargetByNotificationBlockId: Readonly<Record<string, ChatUiTimelineSubagentTarget>>
   toolCategoryByBlockId: Readonly<Record<string, ChatUiTimelineToolSummaryCategory>>
-  toolSummaryByBlockId?: Readonly<Record<string, string>>
   elapsedNowMs?: number
   sessionId: string | null
   mcpAppInlineAnchorsEnabled: boolean
@@ -50,7 +49,6 @@ const props = withDefaults(defineProps<{
 }>(), {
   elapsedNowMs: undefined,
   loadExecOutput: undefined,
-  toolSummaryByBlockId: () => ({}),
 })
 
 const emit = defineEmits<{
@@ -92,21 +90,6 @@ const activeThinkingBlock = computed(() => {
   }
   return undefined
 })
-const activeToolBlock = computed(() => {
-  if (!isRunning.value) return undefined
-  for (let index = props.blocks.length - 1; index >= 0; index -= 1) {
-    const block = props.blocks[index]!
-    if (block.kind === 'notification') continue
-    if (block.kind === 'tool' && block.status !== 'running') continue
-    return block.kind === 'tool' && block.status === 'running' ? block : undefined
-  }
-  return undefined
-})
-const activeToolSummary = computed(() =>
-  activeToolBlock.value === undefined
-    ? ''
-    : props.toolSummaryByBlockId?.[activeToolBlock.value.id] ?? '',
-)
 const {
   text: groupExcerpt,
   truncated: groupExcerptTruncated,
@@ -118,8 +101,7 @@ const {
 // Consecutive thinking parts keep `active` true; flush so the previous part's
 // tail cannot stay on screen until the next throttle window.
 watch(() => activeThinkingBlock.value?.id, () => flushGroupExcerpt())
-const showGroupActivity = computed(() =>
-  !props.expanded && (activeToolSummary.value !== '' || groupExcerpt.value !== ''))
+const showGroupExcerpt = computed(() => !props.expanded && groupExcerpt.value !== '')
 
 const toolBlocks = computed(() =>
   props.blocks.filter(block => block.kind === 'tool'),
@@ -343,15 +325,15 @@ function requiredNotificationText(block: ChatUiTimelineBlockGroupBlock): string 
     </component>
 
     <div
-      v-if="showGroupActivity"
+      v-if="showGroupExcerpt"
       class="timeline-group-excerpt"
-      :class="{ 'has-source-gate': activeToolSummary === '' && groupExcerptTruncated }"
-      :title="activeToolSummary || groupExcerpt"
+      :class="{ 'has-source-gate': groupExcerptTruncated }"
+      :title="groupExcerpt"
       aria-hidden="true"
       data-testid="timeline-block-group-excerpt"
     >
       <span class="timeline-group-excerpt-text" data-testid="timeline-block-group-excerpt-text">
-        <bdi dir="ltr">{{ activeToolSummary || groupExcerpt }}</bdi>
+        <bdi dir="ltr">{{ groupExcerpt }}</bdi>
       </span>
     </div>
 
