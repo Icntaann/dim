@@ -426,7 +426,7 @@ pub(crate) fn presentation(
         }
         "skill" => (
             argument(input, "skill_name")
-                .map(|skill| format!("Skill: {skill}"))
+                .map(|skill| one_line(&format!("Skill: {skill}")))
                 .unwrap_or_else(|| "Skill".to_owned()),
             acp::ToolKind::Other,
             Vec::new(),
@@ -492,10 +492,12 @@ pub(crate) fn presentation(
             Vec::new(),
         ),
         "recall" => (
-            argument(input, "about")
-                .map(|about| format!("Recall {about}"))
-                .or_else(|| argument(input, "open").map(|open| format!("Open {open}")))
-                .unwrap_or_else(|| "Recall conversation".to_owned()),
+            one_line(
+                &argument(input, "about")
+                    .map(|about| format!("Recall {about}"))
+                    .or_else(|| argument(input, "open").map(|open| format!("Open {open}")))
+                    .unwrap_or_else(|| "Recall conversation".to_owned()),
+            ),
             acp::ToolKind::Other,
             Vec::new(),
         ),

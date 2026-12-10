@@ -6167,12 +6167,14 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
         let calls = [
             ("agent", "agent", json!({"action":"request","title":"Review parser","prompt":"Review the parser","agentId":"reviewer"}), Value::Null),
             ("skill", "skill", json!({"skill_name":"test-audit"}), Value::Null),
+            ("skill-multiline", "skill", json!({"skill_name":"test-audit\nreview"}), Value::Null),
             ("codemode", "codemode", json!({"title":"Check the CLI","code":"return 1"}), Value::Null),
             ("wait", "wait", json!({"taskId":"task-1"}), Value::Null),
             ("exec_stop", "exec_stop", json!({"taskId":"task-2"}), Value::Null),
             ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}}), Value::Null),
             ("goal_update", "goal_update", json!({"status":"completed","summary":"done"}), Value::Null),
             ("recall", "recall", json!({"about":"parser"}), Value::Null),
+            ("recall-multiline", "recall", json!({"about":"parser\ntypes"}), Value::Null),
             ("mcp_ops_disk_usage_h0123456789ab", "mcp_ops_disk_usage_h0123456789ab", json!({}), json!({"serverId":"ops","toolName":"disk_usage"})),
             ("mcp_docs_lookup_item_hfedcba987654", "mcp_docs_lookup_item_hfedcba987654", json!({}), json!({"serverId":"docs","toolName":"lookup/item"})),
             ("mcp_offline_tool_habcdef123456", "mcp_offline_tool_habcdef123456", json!({}), Value::Null),
@@ -6227,6 +6229,11 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
     };
     assert_eq!(announced("agent")["title"], "Review parser · reviewer");
     assert_eq!(announced("skill")["title"], "Skill: test-audit");
+    assert_eq!(
+        announced("skill-multiline")["title"],
+        "Skill: test-audit review",
+        "a skill name with a newline stays on one line"
+    );
     assert_eq!(announced("codemode")["title"], "Check the CLI");
     assert_eq!(announced("codemode")["kind"], "execute");
     assert_eq!(announced("wait")["title"], "Wait for task task-1");
@@ -6237,6 +6244,11 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
         "Update goal to completed"
     );
     assert_eq!(announced("recall")["title"], "Recall parser");
+    assert_eq!(
+        announced("recall-multiline")["title"],
+        "Recall parser types",
+        "a recall topic with a newline stays on one line"
+    );
     assert_eq!(
         announced("mcp_ops_disk_usage_h0123456789ab")["title"],
         "ops/disk_usage"
