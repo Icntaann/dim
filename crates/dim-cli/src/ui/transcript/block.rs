@@ -534,6 +534,19 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_execute_title_leads_its_group() {
+        let rows = [call(
+            "execute",
+            json!({"command": "npm test", "title": "Run the tests"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Run the tests · npm"]
+        );
+    }
+
+    #[test]
     fn a_mixed_batch_keeps_its_header_when_a_command_has_a_title() {
         let rows = [
             call(

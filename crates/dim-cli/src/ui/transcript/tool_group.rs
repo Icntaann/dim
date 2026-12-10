@@ -957,7 +957,7 @@ fn classify(call: Call<'_>) -> Item<'_> {
             let detail = call.string("skill_name").unwrap_or("").to_owned();
             explore(call, ExploreKind::Skill, "Read skill", detail)
         }
-        "exec" | "bash" => {
+        "exec" | "execute" | "bash" => {
             let command = call.string("command").unwrap_or("").to_owned();
             let output = call.exit_code.filter(|code| *code != 0).and_then(|code| {
                 let note = format!("Command exited with code {code}.");
@@ -1190,7 +1190,7 @@ fn explore_file_paths(members: &[&Item<'_>]) -> Vec<String> {
             if !paths.iter().any(|seen| seen.as_str() == path) {
                 paths.push(path.to_owned());
             }
-        } else if matches!(call.name.as_str(), "exec" | "bash") {
+        } else if matches!(call.name.as_str(), "exec" | "execute" | "bash") {
             for arg in command_file_args(call.string("command").unwrap_or("")) {
                 if !paths.iter().any(|seen| seen.as_str() == arg) {
                     paths.push(arg.to_owned());
@@ -1209,7 +1209,7 @@ fn explore_file_count(members: &[&Item<'_>]) -> usize {
         .filter(|item| {
             let call = item.call();
             call.path().is_empty()
-                && (!matches!(call.name.as_str(), "exec" | "bash")
+                && (!matches!(call.name.as_str(), "exec" | "execute" | "bash")
                     || command_file_args(call.string("command").unwrap_or("")).is_empty())
         })
         .count();
