@@ -801,7 +801,10 @@ impl PermissionPrompt {
                 lines.push(format!("# {title}"));
                 let reason = self.reason.trim();
                 if !reason.is_empty() && reason != title.as_str() {
-                    lines.push(format!("# {}", crate::sanitize::safe(&collapse(reason)).trim()));
+                    lines.push(format!(
+                        "# {}",
+                        crate::sanitize::safe(&collapse(reason)).trim()
+                    ));
                 }
             }
             None if self.reason.trim().is_empty() => {

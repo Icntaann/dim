@@ -18351,10 +18351,12 @@ mod tests {
             "collapsed restored groups do not fetch origins: {:?}",
             sent.borrow()
         );
-        let _ = drawn.app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-            KeyCode::Char('o'),
-            Modifiers::CTRL,
-        )));
+        let _ = drawn
+            .app
+            .handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('o'),
+                Modifiers::CTRL,
+            )));
         assert!(
             matches!(sent.borrow().as_slice(), [Command::ToolOrigin {
                 request_id, call_id, ..
@@ -18527,7 +18529,10 @@ mod tests {
             other.clone(),
             std::collections::HashMap::from([("group:other".to_owned(), true)]),
         );
-        show(&mut drawn, vec![std::sync::Arc::new((*message(false)).clone())]);
+        show(
+            &mut drawn,
+            vec![std::sync::Arc::new((*message(false)).clone())],
+        );
         ctrl_o(&mut drawn.app);
         drawn.draw();
         assert_eq!(drawn.app.expand_all, Some(Detail::Expanded));
@@ -18544,8 +18549,7 @@ mod tests {
 
         drawn.app.switch_session("s2".into(), SwitchKind::Resumed);
         assert_eq!(
-            drawn.app.expand_all,
-            None,
+            drawn.app.expand_all, None,
             "expand-all does not survive a session switch"
         );
         assert!(
