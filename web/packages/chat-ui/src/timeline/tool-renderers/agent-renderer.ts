@@ -3,6 +3,7 @@ import type { ChatUiToolRenderBlock } from './types'
 import { classifyTimelineToolCategory, getTimelineToolLabelKey } from '../tool-summary'
 import {
   readArray,
+  readString,
   readStructuredRecord,
   readParamsRecord,
   readablePairLines,
@@ -20,7 +21,7 @@ interface AgentParams {
   action?: string
   prompt?: string
   title?: string
-  taskTitle?: string
+  /** The Agent's own name, from the profile a request starts it with. */
   agentName?: string
   providerId?: string
   modelId?: string
@@ -30,12 +31,12 @@ interface AgentParams {
 
 const readAgentParams = (block: ChatUiToolRenderBlock): AgentParams => {
   const params = readParamsRecord(block) ?? {}
+  const profile = readStructuredRecord(params.profile) ?? {}
   return {
     action: typeof params.action === 'string' ? params.action.trim().toLowerCase() : '',
     prompt: typeof params.prompt === 'string' ? params.prompt : undefined,
-    title: typeof params.title === 'string' ? params.title : undefined,
-    taskTitle: typeof params.taskTitle === 'string' ? params.taskTitle : undefined,
-    agentName: typeof params.agentName === 'string' ? params.agentName : undefined,
+    title: readString(params, ['title']) ?? undefined,
+    agentName: readString(profile, ['name']) ?? undefined,
     providerId: typeof params.providerId === 'string' ? params.providerId : undefined,
     modelId: typeof params.modelId === 'string' ? params.modelId : undefined,
     taskId: typeof params.taskId === 'string' ? params.taskId : undefined,
@@ -54,17 +55,14 @@ export const agentRenderer: ToolCallRenderer = {
     return getTimelineToolLabelKey(toolName, classifyTimelineToolCategory(toolName), params ?? undefined)
   },
 
+  getLabelText(block) {
+    return readAgentParams(block).agentName ?? null
+  },
+
   getPrimaryParameter(block): TimelineToolInlineParameter | null {
     const agentParams = readAgentParams(block)
-
-    if (agentParams.action === 'create' || agentParams.action === 'request') {
-      // chip shows agentName; primary parameter is only the task title
-      return textParam(agentParams.title ?? agentParams.taskTitle)
-    }
-    if (agentParams.action === 'cancel') {
-      return textParam(agentParams.agentName)
-    }
-    // 'list' and 'query_provider_model' have no parameter
+    // The Agent name is the label; the row then reads "<name> <task title>".
+    if (agentParams.action === 'request') return textParam(agentParams.title)
     return null
   },
 
@@ -73,7 +71,7 @@ export const agentRenderer: ToolCallRenderer = {
     const result = readStructuredRecord(block.toolResult)
     const sections: TimelineToolDetailSection[] = []
 
-    if (agentParams.action === 'create' || agentParams.action === 'request') {
+    if (agentParams.action === 'request') {
       // Show prompt text
       const prompt = agentParams.prompt
       if (prompt) {
@@ -115,7 +113,7 @@ export const agentRenderer: ToolCallRenderer = {
   getInputPreview(params): string[] {
     return readablePairLines(
       params,
-      ['agentName', 'title', 'taskTitle', 'modelId', 'prompt', 'goal', 'description', 'task', 'reason'],
+      ['title', 'modelId', 'prompt', 'goal', 'description', 'task', 'reason'],
       INPUT_PREVIEW_LINE_MAX,
     )
   },
