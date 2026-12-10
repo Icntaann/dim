@@ -204,6 +204,31 @@ impl Migration {
         self.stopping.cancel();
     }
 
+    /// Writes already-canonical transcripts through the same lease and receipt store `run` uses.
+    ///
+    /// The reader owns the format; this owns the write. Nothing here publishes: the target store is
+    /// opened under the offline lease, exactly as the legacy import opens it.
+    pub async fn import_transcripts(
+        self: &Arc<Self>,
+        transcripts: Vec<dim_import::ImportedSession>,
+    ) -> Result<Vec<(String, Outcome)>> {
+        let _admitted = self.admission.lock().unwrap();
+        let target = engine::open_target(self).await?;
+        let mut results = Vec::with_capacity(transcripts.len());
+        for transcript in transcripts {
+            let digest = crate::source::fingerprint(&transcript)?;
+            let source_id = transcript.source_id.clone();
+            match target.session_receipt(&source_id, &digest)? {
+                Some((outcome, _)) => results.push((source_id, outcome)),
+                None => {
+                    target.session_from_transcript(&transcript, &digest)?;
+                    results.push((source_id, Outcome::Imported));
+                }
+            }
+        }
+        Ok(results)
+    }
+
     pub async fn run(
         self: &Arc<Self>,
         source_home: PathBuf,

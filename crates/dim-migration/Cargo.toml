@@ -30,6 +30,7 @@ crossterm = "0.28"
 unicode-width = "0.2"
 
 [dev-dependencies]
+dim-import-openwebui.workspace = true
 dim-agent-runtime = { workspace = true, features = ["testing"] }
 dim-oauth = { path = "../dim-oauth" }
 dim-agent-scheduler = { path = "../dim-agent-scheduler" }

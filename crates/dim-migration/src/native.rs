@@ -1,6 +1,6 @@
 use crate::{
     Error, Outcome, Result,
-    source::{SessionData, fingerprint},
+    source::{RecordedMessage, SessionData, fingerprint},
 };
 use dim_agent_capabilities::file_storage::{
     Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef,
@@ -505,8 +505,21 @@ impl Native {
     }
 
     pub fn session(&self, data: &SessionData, digest: &str, files: &[String]) -> Result<String> {
+        let transcript = legacy_transcript(data, dim_agent_runtime::core::unix_millis())?;
+        self.write_session(data, &transcript, digest, files)
+    }
+
+    /// Writes one Session. The facts come from the caller's own transcript, so a source that is not
+    /// the legacy one keeps its provenance.
+    fn write_session(
+        &self,
+        data: &SessionData,
+        transcript: &dim_import::ImportedSession,
+        digest: &str,
+        files: &[String],
+    ) -> Result<String> {
         let session = uuid::Uuid::new_v4().to_string();
-        let events = history(data)?;
+        let events = facts_for(transcript, dim_agent_runtime::core::unix_millis())?;
         let mut connection = self.db.lock().unwrap();
         let tx = connection.transaction().map_err(failure)?;
         let agent: Option<String> = tx
@@ -641,6 +654,63 @@ impl Native {
         tx.commit().map_err(failure)?;
         Ok(session)
     }
+
+    /// Writes a Session from an already-canonical transcript. The lease, the tables and the receipt
+    /// are the ones the legacy import uses; only where the records come from differs.
+    pub(crate) fn session_from_transcript(
+        &self,
+        transcript: &dim_import::ImportedSession,
+        digest: &str,
+    ) -> Result<String> {
+        let data = session_data(transcript)?;
+        self.write_session(&data, transcript, digest, &[])
+    }
+}
+
+fn session_data(transcript: &dim_import::ImportedSession) -> Result<SessionData> {
+    let mut records = Vec::with_capacity(transcript.records.len());
+    for record in &transcript.records {
+        let at = i64::try_from(record.at).map_err(failure)?;
+        let created_at = jiff::Timestamp::from_millisecond(at)
+            .map_err(failure)?
+            .to_string();
+        records.push(RecordedMessage {
+            id: record.source_id.clone(),
+            created_at: Some(created_at),
+            message: Message {
+                role: match record.role {
+                    dim_import::Role::User => Role::User,
+                    dim_import::Role::Assistant => Role::Assistant,
+                    dim_import::Role::Tool => Role::ToolResult,
+                },
+                content: record
+                    .content
+                    .clone()
+                    .unwrap_or_else(|| MessageContent::Parts(record.parts.clone())),
+                response_output: None,
+            },
+            in_context: record.in_context,
+        });
+    }
+    Ok(SessionData {
+        source_digest: transcript.source_id.clone(),
+        id: transcript.source_id.clone(),
+        cwd: transcript.cwd.clone(),
+        title: transcript.title.clone(),
+        model: None,
+        origin: dim_app_server::protocol::SessionOrigin::Unknown,
+        parent_session_id: None,
+        records,
+        attachments: BTreeMap::new(),
+        context_error: None,
+        settings: json!({}),
+        permission: json!({}),
+        mode: None,
+        tags: json!([]),
+        relations: Vec::new(),
+        blobs: Vec::new(),
+        archive: json!({}),
+    })
 }
 
 fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::ImportedSession> {
@@ -697,9 +767,8 @@ fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::Importe
     })
 }
 
-pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
-    let now = dim_agent_runtime::core::unix_millis();
-    let transcript = legacy_transcript(data, now)?;
+/// The facts a transcript becomes, mapped to the stored rows the writer inserts.
+fn facts_for(transcript: &dim_import::ImportedSession, now: u64) -> Result<Vec<StoredEvent>> {
     let facts = dim_import::facts_at(&transcript, now).map_err(|error| {
         use dim_import::{ImportError, RefusalKind};
         let oversized = || {

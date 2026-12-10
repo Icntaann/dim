@@ -1539,6 +1539,7 @@ dependencies = [
  "dim-app-server",
  "dim-client",
  "dim-import",
+ "dim-import-openwebui",
  "dim-oauth",
  "jiff",
  "reqwest 0.12.28",

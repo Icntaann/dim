@@ -41,6 +41,7 @@ dim-modality-aimux = { path = "crates/dim-modality-aimux" }
 dim-client = { path = "crates/dim-client" }
 dim-migration = { path = "crates/dim-migration" }
 dim-import = { path = "crates/dim-import" }
+dim-import-openwebui = { path = "crates/dim-import-openwebui" }
 dim-acp = { path = "crates/dim-acp" }
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "sync", "macros", "time", "net", "process", "io-util", "signal", "fs"] }
 tokio-util = { version = "0.7.19", features = ["rt"] }

@@ -133,6 +133,11 @@ pub(crate) async fn run(
     owner.ledger.report(&id).await
 }
 
+/// The write target under the offline lease.
+pub(crate) async fn open_target(owner: &Migration) -> Result<Native> {
+    Native::open(owner.ledger.files.clone(), &owner.native_directory).await
+}
+
 async fn execute(owner: &Migration, task: &mut TaskState) -> Result<()> {
     let target = Native::open(owner.ledger.files.clone(), &owner.native_directory).await?;
     let source = Source::open(
