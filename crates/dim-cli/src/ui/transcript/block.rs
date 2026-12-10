@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_command_shows_its_title_on_the_header_and_summary_row() {
+    fn a_single_command_shows_its_title_in_every_detail_mode() {
         let mut rows = [call(
             "exec",
             json!({"command": "cargo check -p dim-cli", "title": "Check the CLI"}),
@@ -486,7 +486,7 @@ mod tests {
         );
         assert_eq!(
             drawn(&rows, Detail::Summary, 80),
-            ["✓ Ran 1 command", "  ✓ Exec · Check the CLI"]
+            ["✓ Check the CLI", "  ✓ Exec · cargo check -p dim-cli"]
         );
         assert_eq!(
             drawn(&rows, Detail::Expanded, 80),
@@ -572,8 +572,8 @@ mod tests {
         );
         assert_eq!(drawn(&titled, Detail::Expanded, 80)[0], "✓ Run the tests");
         assert_eq!(
-            drawn(&titled, Detail::Summary, 80)[1],
-            "  ✓ Exec · Run the tests"
+            drawn(&titled, Detail::Summary, 80),
+            ["✓ Run the tests", "  ✓ Exec · npm test"]
         );
 
         let blank = [call(
@@ -1331,8 +1331,8 @@ mod tests {
         );
         assert_eq!(
             drawn(&rows, Detail::Summary, 80)[0],
-            "✓ Ran code · 1 tool call",
-            "the summary header keeps the phrase"
+            "✓ Read the manifest · 1 tool call",
+            "the title replaces the phrase in every detail mode"
         );
     }
 
@@ -1373,5 +1373,202 @@ mod tests {
         for detail in [Detail::Summary, Detail::Expanded] {
             assert_eq!(drawn(&titled, detail, 80)[0], drawn(&rows, detail, 80)[0]);
         }
+    }
+
+    fn program(title: &str) -> (ViewRow, ViewRow) {
+        let mut program = call(
+            "codemode",
+            json!({"code": "return 1", "title": title}),
+            Some("ok"),
+        );
+        program.call_id = Some("c1".into());
+        program.tool_lookup_done = true;
+        let mut child = call("read", json!({"path": "Cargo.toml"}), Some("manifest"));
+        child.call_id = Some("c2".into());
+        child.parent_call_id = Some("c1".into());
+        (program, child)
+    }
+
+    #[test]
+    fn titles_name_the_rows_of_a_group_with_several_calls() {
+        let (program, child) = program("Read the manifest");
+        let rows = [
+            call(
+                "exec",
+                json!({"command": "cargo check", "title": "Check the CLI"}),
+                Some("ok"),
+            ),
+            program,
+            child,
+        ];
+        let summary = drawn(&rows, Detail::Summary, 100);
+        assert_eq!(
+            summary,
+            [
+                "✓ Ran 1 command, Ran code · 1 tool call",
+                "  ✓ Exec · Check the CLI",
+                "  ✓ Codemode · Read the manifest",
+                "  ✓ Read · Cargo.toml",
+            ]
+        );
+        let expanded = drawn(&rows, Detail::Expanded, 100);
+        assert_eq!(expanded[0], "✓ Ran 1 command, Ran code · 1 tool call");
+        for line in [
+            "  ✓ Check the CLI",
+            "    $ cargo check",
+            "  ✓ Read the manifest",
+        ] {
+            assert!(expanded.iter().any(|row| row == line), "{expanded:?}");
+        }
+    }
+
+    #[test]
+    fn a_fullscreen_program_group_names_itself_once() {
+        let (program, child) = program("Read the manifest");
+        let lines = drawn_fullscreen(&[program, child], Detail::Expanded, 90);
+        assert_eq!(lines[0], "▾ ✓ Read the manifest · 1 tool call");
+        assert!(
+            !lines.iter().any(|line| line.contains("Ran code")),
+            "the program node is the group node, so no phrase row exists: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("Read the manifest"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_program_row_keeps_its_title_beside_another_call() {
+        let (program, _) = program("Read the manifest");
+        let rows = [
+            program,
+            call(
+                "exec",
+                json!({"command": "cargo check", "title": "Check the CLI"}),
+                Some("ok"),
+            ),
+        ];
+        let lines = drawn_fullscreen(&rows, Detail::Expanded, 90);
+        assert_eq!(lines[0], "▾ ✓ Ran code, ran 1 command");
+        for text in ["Read the manifest", "Check the CLI"] {
+            assert!(
+                lines.iter().any(|line| line.contains(text)),
+                "{text} missing: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_titles_each_child_command() {
+        let (program, child) = program("Read the manifest");
+        let mut command = call(
+            "exec",
+            json!({"command": "cargo metadata", "title": "Inspect metadata"}),
+            Some("ok"),
+        );
+        command.call_id = Some("c3".into());
+        command.parent_call_id = Some("c1".into());
+        let rows = [program, child, command];
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 100),
+            [
+                "✓ Read the manifest · 2 tool calls",
+                "  ✓ Read · Cargo.toml",
+                "  ✓ Exec · Inspect metadata",
+            ]
+        );
+        let expanded = drawn(&rows, Detail::Expanded, 100);
+        assert_eq!(expanded[0], "✓ Read the manifest · 2 tool calls");
+        for line in ["  ✓ Inspect metadata", "    $ cargo metadata", "      ok"] {
+            assert!(expanded.iter().any(|row| row == line), "{expanded:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_request_names_its_agent_in_every_detail_mode() {
+        let mut working = call(
+            "agent",
+            json!({
+                "action": "request",
+                "title": "Fix the login bug",
+                "profile": {"name": "Reviewer", "description": "Reviews changes"},
+                "prompt": "Check the diff"
+            }),
+            None,
+        );
+        working.pending = true;
+        let rows = [working];
+
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 100),
+            ["· Working with 1 agent"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 100),
+            ["· Working with 1 agent", "  · Reviewer · Fix the login bug"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Expanded, 100),
+            ["· Working with 1 agent", "  · Reviewer · Fix the login bug"]
+        );
+
+        let mut done = call(
+            "agent",
+            json!({
+                "action": "request",
+                "title": "Fix the login bug",
+                "profile": {"name": "Reviewer", "description": "Reviews changes"},
+                "prompt": "Check the diff"
+            }),
+            Some("looks good"),
+        );
+        done.batch = Some("r2".into());
+        let rows = [done];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 100),
+            ["✓ Worked with 1 agent"]
+        );
+    }
+
+    #[test]
+    fn an_agent_request_to_a_known_agent_keeps_the_phrase_and_shows_its_task_title() {
+        let mut working = call(
+            "agent",
+            json!({
+                "action": "request",
+                "title": "Fix the login bug",
+                "agentId": "reviewer",
+                "sessionId": "member-b",
+                "prompt": "Check the diff"
+            }),
+            None,
+        );
+        working.pending = true;
+        let rows = [working];
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 100),
+            ["· Working with 1 agent", "  · Agent · Fix the login bug"]
+        );
+    }
+
+    #[test]
+    fn a_read_only_command_keeps_its_explore_row_over_its_title() {
+        let rows = [call(
+            "exec",
+            json!({"command": "cat Cargo.toml", "title": "Inspect the manifest"}),
+            Some("[package]"),
+        )];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Explored 1 file · cat"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 80),
+            ["✓ Explored 1 file", "  ✓ Exec · cat Cargo.toml"]
+        );
     }
 }

@@ -192,6 +192,25 @@ async fn a_deployment_without_the_selectable_read_offers_no_models_action() {
     server.join().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_request_title_reads_as_a_few_capitalized_words() {
+    let (server, _requests, _release, mut recorded) =
+        super::session_typescript::start_recording(ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let id = create_session(&mut client).await;
+    submit(&mut client, &id).await;
+    let declared = declaration(&mut recorded).await;
+    let schema = serde_json::to_value(&declared.input_schema).unwrap();
+    assert_eq!(
+        schema["properties"]["title"]["description"],
+        json!(
+            "A 2-5 word noun phrase naming what the task does, such as \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the prompt and the Agent profile name."
+        )
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     let file: dim_agent_aimux::config::ModelConfigFile = serde_json::from_value(json!({
         "defaultModel": {"providerId":"local","modelId":"main"},

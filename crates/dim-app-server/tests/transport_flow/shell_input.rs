@@ -3071,3 +3071,62 @@ async fn finished_exec_pages_cover_tails_ended_lines_and_sparse_rows() {
     assert_eq!(session.sequence("main").unwrap(), main_sequence);
     shell.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_declares_a_required_title_that_allows_whitespace_and_newlines() {
+    let shell = Shell::launch_with(json!({
+        "tools": ["execute"],
+        "toolMode": "shell",
+        "permissionPolicy": {"preset": "full-access"}
+    }))
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    let registry = session
+        .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+        .unwrap();
+    let schema = registry
+        .declarations()
+        .tools
+        .into_iter()
+        .find(|tool| tool.name == "execute")
+        .map(|tool| serde_json::to_value(&tool.input_schema).unwrap())
+        .expect("the shell session declares execute");
+    assert_eq!(schema["required"], json!(["command", "title"]));
+    assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert!(schema["properties"]["title"].get("pattern").is_none());
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let input = |title: Option<Value>| {
+        let mut input = json!({"command": "printf checked"});
+        if let Some(title) = title {
+            input["title"] = title;
+        }
+        input
+    };
+    assert!(
+        !validator.is_valid(&input(None)),
+        "a missing title is invalid"
+    );
+    assert!(
+        !validator.is_valid(&input(Some(json!("")))),
+        "an empty title is invalid"
+    );
+    assert!(
+        !validator.is_valid(&input(Some(json!(7)))),
+        "a non-string title is invalid"
+    );
+    assert!(validator.is_valid(&input(Some(json!("CLI check")))));
+    assert!(
+        validator.is_valid(&input(Some(json!("  ")))),
+        "the schema leaves whitespace to the runtime"
+    );
+    assert!(
+        validator.is_valid(&input(Some(json!("two\nlines")))),
+        "the schema leaves newlines to the runtime"
+    );
+    shell.shutdown().await;
+}
