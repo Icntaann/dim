@@ -16,6 +16,7 @@ import {
   classifyTimelineToolCategory,
   formatWorkDuration,
   resolveInlineParameterText,
+  toolCallSummaryText,
   useChatUiHost,
   useThinkingExcerpt,
   type ChatUiAssistantMessageBlock,
@@ -26,6 +27,7 @@ import {
   type ChatUiTimelineToolCallIcons,
   type ChatUiTimelineToolSummaryCategory,
   type ChatUiToolCallInlineIcons,
+  type ChatUiToolCallInlineTrace,
   type ChatUiTurnTerminalState,
   type TimelineToolTrace,
 } from "@dimcode/chat-ui"
@@ -239,32 +241,33 @@ const WebEditReplacementList = defineComponent({
   },
 })
 
+function inlineTrace(trace: TimelineToolTrace): ChatUiToolCallInlineTrace {
+  const parameter = trace.primaryParameter
+  return {
+    rawToolName: trace.rawToolName,
+    rendererId: trace.rendererId,
+    labelText: trace.toolLabelText ?? toolTranslate(trace.toolLabelKey),
+    parameterText: resolveInlineParameterText(parameter, toolTranslate),
+    parameterTitle: parameter?.title ?? null,
+    displayTitle: parameter?.kind === "text" ? parameter.displayTitle ?? null : null,
+  }
+}
+
 const WebInlineSummary = defineComponent({
   name: "WebChatInlineSummary",
   inheritAttrs: false,
   props: { trace: { type: Object as PropType<TimelineToolTrace>, required: true } },
   setup(props, { attrs }) {
     const context = useWebTimeline()
-    return () => {
-      const parameter = props.trace.primaryParameter
-      const displayTitle = parameter?.kind === "text" ? parameter.displayTitle ?? null : null
-      return h(ToolCallInlineSummary as Component, {
-        ...attrs,
-        trace: {
-          rawToolName: props.trace.rawToolName,
-          rendererId: props.trace.rendererId,
-          labelText: props.trace.toolLabelText ?? toolTranslate(props.trace.toolLabelKey),
-          parameterText: resolveInlineParameterText(parameter, toolTranslate),
-          parameterTitle: parameter?.title ?? null,
-          displayTitle,
-        },
-        labels: context.labels.value.inline,
-        icons: inlineIcons,
-        ...tooltip,
-        providerIconComponent: Empty,
-        faviconComponent: Empty,
-      })
-    }
+    return () => h(ToolCallInlineSummary as Component, {
+      ...attrs,
+      trace: inlineTrace(props.trace),
+      labels: context.labels.value.inline,
+      icons: inlineIcons,
+      ...tooltip,
+      providerIconComponent: Empty,
+      faviconComponent: Empty,
+    })
   },
 })
 
@@ -364,12 +367,7 @@ function toolCategories(blocks: readonly ChatUiAssistantMessageBlock[]): Record<
 }
 
 function toolSummaryText(block: ChatUiAssistantMessageBlock): string {
-  const trace = buildTimelineToolTrace(block)
-  const label = trace.toolLabelText ?? toolTranslate(trace.toolLabelKey)
-  const parameter = trace.primaryParameter
-  if (parameter?.kind === "text" && parameter.displayTitle) return parameter.displayTitle
-  const text = resolveInlineParameterText(parameter, toolTranslate)
-  return text === "" ? label : `${label} ${text}`
+  return toolCallSummaryText(inlineTrace(buildTimelineToolTrace(block)))
 }
 
 const WebBlockGroup = defineComponent({

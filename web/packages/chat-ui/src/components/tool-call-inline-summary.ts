@@ -24,6 +24,17 @@ export interface ChatUiToolCallInlineTrace {
   displayTitle?: string | null
 }
 
+export type ChatUiToolCallSummaryText = Pick<
+  ChatUiToolCallInlineTrace,
+  'rendererId' | 'labelText' | 'displayTitle'
+> & { parameterText: string }
+
+export function toolCallSummaryText(trace: ChatUiToolCallSummaryText): string {
+  if (trace.displayTitle) return trace.displayTitle
+  if (trace.rendererId === 'wait') return trace.parameterText
+  return trace.parameterText ? `${trace.labelText} ${trace.parameterText}` : trace.labelText
+}
+
 export interface ChatUiToolCallInlineLabels {
   queued: string
   /** Label the host uses for a glob listing, so the icon can stay `files`. */

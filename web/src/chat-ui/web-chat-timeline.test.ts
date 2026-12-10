@@ -226,13 +226,13 @@ describe("WebChatTimeline", () => {
     await settle()
     root.querySelector<HTMLButtonElement>("[data-testid='timeline-work-summary'] button")!.click()
     await settle()
-    expect(root.querySelector("[data-testid='timeline-block-group-excerpt-text']")?.textContent).toContain("Waiting for any task")
+    expect(root.querySelector("[data-testid='timeline-block-group-excerpt-text']")?.textContent).toBe("Waiting for any task")
   })
 
   it("leads a titled program card with its title instead of the run label", async () => {
     const events = [
       event(1, { kind: "input", text: "read the manifest", content: [{ type: "text", text: "read the manifest" }], blocks: [] }),
-      event(2, { kind: "tool-use", requestId: "r1", callId: "call-1", name: "codemode", input: { code: "return 1", title: "Read the manifest" } }),
+      event(2, { kind: "tool-use", requestId: "r1", callId: "call-1", name: "execute", input: { command: "cat manifest.toml", title: "Read the manifest" } }),
       event(3, { kind: "tool-completed", requestId: "r1", callId: "call-1", result: { text: "ok", isError: false } }),
       event(4, { kind: "turn-end", outcome: "completed" }),
     ]
