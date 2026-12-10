@@ -8208,7 +8208,7 @@ fn daemon_vacuum_reclaims_an_offline_store() {
 }
 
 #[test]
-fn daemon_migrate_migrates_an_offline_store() {
+fn offline_store_rewrite_requires_confirmation_or_an_explicit_migrate_command() {
     use dim_app_server::storage::{STORE_FORMAT, SqliteStorage};
     let home = Home::new();
     let database = home.0.join("rust/dimcode.sqlite");
@@ -8269,6 +8269,47 @@ fn daemon_migrate_migrates_an_offline_store() {
         )
         .unwrap();
     drop(connection);
+
+    let before = fs::read(&database).unwrap();
+    let model = home.0.join("model.json");
+    fs::write(
+        &model,
+        include_str!("../../dim-agent-aimux/examples/offline.json"),
+    )
+    .unwrap();
+    let settings = |home: &Home| {
+        let mut command = home.command();
+        command
+            .arg("--model-config")
+            .arg(&model)
+            .args(["settings", "list"]);
+        command
+    };
+    let blocked = settings(&home).output().unwrap();
+    assert!(!blocked.status.success());
+    let reason = String::from_utf8_lossy(&blocked.stderr);
+    assert!(reason.contains("daemon migrate"), "{reason}");
+    assert!(!reason.contains("[y/N]"), "{reason}");
+    assert!(fs::read(&database).unwrap() == before);
+
+    let mut cancelled = Terminal::launch_tui(settings(&home));
+    cancelled.until("Store size:");
+    cancelled.until("Free space needed:");
+    cancelled.until("Rewrite the store now? [y/N]");
+    assert!(fs::read(&database).unwrap() == before);
+    cancelled.write(b"\x03");
+    assert!(!cancelled.wait().success());
+    assert!(fs::read(&database).unwrap() == before);
+    assert!(!database.with_extension("sqlite.v61.bak").exists());
+
+    let accepted_home = Home::new();
+    let accepted_db = accepted_home.0.join("rust/dimcode.sqlite");
+    fs::write(&accepted_db, &before).unwrap();
+    let mut accepted = Terminal::launch_tui(settings(&accepted_home));
+    accepted.until("Rewrite the store now? [y/N]");
+    accepted.write(b"y\n");
+    assert!(accepted.wait().success(), "{}", accepted.transcript);
+    assert!(accepted_db.with_extension("sqlite.v61.bak").is_file());
 
     let output = home.command().args(["daemon", "migrate"]).output().unwrap();
     assert!(

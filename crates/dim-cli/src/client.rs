@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
-    io,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -861,7 +861,15 @@ pub async fn connect_inner(
             notice: None,
         }));
     }
-    connect_local(options, start, locale).await
+    let link = connect_local(options, start, locale).await?;
+    if start
+        && link.is_some()
+        && !matches!(options.action, crate::args::Action::Acp { .. })
+        && let Some(notice) = crate::migration_command::take_legacy_v2_notice(options)
+    {
+        eprintln!("{notice}");
+    }
+    Ok(link)
 }
 
 pub(crate) async fn connect_local(
@@ -989,6 +997,7 @@ pub(crate) async fn connect_local(
     let mut command = Command::new(&program);
     command.args(server.subcommand());
     if server.embedded {
+        command.args(["--offline-migration-from", "unconfirmed"]);
         let helper = binary.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX));
         if helper.is_file() {
             command.arg("--sharing-helper").arg(helper);
@@ -1094,15 +1103,23 @@ pub(crate) async fn connect_local(
             tokio::time::sleep(poll).await;
             continue;
         }
-        let child = child.as_mut().expect("the loop spawned a child");
-        if let Some(status) = child.try_wait()? {
-            let cause = startup_failure(&startup_note, child.id());
+        let spawned = child.as_mut().expect("the loop spawned a child");
+        if let Some(status) = spawned.try_wait()? {
+            let cause = startup_failure(&startup_note, spawned.id());
             let _ = std::fs::remove_file(&startup_note);
+            if let Some((diagnostic, StartupFailure::MigrationRequired(from))) = &cause
+                && server.embedded
+            {
+                confirm_offline_migration(options, diagnostic)?;
+                command.args(["--offline-migration-from", &from.to_string()]);
+                child = None;
+                continue;
+            }
             return Err(match cause {
-                Some((cause, newer)) => {
+                Some((cause, failure)) => {
                     let diagnostic = format!("{cause}\n  Details: {}", log_path.display());
-                    match newer {
-                        Some(format) if server.embedded => {
+                    match failure {
+                        StartupFailure::Newer(format) if server.embedded => {
                             Box::new(NewerStore { format, diagnostic })
                         }
                         _ => diagnostic.into(),
@@ -1118,7 +1135,7 @@ pub(crate) async fn connect_local(
                 .into(),
             });
         }
-        wait.observe(Some(child.id()));
+        wait.observe(Some(spawned.id()));
         if wait.expired() {
             return Err(if server.embedded {
                 format!("App Server startup timed out; see {}", log_path.display())
@@ -1135,32 +1152,73 @@ pub(crate) async fn connect_local(
     }
 }
 
-fn startup_failure(path: &Path, pid: u32) -> Option<(String, Option<u32>)> {
+fn confirm_offline_migration(options: &Options, diagnostic: &str) -> Result<()> {
+    let migrate = crate::sanitize::safe(&format!("{} daemon migrate", invocation(options)));
+    if options.json
+        || matches!(options.action, crate::args::Action::Acp { .. })
+        || !io::stdin().is_terminal()
+        || !io::stdout().is_terminal()
+        || !io::stderr().is_terminal()
+    {
+        return Err(
+            format!("{diagnostic}\n  Before starting Dim again, run:\n    {migrate}").into(),
+        );
+    }
+    let diagnostic = crate::sanitize::safe(diagnostic);
+    eprintln!(
+        "{diagnostic}\n  Press Ctrl+C to leave the store unchanged. To upgrade later, run:\n    {migrate}"
+    );
+    eprint!("Rewrite the store now? [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        Ok(())
+    } else {
+        Err(format!("Store was not rewritten. To upgrade later, run `{migrate}`.").into())
+    }
+}
+
+enum StartupFailure {
+    Newer(u32),
+    MigrationRequired(u32),
+    Other,
+}
+
+fn startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailure)> {
     let text = read_note(path)?;
     let (header, body) = text.split_once('\n')?;
     if header != format!("dimcode-startup-failure v1 pid={pid}") {
         return None;
     }
     let mut body = body.trim_end();
-    let mut newer = None;
-    if let Some((diagnostic, metadata)) = body.rsplit_once('\n')
-        && let Some(formats) = metadata.strip_prefix("store-newer found=")
-    {
-        body = diagnostic;
-        newer = formats
-            .split_once(" supported=")
-            .and_then(|(found, supported)| {
-                let found = found.parse::<u32>().ok()?;
-                let supported = supported.parse::<u32>().ok()?;
-                (found > supported).then_some(found)
-            });
+    let mut failure = StartupFailure::Other;
+    if let Some((diagnostic, metadata)) = body.rsplit_once('\n') {
+        if let Some(formats) = metadata.strip_prefix("store-newer found=") {
+            body = diagnostic;
+            if let Some(found) = formats
+                .split_once(" supported=")
+                .and_then(|(found, supported)| {
+                    let found = found.parse::<u32>().ok()?;
+                    let supported = supported.parse::<u32>().ok()?;
+                    (found > supported).then_some(found)
+                })
+            {
+                failure = StartupFailure::Newer(found);
+            }
+        } else if let Some(from) = metadata.strip_prefix("store-migration-required from=")
+            && let Ok(from) = from.parse()
+        {
+            body = diagnostic;
+            failure = StartupFailure::MigrationRequired(from);
+        }
     }
     let body: String = body
         .chars()
         .filter(|character| *character == '\n' || *character == '\t' || !character.is_control())
         .collect();
     let body = body.trim_end();
-    (!body.is_empty()).then(|| (body.to_owned(), newer))
+    (!body.is_empty()).then(|| (body.to_owned(), failure))
 }
 
 fn missing(error: &io::Error) -> bool {
