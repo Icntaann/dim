@@ -107,12 +107,8 @@ fn is_uuid_segment(segment: &str) -> bool {
         return true;
     }
     let hyphenated = segment
-        .strip_prefix("urn:uuid:")
-        .or_else(|| {
-            segment
-                .strip_prefix('{')
-                .and_then(|rest| rest.strip_suffix('}'))
-        })
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
         .unwrap_or(segment);
     let mut parts = hyphenated.split('-');
     match (
