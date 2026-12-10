@@ -367,8 +367,8 @@ function toolSummaryText(block: ChatUiAssistantMessageBlock): string {
   const trace = buildTimelineToolTrace(block)
   const label = trace.toolLabelText ?? toolTranslate(trace.toolLabelKey)
   const parameter = trace.primaryParameter
+  if (parameter?.kind === "text" && parameter.displayTitle) return parameter.displayTitle
   const text = resolveInlineParameterText(parameter, toolTranslate)
-  if (trace.rendererId === "command" && parameter?.title) return parameter.title
   return text === "" ? label : `${label} ${text}`
 }
 
