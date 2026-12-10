@@ -25,6 +25,7 @@ mod management_command;
 mod mcp;
 mod mcp_command;
 mod member_approval;
+mod import_command;
 mod migration_command;
 mod modality;
 mod model;
@@ -791,6 +792,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     if let Action::Migration(command) = &options.action {
         return migration_command::run(root, &options, command, locale).await;
     }
+    if let Action::Import(command) = &options.action {
+        return import_command::run(root, &options, command).await;
+    }
     if let Action::Acp {
         auth_setup: Some(method),
         ..
@@ -884,6 +888,8 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     let mut client = connection.take().ok_or("App Server did not start")?;
     match &options.action {
+        // Import returns before the daemon is reached; the arm keeps the match exhaustive.
+        Action::Import(_) => return Err("import does not use the daemon".into()),
         Action::Export {
             session_id,
             format,

@@ -392,6 +392,7 @@ pub enum Action {
     Update,
     Share(Vec<String>),
     Migration(crate::migration_command::Command),
+    Import(crate::import_command::Command),
     Acp {
         agent_id: Option<String>,
         auth_setup: Option<String>,
@@ -1136,6 +1137,12 @@ impl Options {
                 }
                 "migration" if matches!(options.action, Action::Chat) => {
                     options.action = crate::migration_command::parse(&mut args)?;
+                    if matches!(options.action, Action::Help) {
+                        return Ok(options);
+                    }
+                }
+                "import" if matches!(options.action, Action::Chat) => {
+                    options.action = crate::import_command::parse(&mut args)?;
                     if matches!(options.action, Action::Help) {
                         return Ok(options);
                     }
@@ -2162,6 +2169,7 @@ impl Options {
             Action::Chat => self.resume.is_none() || self.prompt.is_none(),
             Action::Tui => true,
             Action::Exec => self.resume.is_none(),
+            Action::Import(_) => true,
             Action::McpList
             | Action::McpLogin(_)
             | Action::McpLogout(_)
