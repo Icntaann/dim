@@ -5,7 +5,7 @@ import { translate } from "./i18n"
 import { intervalSeconds, loopReport, parseLoopRequest } from "../loop"
 import { namesSkillToken, SKILL_TOKEN_PREFIX, skillCommandQuery } from "../skill-token"
 import { candidateListProps, renderCandidate } from "./composer-controls"
-import type { PromptSelection } from "./prompt-editor"
+import type { PromptSelection } from "./composer-editor"
 import { chat } from "./stores"
 
 export const commandOrder = [

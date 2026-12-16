@@ -20,12 +20,15 @@ import { useToastStore } from "../stores/toast"
 import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
-import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
+import { PromptEditor } from "./prompt-editor"
+import { MarkdownEditor } from "./markdown-editor"
+import type { PromptEditorHandle } from "./composer-editor"
 import { chat, connection, errorMessage, readFixedModelConfig, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
 
 const composerSettings = useComposerStore()
 const readSendMode = () => composerSettings.sendMode
+const readEditorMode = () => composerSettings.editorMode
 const inlinePasteBytes = 16 * 1024
 const maximumPasteBytes = 10 * 1024 * 1024
 const maximumImages = 20
@@ -96,8 +99,15 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const branch = branchId === session.defaultBranchId ? session : session.branches[branchId]
   const enabled = connected && session.status === "ready" && branch?.status === "ready"
   const sendMode = useStoreValue(readSendMode)
+  const editorMode = useStoreValue(readEditorMode)
   const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const alternate = composerSettings.alternate()
+  const previousEditorMode = useRef(editorMode)
+  useEffect(() => {
+    if (previousEditorMode.current === editorMode) return
+    previousEditorMode.current = editorMode
+    if (focused) requestAnimationFrame(() => messageField.current?.focus("end"))
+  }, [editorMode, focused])
   const approval = session.approvals.find((request) => request.branchId === branchId)
   const questions = session.questions.filter((ask) => ask.branchId === branchId)
   const hasAttachment = session.methods.includes("attachment.put")
@@ -463,6 +473,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     finally { setStopping(false) }
   }
 
+  const Editor = editorMode === "markdown" ? MarkdownEditor : PromptEditor
+
   return <>
     {(taskChips || queued.length > 0) && <div className="rw-composer-chips">
       {queued.length > 0 && <Disclosure className="rw-queue-drawer">
@@ -511,7 +523,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
         restore={(id) => { void updateStash("restore", id) }} remove={(id) => { void updateStash("remove", id) }} />}
       <div className="rw-message-field">
       {draft.trim() && <span className="rw-resting-draft" aria-hidden="true">{draft.trimStart().split(/\r?\n/, 1)[0]}</span>}
-      <PromptEditor
+      <Editor
         ref={messageField}
         label={translate("chat.composer")}
         placeholder={translate("composer.sendMessage")}

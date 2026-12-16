@@ -13,13 +13,14 @@ const server = await createServer({
 after(() => server.close())
 const { useComposerStore } = await server.ssrLoadModule("/src/stores/composer.ts")
 
-function storage(initial) {
+function storage(initial, editorInitial) {
   const data = new Map()
   if (initial !== undefined) data.set("dim-web.send-mode.v1", initial)
+  if (editorInitial !== undefined) data.set("dim-web.composer-editor.v1", editorInitial)
   return {
     getItem: (key) => data.get(key) ?? null,
     setItem: (key, value) => data.set(key, value),
-    value: () => data.get("dim-web.send-mode.v1"),
+    value: (key = "dim-web.send-mode.v1") => data.get(key),
   }
 }
 
@@ -61,4 +62,39 @@ test("a browser that refuses the write keeps the choice for this page and says i
   await Promise.resolve()
   assert.equal(composer.sendMode, "queue", "the choice still applies to this page")
   assert.match(composer.error, /will not survive a reload/)
+})
+
+test("a browser with no saved editor choice uses the WYSIWYG editor", () => {
+  globalThis.localStorage = storage()
+  assert.equal(useComposerStore().editorMode, "wysiwyg")
+})
+
+test("a saved Markdown editor choice survives reloads and switching back persists", async () => {
+  globalThis.localStorage = storage(undefined, JSON.stringify({ editorMode: "markdown" }))
+  const composer = useComposerStore()
+  assert.equal(composer.editorMode, "markdown")
+
+  composer.editorMode = "wysiwyg"
+  await Promise.resolve()
+  assert.deepEqual(JSON.parse(globalThis.localStorage.value("dim-web.composer-editor.v1")), { editorMode: "wysiwyg" })
+  setActivePinia(createPinia())
+  assert.equal(useComposerStore().editorMode, "wysiwyg", "the choice is read back from this browser")
+})
+
+test("unknown or unreadable editor choices fall back to WYSIWYG", () => {
+  for (const stored of ['{"editorMode":"rich"}', '{"editorMode":null}', "[]", "null", "{not json"]) {
+    globalThis.localStorage = storage(undefined, stored)
+    setActivePinia(createPinia())
+    assert.equal(useComposerStore().editorMode, "wysiwyg", stored)
+  }
+})
+
+test("a refused editor-mode write keeps the choice for this page and reports it", async () => {
+  globalThis.localStorage = storage()
+  globalThis.localStorage.setItem = () => { throw new Error("quota") }
+  const composer = useComposerStore()
+  composer.editorMode = "markdown"
+  await Promise.resolve()
+  assert.equal(composer.editorMode, "markdown")
+  assert.match(composer.error, /editor mode will not survive a reload/)
 })

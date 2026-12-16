@@ -5,11 +5,12 @@ import { Selection } from "@tiptap/pm/state"
 import { EditorContent, useEditor } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
 import { defaultMarkdownParser, defaultMarkdownSerializer, MarkdownParser, MarkdownSerializer } from "prosemirror-markdown"
-import { useImperativeHandle, useLayoutEffect, useRef, type Ref } from "react"
+import { useImperativeHandle, useLayoutEffect, useRef } from "react"
 import { quoteInto } from "../features/chat/quote"
 import type { FileMention } from "../mentions"
 import { CitationActions } from "./citation-chip"
-import { citationText, type CitationOrigin, type CitationTarget, type DraftCitation } from "./citation"
+import { citationText, type DraftCitation } from "./citation"
+import type { ComposerEditorProps, PromptSelection } from "./composer-editor"
 import { chip, chipify, chipText, clipboardWithoutChips, CompleteSkillChip, fileChip, PromptChip } from "./prompt-chips"
 import { editCodeBlock, PromptCodeBlock } from "./prompt-code-block"
 
@@ -106,35 +107,9 @@ function quoteAttrs(citation: DraftCitation) {
 }
 const extensions = [StarterKit.configure({ underline: false, codeBlock: false, trailingNode: false, link: { openOnClick: false, enableClickSelection: false, autolink: false } }), PromptCodeBlock, PromptChip, CompleteSkillChip]
 
-export type PromptSelection = { before: string; at: number; spaceAfter: boolean }
-export type PromptEditorHandle = {
-  focus: (position?: "end") => void
-  atHistoryEdge: (direction: "up" | "down") => boolean
-  quote: (text: string, origin?: CitationOrigin) => void
-  insertMention: (from: number, to: number, text: string, mention?: FileMention) => void
-}
+type Props = ComposerEditorProps
 
-type Props = {
-  ref: Ref<PromptEditorHandle>
-  value: string
-  mentions: readonly FileMention[]
-  quotes?: readonly (DraftCitation | string)[]
-  revealCitation?: (origin: CitationTarget) => boolean
-  sendCitation: () => void
-  enabled: boolean
-  label: string
-  placeholder: string
-  controls?: string
-  activeOption?: string
-  onChange: (text: string, mention?: FileMention, quotes?: DraftCitation[]) => void
-  onFocus: (focused: boolean) => void
-  onSelection: (selection?: PromptSelection) => void
-  onComposition: (active: boolean) => void
-  onKeyDown: (event: KeyboardEvent) => boolean
-  onPaste: (event: ClipboardEvent) => boolean
-}
-
-function readSelection(editor: Editor) {
+function readSelection(editor: Editor): PromptSelection | undefined {
   const { empty, $from, from } = editor.state.selection
   if (!empty || !$from.parent.isTextblock || $from.parent.type.spec.code) return
   return { before: $from.parent.textBetween(0, $from.parentOffset, "", " "), at: from, spaceAfter: $from.nodeAfter?.text?.startsWith(" ") === true }

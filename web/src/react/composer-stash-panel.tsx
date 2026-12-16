@@ -36,7 +36,7 @@ export function StashPanel({ form, entries, canEdit, canSave, composing, close, 
   const [highlight, setHighlight] = useState<string>()
   const index = Math.max(0, entries.findIndex((entry) => entry.id === highlight))
   const selected = entries[index]
-  const editor = () => form.current?.querySelector<HTMLElement>(".rw-prompt-editor")
+  const editor = () => form.current?.querySelector<HTMLElement>(".rw-prompt-editor, .rw-markdown-editor")
 
   function dismiss() {
     close()
@@ -99,7 +99,7 @@ export function StashPanel({ form, entries, canEdit, canSave, composing, close, 
     if (!opener.current && active instanceof HTMLElement && active !== document.body && !panel.current?.contains(active)) {
       opener.current = active
       if (!active.closest('[role="dialog"], [role="alertdialog"]')) {
-        const field = form.current?.querySelector<HTMLElement>('.rw-prompt-editor[contenteditable="true"]')
+        const field = form.current?.querySelector<HTMLElement>('.rw-prompt-editor[contenteditable="true"], .rw-markdown-editor:not([readonly])')
         if (field) field.focus({ preventScroll: true })
         else panel.current?.focus({ preventScroll: true })
       }

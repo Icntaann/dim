@@ -565,9 +565,11 @@ button:disabled { cursor: default; }
 .rw-new-toolbar :is(.rw-new-workspace, .rw-model-trigger) > svg { flex: none; }
 .rw-new-toolbar :is(.rw-new-workspace, .rw-model-trigger) > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rw-message-field { position: relative; min-width: 0; }
-.rw-prompt-editor, .rw-resting-draft { width: 100%; padding: .45rem .65rem; font: inherit; line-height: 1.55; }
+.rw-prompt-editor, .rw-markdown-editor, .rw-resting-draft { width: 100%; padding: .45rem .65rem; font: inherit; line-height: 1.55; }
 .rw-resting-draft { display: none; }
 .rw-prompt-editor { min-height: 2.65rem; max-height: min(12rem, 30dvh); overflow: auto; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-gutter: stable; }
+.rw-markdown-editor { display: block; min-height: 2.65rem; max-height: min(12rem, 30dvh); overflow: auto; outline: none; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-gutter: stable; resize: none; border: 0; background: transparent; color: inherit; font-family: var(--font-mono); }
+.rw-markdown-editor::placeholder { color: var(--rw-muted); }
 .rw-prompt-editor:has(> p:only-child > br.ProseMirror-trailingBreak:only-child)::before { content: attr(data-placeholder); position: absolute; color: var(--rw-muted); pointer-events: none; }
 .rw-prompt-editor > :is(h1,h2,h3,h4,h5,h6) { font-weight: 650; }
 .rw-prompt-editor > h1 { font-size: 1.3em; }
@@ -751,9 +753,9 @@ button.rw-citation-source:hover { text-decoration: underline; }
   .rw-workspace-header > .rw-new-session { display: grid; }
   .rw-message-field, .rw-new-composer textarea, .rw-branch-title input, .rw-workspace-picker input { font-size: max(16px, 1rem); }
   .rw-conversation-slot .rw-composer:not(:focus-within, :has([aria-expanded="true"], .rw-citation-source)) {
-    .rw-prompt-editor { height: calc(1lh + .9rem); min-height: 0; overflow: clip; }
+    .rw-prompt-editor, .rw-markdown-editor { height: calc(1lh + .9rem); min-height: 0; overflow: clip; }
     .rw-resting-draft { position: absolute; inset: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
-    .rw-resting-draft ~ .rw-editor { opacity: 0; }
+    .rw-resting-draft ~ .rw-editor, .rw-resting-draft ~ .rw-markdown-editor { opacity: 0; }
   }
 }
 

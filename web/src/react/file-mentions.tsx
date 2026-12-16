@@ -7,7 +7,7 @@ import type { FileCandidate } from "../rpc/protocol"
 import { readFileCandidates } from "../rpc/read"
 import { candidateListProps, renderCandidate } from "./composer-controls"
 import { translate } from "./i18n"
-import type { PromptEditorHandle, PromptSelection } from "./prompt-editor"
+import type { PromptEditorHandle, PromptSelection } from "./composer-editor"
 import { chat, connection } from "./stores"
 
 export const projectFileSearch = "workspace.files.search_project"

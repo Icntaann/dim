@@ -13,6 +13,7 @@ const readPreferences = () => ({
   locale: appLocale.value,
   error: appearance.error || composer.error,
   sendMode: composer.sendMode,
+  editorMode: composer.editorMode,
 })
 const themes = [
   { value: "system", Icon: Monitor, en: "System", zh: "跟随系统" },
@@ -58,6 +59,15 @@ export function AppearanceSettings() {
           onPress={() => { composer.sendMode = "queue" }}>{text("Hold for the next turn", "暂存到下一轮")}</Button>
         <Button size="sm" variant={preferences.sendMode === "steer" ? "primary" : "secondary"} aria-pressed={preferences.sendMode === "steer"}
           onPress={() => { composer.sendMode = "steer" }}>{text("Steer into the run", "插话到当前运行")}</Button>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>{text("Prompt editor", "提示词编辑器")}</legend>
+      <div className="rw-setting-options">
+        <Button size="sm" variant={preferences.editorMode === "wysiwyg" ? "primary" : "secondary"} aria-pressed={preferences.editorMode === "wysiwyg"}
+          onPress={() => { composer.editorMode = "wysiwyg" }}>{text("WYSIWYG", "所见即所得")}</Button>
+        <Button size="sm" variant={preferences.editorMode === "markdown" ? "primary" : "secondary"} aria-pressed={preferences.editorMode === "markdown"}
+          onPress={() => { composer.editorMode = "markdown" }}>Markdown</Button>
       </div>
     </fieldset>
     <div className="rw-select-field">
