@@ -1,10 +1,12 @@
-import type { Editor } from "@tiptap/core"
+import { Extension, type Editor } from "@tiptap/core"
 import { closeHistory } from "@tiptap/pm/history"
 import { Fragment, Slice, type Node, type Schema } from "@tiptap/pm/model"
-import { Selection } from "@tiptap/pm/state"
+import { liftListItem, splitListItem } from "@tiptap/pm/schema-list"
+import { Selection, type Transaction } from "@tiptap/pm/state"
+import type { EditorView } from "@tiptap/pm/view"
 import { EditorContent, useEditor } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
-import { defaultMarkdownParser, defaultMarkdownSerializer, MarkdownParser, MarkdownSerializer } from "prosemirror-markdown"
+import { defaultMarkdownParser, defaultMarkdownSerializer, MarkdownParser, MarkdownSerializer, type ParseSpec } from "prosemirror-markdown"
 import { useImperativeHandle, useLayoutEffect, useRef, type Ref } from "react"
 import { quoteInto } from "../features/chat/quote"
 import type { FileMention } from "../mentions"
@@ -44,6 +46,9 @@ const serializer = new MarkdownSerializer({
 
 const parsers = new WeakMap<Schema, MarkdownParser>()
 const tokenizer = defaultMarkdownParser.tokenizer.enable("strikethrough")
+const listTightness: NonNullable<ParseSpec["getAttrs"]> = (token, tokens, index) => ({
+  tight: defaultMarkdownParser.tokens.bullet_list!.getAttrs!(token, tokens, index)!.tight,
+})
 
 function content(editor: Editor, text: string, mentions: readonly FileMention[], quotes: readonly (DraftCitation | string)[] = []): Node {
   const schema = editor.schema
@@ -74,8 +79,10 @@ function content(editor: Editor, text: string, mentions: readonly FileMention[],
       heading: defaultMarkdownParser.tokens.heading!,
       fence: { block: "codeBlock", getAttrs: (token) => ({ fence: token.markup, language: token.info }) },
       code_block: { block: "codeBlock" }, hr: { node: "horizontalRule" },
-      bullet_list: { block: "bulletList" }, list_item: { block: "listItem" },
-      ordered_list: { block: "orderedList", getAttrs: (token) => ({ start: Number(token.attrGet("start") ?? 1) }) },
+      bullet_list: { block: "bulletList", getAttrs: listTightness }, list_item: { block: "listItem" },
+      ordered_list: { block: "orderedList", getAttrs: (token, tokens, index) => ({
+        start: Number(token.attrGet("start") ?? 1), tight: listTightness(token, tokens, index)!.tight,
+      }) },
       hardbreak: { node: "hardBreak" }, softbreak: { node: "hardBreak" },
       strong: { mark: "bold" }, em: { mark: "italic" }, s: { mark: "strike" },
       code_inline: { mark: "code" }, link: defaultMarkdownParser.tokens.link!,
@@ -104,7 +111,25 @@ function quoteAttrs(citation: DraftCitation) {
   const detail = citation.block.split("\n").map((line) => line.slice(2)).join("\n")
   return { kind: "quote" as const, citation, label: detail.trim().replace(/\s+/g, " "), detail }
 }
-const extensions = [StarterKit.configure({ underline: false, codeBlock: false, trailingNode: false, link: { openOnClick: false, enableClickSelection: false, autolink: false } }), PromptCodeBlock, PromptChip, CompleteSkillChip]
+const ListTightness = Extension.create({
+  name: "listTightness",
+  addGlobalAttributes() {
+    return [{ types: ["bulletList", "orderedList"], attributes: { tight: { default: true, rendered: false } } }]
+  },
+})
+
+const extensions = [StarterKit.configure({ underline: false, codeBlock: false, trailingNode: false, link: { openOnClick: false, enableClickSelection: false, autolink: false } }), PromptCodeBlock, PromptChip, CompleteSkillChip, ListTightness]
+
+function continueList(view: EditorView, event: KeyboardEvent): boolean {
+  if (event.key !== "Enter" || !event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return false
+  const { state } = view
+  const { $from, $to } = state.selection
+  const item = state.schema.nodes.listItem
+  if (!item || !$from.sameParent($to) || $from.depth < 2 || $from.node(-1).type !== item) return false
+  const dispatch = (tr: Transaction) => view.dispatch(tr.scrollIntoView())
+  if (splitListItem(item)(state, dispatch)) return true
+  return $from.parent.content.size === 0 && liftListItem(item)(state, dispatch)
+}
 
 export type PromptSelection = { before: string; at: number; spaceAfter: boolean }
 export type PromptEditorHandle = {
@@ -154,6 +179,7 @@ export function PromptEditor(props: Props) {
       handleKeyDown(view, event) {
         if (!latest.current.enabled || view.composing || event.isComposing || event.keyCode === 229) return false
         if (editCodeBlock(view, event)) return true
+        if (continueList(view, event)) return true
         return latest.current.onKeyDown(event)
       },
       handlePaste: (_view, event) => latest.current.onPaste(event),
